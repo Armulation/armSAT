@@ -32,6 +32,16 @@ for speed on low-end ARM devices.
    translated disc shows black on alternate frames of one fade where Beetle shows the picture. Beetle's sound goes
    through a resampler, so it isn't compared sample for sample.)
 5. Speed: recompiler, Fast/Balanced modes, renderer threads; measure on the RG353M, Pi 5 and RP5.
+   Done so far, with the same results: the SH-2s' slice loop, the SCSP DSP's empty steps, the VDP2
+   render thread, LTO (Pi 5: 96 -> 127 and 100 -> 134 fps on two discs). The SH-2s are now about half
+   the time. Next, in order:
+   - Exact: a pre-decoded SH-2 (each instruction word's handler with its registers and immediate
+     folded, chained per block, the interpreter's pipeline and bus timing kept), first in portable C,
+     then emitted natively for AArch64 and x86-64. Results must stay the same (picture and sound
+     hashes against the interpreter).
+   - Balanced/Fast: the slave SH-2 run in longer turns against the master instead of one instruction
+     at a time, the data cache not emulated where the per-disc table doesn't need it, and VDP1
+     drawn on a thread. These change timing, so they're options, checked against Exact.
 
 ## Test kit
 

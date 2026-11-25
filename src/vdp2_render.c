@@ -2382,7 +2382,7 @@ static void* RThreadEntry(void* data)
 	(void) data;
 	for (;;) {
 		while (UNLIKELY(atomic_load_explicit(&WQ_InCount, memory_order_acquire) == 0)) {
-			if (!DoBusyWait) {
+			if (!DoBusyWait || !Threaded) {
 				struct timespec t;
 				clock_gettime(CLOCK_REALTIME, &t);
 				t.tv_nsec += 1000000;
