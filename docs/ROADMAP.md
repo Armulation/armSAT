@@ -26,7 +26,11 @@ for speed on low-end ARM devices.
 1. Repo, build, `satrun` runner (headless: BIOS + disc, frames, screenshots, RAM dumps).
 2. Both SH-2s, bus, SMPC, SCU and VDP2 enough for the BIOS to draw its screen with no disc.
 3. VDP1, SCSP + 68000 (the BIOS start-up sound), CD block: the BIOS boots a disc. (Done.)
-4. Libretro core; compare with Beetle Saturn (Mednafen) frame by frame over the library.
+4. Libretro core; compare with Beetle Saturn (Mednafen) frame by frame over the library. (Core done:
+   over the first minute of 14 discs, 12 give Beetle's pictures on all but 1 to 5 frames, the
+   differences a few pixels; one differs on about 200 frames by a few dozen pixels in fades, and one
+   translated disc shows black on alternate frames of one fade where Beetle shows the picture. Beetle's sound goes
+   through a resampler, so it isn't compared sample for sample.)
 5. Speed: recompiler, Fast/Balanced modes, renderer threads; measure on the RG353M, Pi 5 and RP5.
 
 ## Test kit

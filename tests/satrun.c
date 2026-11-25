@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * satrun bios frames [disc]: runs headless. SATRUN_SHOTS=prefix saves pictures (PPM) at
- * SATRUN_AT=frame,frame...; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
+ * SATRUN_AT=frame,frame...; SATRUN_STATE=frame saves the state there and at the end loads it, runs
+ * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
+ * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -12,6 +14,7 @@
 #include <time.h>
 
 #include "disc.h"
+#include "game.h"
 #include "parts.h"
 #include "sh2.h"
 
@@ -90,12 +93,29 @@ int main(int argc, char** argv)
 	if (getenv("SATDBG")) {
 		ss_dbg_mask = strtoul(getenv("SATDBG"), NULL, 0);
 	}
-	// The BIOS's region: Japanese BIOSes (sega_10x) run as Japan, others as North America.
-	unsigned area = strstr(argv[1], "sega_10") ? SMPC_AREA_JP : SMPC_AREA_NA;
+	struct Disc* disc = NULL;
+	if (argc > 3) {
+		disc = discOpen(argv[3]);
+		if (!disc) {
+			fprintf(stderr, "can't open %s\n", argv[3]);
+			return 1;
+		}
+	}
+	struct SatGame game;
+	satIdentify(disc, &game);
+	// The disc's area, else the BIOS's: Japanese BIOSes (sega_10x) Japan, others North America.
+	unsigned area = game.saturn ? game.area : strstr(argv[1], "sega_10") ? SMPC_AREA_JP : SMPC_AREA_NA;
 	if (getenv("SATRUN_AREA")) {
 		area = strtoul(getenv("SATRUN_AREA"), NULL, 0);
 	}
-	if (!satInit(bios, biosSize, area)) {
+	int cart = game.cartKnown ? game.cartType : CART_BACKUP_MEM;
+	if (getenv("SATRUN_CART")) {
+		cart = strtol(getenv("SATRUN_CART"), NULL, 16);
+	}
+	if (disc) {
+		printf("disc %s, area %x, cartridge %x, workarounds %x\n", game.sgid, area, cart, game.hacks);
+	}
+	if (!satInit(bios, biosSize, area, cart, NULL, 0, game.hacks)) {
 		fprintf(stderr, "the BIOS isn't 512 KiB\n");
 		return 1;
 	}
@@ -106,16 +126,7 @@ int main(int argc, char** argv)
 		localtime_r(&now, &ht);
 		SMPC_SetRTC(&ht, 0);
 	}
-	if (argc > 3) {
-		struct Disc* disc = discOpen(argv[3]);
-		if (!disc) {
-			fprintf(stderr, "can't open %s\n", argv[3]);
-			return 1;
-		}
-		CDB_SetDisc(false, disc);
-	} else {
-		CDB_SetDisc(false, NULL);
-	}
+	CDB_SetDisc(false, disc);
 
 	const char* shots = getenv("SATRUN_SHOTS");
 	const char* at = getenv("SATRUN_AT");
@@ -125,9 +136,32 @@ int main(int argc, char** argv)
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	extern int satTraceBus;
 	const int traceAt = getenv("SATRUN_TRACE") ? atoi(getenv("SATRUN_TRACE")) : -1;
+	const int stateAt = getenv("SATRUN_STATE") ? atoi(getenv("SATRUN_STATE")) : 0;
+	struct StateMem state = { NULL, 0, 0, false };
+	uint64_t* hashes = calloc(frames + 1, sizeof(uint64_t));
 	for (int i = 1; i <= frames; i++) {
+		if (i == stateAt + 1 && stateAt) {
+			struct StateMem count = { NULL, 0, 0, false };
+			satStateAction(&count, false);
+			state.data = malloc(count.pos);
+			state.len = count.pos;
+			satStateAction(&state, false);
+			printf("state saved after frame %d: %zu bytes\n", stateAt, state.len);
+		}
 		satTraceBus = (i == traceAt);
+		uint16_t pad = 0;
+		for (const char* p = getenv("SATRUN_PAD"); p && *p;) {
+			int from = 0, to = 0;
+			unsigned mask = 0;
+			if (sscanf(p, "%d-%d:%x", &from, &to, &mask) == 3 && i >= from && i <= to) {
+				pad |= mask;
+			}
+			p = strchr(p, ',');
+			p = p ? p + 1 : NULL;
+		}
+		SMPC_SetPad(0, pad);
 		satEmulateFrame(&f);
+		hashes[i] = hashPicture(&f);
 		if (shots && atFrame(at, i)) {
 			char path[1024];
 			snprintf(path, sizeof(path), "%s-%05d.ppm", shots, i);
@@ -139,6 +173,20 @@ int main(int argc, char** argv)
 		}
 	}
 	clock_gettime(CLOCK_MONOTONIC, &t1);
+	if (state.data) {
+		state.pos = 0;
+		if (!satStateAction(&state, true)) {
+			printf("state load failed\n");
+			return 1;
+		}
+		int same = 0;
+		for (int i = stateAt + 1; i <= frames; i++) {
+			SMPC_SetPad(0, 0);
+			satEmulateFrame(&f);
+			same += hashPicture(&f) == hashes[i];
+		}
+		printf("after loading the state: %d of %d frames the same\n", same, frames - stateAt);
+	}
 	double s = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
 	printf("%d frames in %.2f s (%.0f fps), pc %08x\n", frames, s, frames / s, CPU[0].PC);
 	return 0;

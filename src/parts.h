@@ -21,8 +21,11 @@ struct SatFrame {
 	bool field;
 };
 
-bool satInit(const uint8_t* bios, size_t biosSize, unsigned smpcArea);
+// cartType: CART_*; cartRom: the ROM cartridges' 2 MiB; hacks: HORRIBLEHACK_*.
+bool satInit(const uint8_t* bios, size_t biosSize, unsigned smpcArea, int cartType, const uint8_t* cartRom, size_t cartRomSize, uint32_t hacks);
 int32_t satEmulateFrame(struct SatFrame* frame);
+// Saves (load false; with sm->data NULL it only counts sm->pos) or loads the whole machine.
+bool satStateAction(struct StateMem* sm, bool load);
 
 extern uint16_t BIOSROM[524288 / sizeof(uint16_t)];
 extern uint16_t WorkRAML[1024 * 1024 / sizeof(uint16_t)];
@@ -151,7 +154,19 @@ int32_t SOUND_FlushOutput(int16_t* buf, int32_t capacity);
 void SOUND_StateAction(struct StateMem* sm, bool load);
 
 // The cartridge slot (A-bus CS0/CS1/dummy)
-void CART_Init(void);
+enum {
+	CART_NONE = 0x000,
+	CART_BACKUP_MEM = 0x100,
+	CART_EXTRAM_1M = 0x200,
+	CART_EXTRAM_4M = 0x201,
+	CART_ROM_18811 = 0x300,  // 2 MiB ROM, mpr-18811-mx.ic1
+	CART_ROM_19367 = 0x301,  // 2 MiB ROM, mpr-19367-mx.ic1
+	CART_CS1RAM_16M = 0x500,
+};
+void CART_Init(int type, const uint8_t* rom, size_t romSize);
+int CART_Type(void);
+uint8_t* CART_BackupMemory(size_t* size);
+bool CART_GetClearNVDirty(void);
 void CART_Reset(bool powering_up);
 sscpu_timestamp_t CART_Update(sscpu_timestamp_t timestamp);
 void CART_AdjustTS(int32_t delta);

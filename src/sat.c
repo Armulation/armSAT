@@ -451,7 +451,7 @@ static uint8_t SCU_SSH2VectorFetch(void)
 	return SCU_GetSSH2Vector();
 }
 
-bool satInit(const uint8_t* bios, size_t biosSize, unsigned smpcArea)
+bool satInit(const uint8_t* bios, size_t biosSize, unsigned smpcArea, int cartType, const uint8_t* cartRom, size_t cartRomSize, uint32_t hacks)
 {
 	if (biosSize != 524288) {
 		return false;
@@ -463,7 +463,7 @@ bool satInit(const uint8_t* bios, size_t biosSize, unsigned smpcArea)
 	}
 	SH7095_mem_timestamp = 0;
 	SH7095_DB = 0;
-	ss_horrible_hacks = 0;
+	ss_horrible_hacks = hacks;
 
 	memset(BackupRAM, 0x00, sizeof(BackupRAM));
 	for (unsigned i = 0; i < 0x40; i++) {
@@ -475,7 +475,7 @@ bool satInit(const uint8_t* bios, size_t biosSize, unsigned smpcArea)
 	SS_SetPhysMemMap(0x00200000, 0x003FFFFF, WorkRAML, sizeof(WorkRAML), true);
 	SS_SetPhysMemMap(0x06000000, 0x07FFFFFF, WorkRAMH, sizeof(WorkRAMH), true);
 
-	CART_Init();
+	CART_Init(cartType, cartRom, cartRomSize);
 
 	const bool PAL = (smpcArea & SMPC_AREA__PAL_MASK) != 0;
 	const int32_t MasterClock = PAL ? 1734687500 : 1746818182;
@@ -522,4 +522,88 @@ int32_t satEmulateFrame(struct SatFrame* frame)
 	frame->soundFrames = SOUND_FlushOutput(frame->sound, frame->soundCapacity);
 	SMPC_UpdateOutput();
 	return end_ts;
+}
+
+// ---- Save states (after Mednafen's StateAction in ss.cpp)
+
+// The event list as each event's time and its place in the order.
+enum { EVENTCOPY_FIRST = SS_EVENT__SYNFIRST + 1, EVENTCOPY_BOUND = SS_EVENT__SYNLAST };
+
+static bool RestoreEvents(const int32_t* times, const uint8_t* order)
+{
+	bool used[SS_EVENT__COUNT] = { 0 };
+	struct event_list_entry* evt = &events[SS_EVENT__SYNFIRST];
+	for (size_t i = EVENTCOPY_FIRST; i < EVENTCOPY_BOUND; i++) {
+		const int32_t et = times[i - EVENTCOPY_FIRST];
+		const uint8_t eo = order[i - EVENTCOPY_FIRST];
+		if (eo < EVENTCOPY_FIRST || eo >= EVENTCOPY_BOUND || used[eo] || et < events[SS_EVENT__SYNFIRST].event_time) {
+			return false;
+		}
+		used[eo] = true;
+		events[i].event_time = et;
+		evt->next = &events[eo];
+		evt->next->prev = evt;
+		evt = evt->next;
+	}
+	evt->next = &events[SS_EVENT__SYNLAST];
+	evt->next->prev = evt;
+	for (size_t i = 0; i < SS_EVENT__COUNT; i++) {
+		if (i == SS_EVENT__SYNLAST) {
+			if (events[i].next != NULL) {
+				return false;
+			}
+		} else if (events[i].next->prev != &events[i] || events[i].next->event_time < events[i].event_time) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool satStateAction(struct StateMem* sm, bool load)
+{
+	static const char magic[8] = "armSAT1";
+	char m[8];
+	memcpy(m, magic, 8);
+	STATE_VAR(sm, load, m);
+	if (load && memcmp(m, magic, 8)) {
+		return false;
+	}
+	int32_t times[EVENTCOPY_BOUND - EVENTCOPY_FIRST];
+	uint8_t order[EVENTCOPY_BOUND - EVENTCOPY_FIRST];
+	{
+		struct event_list_entry* evt = events[SS_EVENT__SYNFIRST].next;
+		for (size_t i = EVENTCOPY_FIRST; i < EVENTCOPY_BOUND; i++) {
+			times[i - EVENTCOPY_FIRST] = events[i].event_time;
+			order[i - EVENTCOPY_FIRST] = evt - events;
+			evt = evt->next;
+		}
+	}
+	STATE_VAR(sm, load, next_event_ts);
+	STATE_VAR(sm, load, times);
+	STATE_VAR(sm, load, order);
+	STATE_VAR(sm, load, SH7095_mem_timestamp);
+	STATE_VAR(sm, load, SH7095_BusLock);
+	STATE_VAR(sm, load, SH7095_DB);
+	STATE_VAR(sm, load, WorkRAML);
+	STATE_VAR(sm, load, WorkRAMH);
+	STATE_VAR(sm, load, BackupRAM);
+	sh2StateAction(&CPU[0], sm, load);
+	sh2StateAction(&CPU[1], sm, load);
+	SCU_StateAction(sm, load);
+	SMPC_StateAction(sm, load);
+	CDB_StateAction(sm, load);
+	VDP1_StateAction(sm, load);
+	VDP2_StateAction(sm, load);
+	SOUND_StateAction(sm, load);
+	CART_StateAction(sm, load);
+	if (load) {
+		if (sm->failed) {
+			return false;
+		}
+		BackupRAM_Dirty = true;
+		if (!RestoreEvents(times, order)) {
+			InitEvents();
+		}
+	}
+	return !sm->failed;
 }

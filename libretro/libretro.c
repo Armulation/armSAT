@@ -1,0 +1,538 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * The libretro core. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#include "disc.h"
+#include "game.h"
+#include "libretro.h"
+#include "parts.h"
+#include "vdp2_render.h"
+
+static retro_environment_t environ_cb;
+static retro_video_refresh_t video_cb;
+static retro_audio_sample_batch_t audio_batch_cb;
+static retro_input_poll_t input_poll_cb;
+static retro_input_state_t input_state_cb;
+static retro_log_printf_t log_cb;
+
+static bool loaded;
+static bool pal;
+static char gamePath[4096];
+static char cartPath[4096];  // the cartridge's backup memory file
+static struct Disc* disc;
+static int discs, discIndex;
+static bool trayOpen;
+static struct SatGame game;
+static int cartFlushCountdown;
+
+// The emulator draws into this (up to 704x576), the frontend gets out (lines widened to one width).
+static uint32_t pixels[704 * 576];
+static int32_t lineWidths[576];
+static uint32_t out[704 * 576];
+static int16_t sound[2 * 4096];
+static int lastW, lastH;
+
+static void logNone(enum retro_log_level level, const char* fmt, ...)
+{
+	(void) level, (void) fmt;
+}
+
+unsigned retro_api_version(void)
+{
+	return RETRO_API_VERSION;
+}
+
+void retro_get_system_info(struct retro_system_info* info)
+{
+	memset(info, 0, sizeof(*info));
+	info->library_name = "armSAT";
+	info->library_version = "0.1";
+	info->valid_extensions = "cue|chd|m3u";
+	info->need_fullpath = true;
+	info->block_extract = false;
+}
+
+void retro_get_system_av_info(struct retro_system_av_info* info)
+{
+	info->geometry.base_width = 330;
+	info->geometry.base_height = pal ? 288 : 240;
+	info->geometry.max_width = 704;
+	info->geometry.max_height = 576;
+	// As Beetle Saturn shows it: 352 dots over 6/7 of a 4:3 screen's width.
+	info->geometry.aspect_ratio = 352.0f / (pal ? 256.0f : 240.0f) * 6.0f / 7.0f;
+	// Mednafen's frame rates (Beetle Saturn's notes explain the NTSC one).
+	info->timing.fps = pal ? 49.92012779552716 : 59.82650314089141;
+	info->timing.sample_rate = 44100;
+}
+
+// ---- Discs: the discs of an .m3u, swapped with the tray open
+
+static bool setEject(bool eject)
+{
+	trayOpen = eject;
+	if (!loaded) {
+		return true;
+	}
+	if (eject) {
+		CDB_SetDisc(true, NULL);
+	} else {
+		discClose(disc);
+		disc = discOpenIndex(gamePath, discIndex);
+		CDB_SetDisc(false, disc);
+	}
+	return true;
+}
+
+static bool getEject(void)
+{
+	return trayOpen;
+}
+
+static unsigned getImageIndex(void)
+{
+	return discIndex;
+}
+
+static bool setImageIndex(unsigned index)
+{
+	if (!trayOpen || (int) index >= discs) {
+		return false;
+	}
+	discIndex = index;
+	return true;
+}
+
+static unsigned getNumImages(void)
+{
+	return discs;
+}
+
+static bool replaceImage(unsigned index, const struct retro_game_info* info)
+{
+	(void) index, (void) info;
+	return false;
+}
+
+static bool addImage(void)
+{
+	return false;
+}
+
+void retro_set_environment(retro_environment_t cb)
+{
+	environ_cb = cb;
+	static struct retro_log_callback logging;
+	log_cb = cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging) ? logging.log : logNone;
+	bool noGame = false;
+	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
+	static struct retro_disk_control_callback diskControl = {
+		setEject, getEject, getImageIndex, setImageIndex, getNumImages, replaceImage, addImage,
+	};
+	cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, &diskControl);
+	static const struct retro_controller_description pads[] = {
+		{ "Control Pad", RETRO_DEVICE_JOYPAD },
+	};
+	static const struct retro_controller_info ports[] = { { pads, 1 }, { pads, 1 }, { NULL, 0 } };
+	cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*) ports);
+	static const struct retro_input_descriptor desc[] = {
+#define PAD(port) \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "D-Pad Left" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP, "D-Pad Up" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "D-Pad Down" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "D-Pad Right" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "A" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "B" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "C" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "X" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "Y" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "Z" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "L" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "R" }, \
+		{ port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },
+		PAD(0) PAD(1)
+#undef PAD
+		{ 0, 0, 0, 0, NULL },
+	};
+	cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) desc);
+	static const struct retro_variable options[] = {
+		{ "armsat_region", "System region (restart); Auto|Japan|North America|Europe" },
+		{ "armsat_cart", "Cartridge (restart); Auto|None|Backup Memory|1 MB RAM|4 MB RAM" },
+		{ "armsat_language", "BIOS language (restart; with the clock set from the host); English|German|French|Spanish|Italian|Japanese" },
+		{ "armsat_h_overscan", "Horizontal overscan; Show|Crop" },
+		{ "armsat_h_blend", "Horizontal blend (softens dithering); Off|On" },
+		{ NULL, NULL },
+	};
+	cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*) options);
+}
+
+void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
+void retro_set_audio_sample(retro_audio_sample_t cb) { (void) cb; }
+void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audio_batch_cb = cb; }
+void retro_set_input_poll(retro_input_poll_t cb) { input_poll_cb = cb; }
+void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
+void retro_set_controller_port_device(unsigned port, unsigned device) { (void) port, (void) device; }
+void retro_init(void) {}
+void retro_deinit(void) {}
+
+static const char* option(const char* key)
+{
+	struct retro_variable v = { key, NULL };
+	return environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) ? v.value : NULL;
+}
+
+static bool optionIs(const char* key, const char* value)
+{
+	const char* v = option(key);
+	return v && !strcmp(v, value);
+}
+
+static bool hasExtension(const char* path, const char* ext)
+{
+	size_t n = strlen(path), e = strlen(ext);
+	return n > e && !strcasecmp(path + n - e, ext);
+}
+
+static uint8_t* readFile(const char* path, size_t* size)
+{
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t* data = n > 0 ? malloc(n) : NULL;
+	if (data && fread(data, 1, n, f) != (size_t) n) {
+		free(data);
+		data = NULL;
+	}
+	fclose(f);
+	*size = data ? (size_t) n : 0;
+	return data;
+}
+
+// A file from the system folder.
+static uint8_t* readSystemFile(const char* name, size_t* size)
+{
+	const char* dir = NULL;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) || !dir) {
+		return NULL;
+	}
+	char path[4096];
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	return readFile(path, size);
+}
+
+static void applyVideoOptions(void)
+{
+	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionIs("armsat_h_overscan", "Crop"), optionIs("armsat_h_blend", "On"));
+}
+
+// The cartridge's backup memory to and from <saves>/<game>.bcr.
+static void cartBackupPath(void)
+{
+	const char* dir = NULL;
+	cartPath[0] = 0;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir) || !dir) {
+		return;
+	}
+	const char* base = strrchr(gamePath, '/');
+	base = base ? base + 1 : gamePath;
+	if (snprintf(cartPath, sizeof(cartPath), "%s/%s", dir, base) >= (int) sizeof(cartPath)) {
+		cartPath[0] = 0;
+		return;
+	}
+	char* dot = strrchr(cartPath, '.');
+	if (dot && dot > strrchr(cartPath, '/')) {
+		*dot = 0;
+	}
+	strncat(cartPath, ".bcr", sizeof(cartPath) - strlen(cartPath) - 1);
+}
+
+static void cartBackupLoad(void)
+{
+	size_t size, n;
+	uint8_t* mem = CART_BackupMemory(&size);
+	if (!mem || !cartPath[0]) {
+		return;
+	}
+	uint8_t* data = readFile(cartPath, &n);
+	if (data && n == size) {
+		memcpy(mem, data, size);
+	}
+	free(data);
+	CART_GetClearNVDirty();
+}
+
+static void cartBackupSave(void)
+{
+	size_t size;
+	uint8_t* mem = CART_BackupMemory(&size);
+	if (!mem || !cartPath[0]) {
+		return;
+	}
+	FILE* f = fopen(cartPath, "wb");
+	if (f) {
+		fwrite(mem, 1, size, f);
+		fclose(f);
+	}
+}
+
+bool retro_load_game(const struct retro_game_info* info)
+{
+	if (!info || !info->path) {
+		return false;
+	}
+	enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
+	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
+		return false;
+	}
+	snprintf(gamePath, sizeof(gamePath), "%s", info->path);
+	discs = hasExtension(info->path, ".m3u") ? discCount(info->path) : 1;
+	discIndex = 0;
+	disc = discOpenIndex(info->path, 0);
+	if (!disc) {
+		log_cb(RETRO_LOG_ERROR, "armSAT: can't read %s\n", info->path);
+		return false;
+	}
+	satIdentify(disc, &game);
+	log_cb(RETRO_LOG_INFO, "armSAT: product %s, areas %s\n", game.sgid, game.sgarea);
+
+	unsigned area = game.saturn ? game.area : SMPC_AREA_NA;
+	const char* region = option("armsat_region");
+	if (region && !strcmp(region, "Japan")) {
+		area = SMPC_AREA_JP;
+	} else if (region && !strcmp(region, "North America")) {
+		area = SMPC_AREA_NA;
+	} else if (region && !strcmp(region, "Europe")) {
+		area = SMPC_AREA_EU_PAL;
+	}
+	pal = (area & SMPC_AREA__PAL_MASK) != 0;
+
+	// Japan and Asia: the Japanese BIOS; elsewhere the North American/European one.
+	const bool jpBios = area == SMPC_AREA_JP || area == SMPC_AREA_ASIA_NTSC || area == SMPC_AREA_ASIA_PAL || area == SMPC_AREA_KR;
+	static const char* const jpNames[] = { "sega_101.bin", "sega_100.bin", "sega1003.bin", NULL };
+	static const char* const usNames[] = { "mpr-17933.bin", "sega_100a.bin", NULL };
+	size_t biosSize = 0;
+	uint8_t* bios = NULL;
+	for (const char* const* n = jpBios ? jpNames : usNames; *n && !bios; n++) {
+		bios = readSystemFile(*n, &biosSize);
+		if (bios && biosSize != 524288) {
+			free(bios);
+			bios = NULL;
+		}
+	}
+	if (!bios) {
+		log_cb(RETRO_LOG_ERROR, "armSAT: no BIOS in the system folder (%s)\n", jpBios ? "sega_101.bin" : "mpr-17933.bin");
+		return false;
+	}
+
+	int cart = game.cartKnown ? game.cartType : CART_BACKUP_MEM;
+	const char* c = option("armsat_cart");
+	if (c && !strcmp(c, "None")) {
+		cart = CART_NONE;
+	} else if (c && !strcmp(c, "Backup Memory")) {
+		cart = CART_BACKUP_MEM;
+	} else if (c && !strcmp(c, "1 MB RAM")) {
+		cart = CART_EXTRAM_1M;
+	} else if (c && !strcmp(c, "4 MB RAM")) {
+		cart = CART_EXTRAM_4M;
+	}
+	size_t romSize = 0;
+	uint8_t* rom = NULL;
+	if (cart == CART_ROM_18811 || cart == CART_ROM_19367) {
+		const char* name = cart == CART_ROM_18811 ? "mpr-18811-mx.ic1" : "mpr-19367-mx.ic1";
+		rom = readSystemFile(name, &romSize);
+		if (!rom) {
+			log_cb(RETRO_LOG_ERROR, "armSAT: this disc needs its ROM cartridge, %s, in the system folder\n", name);
+			free(bios);
+			return false;
+		}
+	}
+	const bool ok = satInit(bios, biosSize, area, cart, rom, romSize, game.hacks);
+	free(bios);
+	free(rom);
+	if (!ok) {
+		return false;
+	}
+	static const char* const languages[] = { "English", "German", "French", "Spanish", "Italian", "Japanese" };
+	uint8_t lang = 0;
+	const char* l = option("armsat_language");
+	for (uint8_t i = 0; l && i < 6; i++) {
+		if (!strcmp(l, languages[i])) {
+			lang = i;
+		}
+	}
+	time_t now = time(NULL);
+	struct tm ht;
+	localtime_r(&now, &ht);
+	SMPC_SetRTC(&ht, lang);
+	trayOpen = false;
+	CDB_SetDisc(false, disc);
+	cartBackupPath();
+	cartBackupLoad();
+	applyVideoOptions();
+	loaded = true;
+	return true;
+}
+
+bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t num)
+{
+	(void) type, (void) info, (void) num;
+	return false;
+}
+
+void retro_unload_game(void)
+{
+	if (!loaded) {
+		return;
+	}
+	cartBackupSave();
+	discClose(disc);
+	disc = NULL;
+	loaded = false;
+}
+
+unsigned retro_get_region(void)
+{
+	return pal ? RETRO_REGION_PAL : RETRO_REGION_NTSC;
+}
+
+// The pad's buttons in SMPC_SetPad's order (Z, Y, X, R, Up, Down, Left, Right, B, C, A, Start, -, -,
+// -, L), laid out as Beetle Saturn lays them out.
+static uint16_t readPad(unsigned port)
+{
+	static const unsigned ids[16] = {
+		RETRO_DEVICE_ID_JOYPAD_L, RETRO_DEVICE_ID_JOYPAD_X, RETRO_DEVICE_ID_JOYPAD_Y, RETRO_DEVICE_ID_JOYPAD_R2,
+		RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT, RETRO_DEVICE_ID_JOYPAD_RIGHT,
+		RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_R, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_START,
+		~0u, ~0u, ~0u, RETRO_DEVICE_ID_JOYPAD_L2,
+	};
+	uint16_t buttons = 0;
+	for (int i = 0; i < 16; i++) {
+		if (ids[i] != ~0u && input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, ids[i])) {
+			buttons |= 1 << i;
+		}
+	}
+	return buttons;
+}
+
+// The lines of the displayed rectangle at one width (the widest; narrower ones stretched).
+static void picture(const struct SatFrame* f, int* w, int* h)
+{
+	int width = 0;
+	for (int y = f->y; y < f->y + f->h; y++) {
+		width = MAX(width, lineWidths[y]);
+	}
+	if (width <= 4) {
+		width = 330;
+	}
+	for (int y = 0; y < f->h; y++) {
+		const uint32_t* src = pixels + (f->y + y) * f->pitch + f->x;
+		uint32_t* dst = out + y * width;
+		const int lw = lineWidths[f->y + y];
+		if (lw == width) {
+			memcpy(dst, src, width * sizeof(uint32_t));
+		} else if (lw > 4) {
+			for (int x = 0; x < width; x++) {
+				dst[x] = src[x * lw / width];
+			}
+		} else {
+			memset(dst, 0, width * sizeof(uint32_t));
+		}
+	}
+	*w = width;
+	*h = f->h;
+}
+
+void retro_run(void)
+{
+	bool updated = false;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
+		applyVideoOptions();
+	}
+	input_poll_cb();
+	SMPC_SetPad(0, readPad(0));
+	SMPC_SetPad(1, readPad(1));
+	struct SatFrame f = { pixels, 704, lineWidths, 0, 0, 0, 0, sound, 4096, 0, false, false };
+	satEmulateFrame(&f);
+	int w, h;
+	picture(&f, &w, &h);
+	if (w != lastW || h != lastH) {
+		struct retro_game_geometry g = { w, h, 704, 576, 352.0f / (pal ? 256.0f : 240.0f) * 6.0f / 7.0f * (pal ? 288.0f : 240.0f) / (f.interlaced ? h / 2 : h) };
+		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
+		lastW = w;
+		lastH = h;
+	}
+	video_cb(out, w, h, w * sizeof(uint32_t));
+	if (f.soundFrames > 0) {
+		audio_batch_cb(sound, f.soundFrames);
+	}
+	// The cartridge's backup memory written out a few seconds after it last changed.
+	if (CART_GetClearNVDirty()) {
+		cartFlushCountdown = 180;
+	} else if (cartFlushCountdown && !--cartFlushCountdown) {
+		cartBackupSave();
+	}
+}
+
+void retro_reset(void)
+{
+	SS_Reset(false);
+}
+
+// Save states: the machine's whole state (its size is the same every time).
+size_t retro_serialize_size(void)
+{
+	if (!loaded) {
+		return 0;
+	}
+	struct StateMem sm = { NULL, 0, 0, false };
+	satStateAction(&sm, false);
+	return sm.pos;
+}
+
+bool retro_serialize(void* data, size_t size)
+{
+	struct StateMem sm = { data, size, 0, false };
+	return loaded && satStateAction(&sm, false);
+}
+
+bool retro_unserialize(const void* data, size_t size)
+{
+	struct StateMem sm = { (uint8_t*) data, size, 0, false };
+	return loaded && satStateAction(&sm, true);
+}
+
+void retro_cheat_reset(void) {}
+void retro_cheat_set(unsigned index, bool enabled, const char* code) { (void) index, (void) enabled, (void) code; }
+
+// The console's own backup memory as the frontend's save file; work RAM for achievements.
+void* retro_get_memory_data(unsigned id)
+{
+	switch (id) {
+	case RETRO_MEMORY_SAVE_RAM:
+		return BackupRAM;
+	case RETRO_MEMORY_SYSTEM_RAM:
+		return WorkRAMH;
+	}
+	return NULL;
+}
+
+size_t retro_get_memory_size(unsigned id)
+{
+	switch (id) {
+	case RETRO_MEMORY_SAVE_RAM:
+		return sizeof(BackupRAM);
+	case RETRO_MEMORY_SYSTEM_RAM:
+		return sizeof(WorkRAMH);
+	}
+	return 0;
+}
