@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * satrun bios frames [disc]: runs headless. SATRUN_SHOTS=prefix saves pictures (PPM) at
- * SATRUN_AT=frame,frame...; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
+ * SATRUN_AT=frame,frame...; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -98,6 +98,13 @@ int main(int argc, char** argv)
 	if (!satInit(bios, biosSize, area)) {
 		fprintf(stderr, "the BIOS isn't 512 KiB\n");
 		return 1;
+	}
+	// The clock set from the host's, as Mednafen does by default (SATRUN_RTC=0 leaves it unset).
+	if (!getenv("SATRUN_RTC") || atoi(getenv("SATRUN_RTC"))) {
+		time_t now = time(NULL);
+		struct tm ht;
+		localtime_r(&now, &ht);
+		SMPC_SetRTC(&ht, 0);
 	}
 	if (argc > 3) {
 		struct Disc* disc = discOpen(argv[3]);

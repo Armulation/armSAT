@@ -1,0 +1,1669 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * VDP1 (sprites and polygons into the frame buffers). A C port of Mednafen 1.32.1's ss/vdp1.cpp,
+ * vdp1_common.h, vdp1_line.cpp, vdp1_poly.cpp and vdp1_sprite.cpp:
+ *
+ *   Mednafen Sega Saturn Emulation Module
+ *   Copyright (C) 2015-2020 Mednafen Team
+ *
+ *   This program is free software; you can redistribute it and/or modify it under the terms of the
+ *   GNU General Public License as published by the Free Software Foundation; either version 2 of the
+ *   License, or (at your option) any later version.
+ *
+ * The drawing functions were C++ templates over 13 flags; here they are one always-inline DrawLine()
+ * and generated wrappers (vdp1_tables.inc, made by tools/gen_vdp1_tables.py).
+ *
+ * Mednafen's TODOs: the timing of small lines (2-15 pixels) and of shrunken sprite lines without HSS;
+ * the 10-20% overhead approximated in AdjustDrawTiming(); 32-bit SH-2 writes to the registers; which
+ * registers reset; the frame buffer swap and automatic drawing start should be near the end of
+ * h-blank. */
+#include <stdlib.h>
+
+#include "parts.h"
+#include "sh2.h"
+
+enum { VDP1_UpdateTimingGran = 263 };
+enum { VDP1_IdleTimingGran = 1019 };
+enum { VDP1_SuspendResumeThreshold = 1000 };
+
+enum { TVMR_8BPP = 0x1, TVMR_ROTATE = 0x2, TVMR_HDTV = 0x4, TVMR_VBE = 0x8 };
+enum {
+	FBCR_FCT = 0x01,  // Frame buffer change trigger
+	FBCR_FCM = 0x02,  // Frame buffer change mode
+	FBCR_DIL = 0x04,  // Double interlace draw line (0 even, 1 odd)
+	FBCR_DIE = 0x08,  // Double interlace enable
+	FBCR_EOS = 0x10,  // Even/odd coordinate select (with HSS)
+};
+
+static INLINE int32_t sign_x_to_s32(unsigned bits, uint32_t v)
+{
+	return (int32_t) (v << (32 - bits)) >> (32 - bits);
+}
+
+struct Gouraud {
+	uint32_t g;
+	uint32_t intinc;
+	int32_t ginc[3];
+	int32_t error[3];
+	int32_t error_inc[3];
+	int32_t error_adj[3];
+};
+
+struct VileTex {
+	int32_t t;
+	int32_t tinc;
+	int32_t error;
+	int32_t error_inc;
+	int32_t error_adj;
+};
+
+struct line_vertex {
+	int32_t x, y;
+	uint16_t g;
+	int32_t t;
+};
+
+struct EdgeStepper {
+	uint32_t d_error, d_error_inc, d_error_adj;
+	int32_t d_error_cmp;
+	uint32_t x, x_inc;
+	uint32_t x_error, x_error_inc, x_error_adj;
+	int32_t x_error_cmp;
+	uint32_t y, y_inc;
+	uint32_t y_error, y_error_inc, y_error_adj;
+	int32_t y_error_cmp;
+	struct Gouraud g;
+};
+
+struct line_inner_data {
+	uint32_t xy;
+	uint32_t error;
+	bool drawn_ac;
+	uint32_t texel;  // must be 32-bit
+	struct VileTex t;
+	struct Gouraud g;
+	int32_t xy_inc[2];
+	uint32_t aa_xy_inc;
+	uint32_t term_xy;
+	int32_t error_cmp;
+	uint32_t error_inc;
+	uint32_t error_adj;
+	uint16_t color;
+};
+
+typedef uint32_t (*TexFetchFn)(uint32_t);
+
+struct line_data {
+	struct line_vertex p[2];
+	uint16_t color;
+	int32_t ec_count;
+	TexFetchFn tffn;
+	uint16_t CLUT[0x10];
+	uint32_t cb_or;
+	uint32_t tex_base;
+};
+
+struct prim_data {
+	struct EdgeStepper e[2];
+	struct VileTex big_t;
+	uint32_t tex_base;
+	int32_t iter;
+	bool need_line_resume;
+};
+
+static uint8_t spr_w_shift_tab[8];
+static uint8_t gouraud_lut[0x40];
+static struct line_data LineData;
+static struct line_inner_data LineInnerData;
+static struct prim_data PrimData;
+
+static int32_t SysClipX, SysClipY;
+static int32_t UserClipX0, UserClipY0, UserClipX1, UserClipY1;
+static int32_t LocalX, LocalY;
+
+static uint8_t TVMR;
+static uint8_t FBCR;
+static uint8_t PTMR;
+static uint8_t EDSR;
+
+static uint16_t* FBDrawWhichPtr;
+static bool FBDrawWhich;
+
+static bool DrawingActive;
+static uint32_t CurCommandAddr;
+static int32_t RetCommandAddr;
+static uint16_t LOPR;
+
+static sscpu_timestamp_t lastts;
+static int32_t CycleCounter;
+static int32_t CommandPhase;
+static uint16_t CommandData[0x10];
+static uint32_t DTACounter;
+
+static bool vb_status, hb_status;
+static bool vbcdpending;
+static bool FBManualPending;
+static bool FBVBErasePending;
+static bool FBVBEraseActive;
+static sscpu_timestamp_t FBVBEraseLastTS;
+static sscpu_timestamp_t LastRWTS;
+
+static uint16_t EWDR;  // Erase/write data
+static uint16_t EWLR;  // Erase/write upper left coordinate
+static uint16_t EWRR;  // Erase/write lower right coordinate
+
+static struct {
+	bool rot8;
+	uint32_t fb_x_mask;
+	uint32_t y_start;
+	uint32_t x_start;
+	uint32_t y_end;
+	uint32_t x_bound;
+	uint16_t fill_data;
+} EraseParams;
+
+static uint32_t EraseYCounter;
+static uint32_t InstantDrawSanityLimit;  // HORRIBLEHACK_VDP1INSTANT
+
+static uint16_t VRAM[0x40000];
+static uint16_t FB[2][0x20000];
+
+// ---- Gouraud shading and texture stepping (vdp1_common.h)
+
+static void GouraudSetup(struct Gouraud* G, const unsigned length, const uint16_t gstart, const uint16_t gend)
+{
+	G->g = gstart & 0x7FFF;
+	G->intinc = 0;
+	for (unsigned cc = 0; cc < 3; cc++) {
+		const int dg = ((gend >> (cc * 5)) & 0x1F) - ((gstart >> (cc * 5)) & 0x1F);
+		const unsigned abs_dg = abs(dg);
+		G->ginc[cc] = (uint32_t) ((dg >= 0) ? 1 : -1) << (cc * 5);
+		if (length <= abs_dg) {
+			G->error_inc[cc] = (abs_dg + 1) * 2;
+			G->error_adj[cc] = (length * 2);
+			G->error[cc] = abs_dg + 1 - (length * 2 + ((dg < 0) ? 1 : 0));
+			while (G->error[cc] >= 0) {
+				G->g += G->ginc[cc];
+				G->error[cc] -= G->error_adj[cc];
+			}
+			while (G->error_inc[cc] >= G->error_adj[cc]) {
+				G->intinc += G->ginc[cc];
+				G->error_inc[cc] -= G->error_adj[cc];
+			}
+		} else {
+			G->error_inc[cc] = abs_dg * 2;
+			G->error_adj[cc] = ((length - 1) * 2);
+			G->error[cc] = length - (length * 2 - ((dg < 0) ? 1 : 0));
+			if (G->error[cc] >= 0) {
+				G->g += G->ginc[cc];
+				G->error[cc] -= G->error_adj[cc];
+			}
+			if (G->error_inc[cc] >= G->error_adj[cc]) {
+				G->intinc += G->ginc[cc];
+				G->error_inc[cc] -= G->error_adj[cc];
+			}
+		}
+		G->error[cc] = ~G->error[cc];
+	}
+}
+
+static INLINE uint16_t GouraudApply(const struct Gouraud* G, uint16_t pix)
+{
+	uint16_t ret = pix & 0x8000;
+	ret |= gouraud_lut[((pix & (0x1F << 0)) + (G->g & (0x1F << 0))) >> 0] << 0;
+	ret |= gouraud_lut[((pix & (0x1F << 5)) + (G->g & (0x1F << 5))) >> 5] << 5;
+	ret |= gouraud_lut[((pix & (0x1F << 10)) + (G->g & (0x1F << 10))) >> 10] << 10;
+	return ret;
+}
+
+static INLINE void GouraudStep(struct Gouraud* G)
+{
+	G->g += G->intinc;
+	for (unsigned cc = 0; cc < 3; cc++) {
+		G->error[cc] -= G->error_inc[cc];
+		const uint32_t mask = (int32_t) G->error[cc] >> 31;
+		G->g += G->ginc[cc] & mask;
+		G->error[cc] += G->error_adj[cc] & mask;
+	}
+}
+
+static INLINE void VileTexSetup(struct VileTex* T, const unsigned length, const int32_t tstart, const int32_t tend, const int32_t sf, const int32_t tfudge)
+{
+	int dt = tend - tstart;
+	unsigned abs_dt = abs(dt);
+	T->t = (tstart * sf) | tfudge;
+	T->tinc = (dt >= 0) ? sf : -sf;
+	if (length <= abs_dt) {
+		T->error_inc = (abs_dt + 1) * 2;
+		T->error_adj = (length * 2);
+		T->error = abs_dt + 1 - (length * 2 + ((dt < 0) ? 1 : 0));
+	} else {
+		T->error_inc = abs_dt * 2;
+		T->error_adj = ((length - 1) * 2);
+		T->error = length - (length * 2 - ((dt < 0) ? 1 : 0));
+	}
+}
+
+static INLINE bool VileTexIncPending(const struct VileTex* T) { return T->error >= 0; }
+static INLINE int32_t VileTexDoPendingInc(struct VileTex* T)
+{
+	T->t += T->tinc;
+	T->error -= T->error_adj;
+	return T->t;
+}
+static INLINE void VileTexAddError(struct VileTex* T) { T->error += T->error_inc; }
+static INLINE int32_t VileTexPreStep(struct VileTex* T)
+{
+	while (T->error >= 0) {
+		T->t += T->tinc;
+		T->error -= T->error_adj;
+	}
+	T->error += T->error_inc;
+	return T->t;
+}
+
+// ---- Edges
+
+static void EdgeSetup(struct EdgeStepper* E, const bool gourauden, const struct line_vertex* p0, const struct line_vertex* p1, const int32_t dmax)
+{
+	int32_t dx = sign_x_to_s32(13, p1->x - p0->x);
+	int32_t dy = sign_x_to_s32(13, p1->y - p0->y);
+	int32_t abs_dx = abs(dx);
+	int32_t abs_dy = abs(dy);
+	int32_t max_adxdy = MAX(abs_dx, abs_dy);
+
+	E->x = p0->x;
+	E->x_inc = (dx >= 0) ? 1 : -1;
+	E->x_error_inc = (2 * abs_dx);
+	E->x_error_adj = -(2 * max_adxdy);
+	E->x_error = (max_adxdy - (2 * max_adxdy)) - 1;
+	E->x_error_cmp = (dy < 0) ? -1 : 0;
+
+	E->y = p0->y;
+	E->y_inc = (dy >= 0) ? 1 : -1;
+	E->y_error_inc = (2 * abs_dy);
+	E->y_error_adj = -(2 * max_adxdy);
+	E->y_error = (max_adxdy - (2 * max_adxdy)) - 1;
+	E->y_error_cmp = (dx < 0) ? -1 : 0;
+
+	E->d_error = dmax - (2 * dmax) - 1;
+	E->d_error_inc = (2 * max_adxdy);
+	E->d_error_adj = -(2 * dmax);
+	E->d_error_cmp = (((abs_dy > abs_dx) ? dy : dx) < 0) ? -1 : 0;
+
+	E->x_error <<= (32 - 13);
+	E->x_error_inc <<= (32 - 13);
+	E->x_error_adj <<= (32 - 13);
+	E->x_error_cmp = (uint32_t) E->x_error_cmp << (32 - 13);
+
+	E->y_error <<= (32 - 13);
+	E->y_error_inc <<= (32 - 13);
+	E->y_error_adj <<= (32 - 13);
+	E->y_error_cmp = (uint32_t) E->y_error_cmp << (32 - 13);
+
+	E->d_error <<= (32 - 13);
+	E->d_error_inc <<= (32 - 13);
+	E->d_error_adj <<= (32 - 13);
+	E->d_error_cmp = (uint32_t) E->d_error_cmp << (32 - 13);
+
+	if (gourauden) {
+		GouraudSetup(&E->g, max_adxdy + 1, p0->g, p1->g);
+	}
+}
+
+static INLINE void EdgeGetVertex(const struct EdgeStepper* E, const bool gourauden, struct line_vertex* p)
+{
+	p->x = E->x;
+	p->y = E->y;
+	if (gourauden) {
+		p->g = E->g.g;
+	}
+}
+
+static INLINE void EdgeStep(struct EdgeStepper* E, const bool gourauden)
+{
+	E->d_error += E->d_error_inc;
+	if ((int32_t) E->d_error >= E->d_error_cmp) {
+		E->d_error += E->d_error_adj;
+
+		E->x_error += E->x_error_inc;
+		{
+			const uint32_t x_mask = -((int32_t) E->x_error >= E->x_error_cmp);
+			E->x += E->x_inc & x_mask;
+			E->x_error += E->x_error_adj & x_mask;
+		}
+
+		E->y_error += E->y_error_inc;
+		{
+			const uint32_t y_mask = -((int32_t) E->y_error >= E->y_error_cmp);
+			E->y += E->y_inc & y_mask;
+			E->y_error += E->y_error_adj & y_mask;
+		}
+
+		if (gourauden) {
+			GouraudStep(&E->g);
+		}
+	}
+}
+
+// ---- Pixels and lines
+
+static INLINE int32_t PlotPixel(const bool die, const unsigned bpp8, const bool MSBOn, const bool MeshEn, const bool GouraudEn, const bool HalfFGEn, const bool HalfBGEn,
+	int32_t x, int32_t y, uint16_t pix, bool transparent, const struct Gouraud* g)
+{
+	int32_t ret = 0;
+	uint16_t* fbyptr;
+
+	if (die) {
+		fbyptr = &FBDrawWhichPtr[((y >> 1) & 0xFF) << 9];
+		transparent |= ((y & 1) != (bool) (FBCR & FBCR_DIL));
+	} else {
+		fbyptr = &FBDrawWhichPtr[(y & 0xFF) << 9];
+	}
+
+	if (MeshEn) {
+		transparent |= (x ^ y) & 1;
+	}
+
+	if (bpp8) {
+		if (MSBOn) {
+			pix = (fbyptr[((x >> 1) & 0x1FF)] | 0x8000) >> (((x & 1) ^ 1) << 3);
+			ret += 5;
+		} else if (HalfBGEn) {
+			ret += 5;
+		}
+		if (!transparent) {
+			if (bpp8 == 2) {  // 8 bpp and rotated
+				ne16_wbo_be8(fbyptr, (x & 0x1FF) | ((y & 0x100) << 1), pix);
+			} else {
+				ne16_wbo_be8(fbyptr, x & 0x3FF, pix);
+			}
+		}
+		ret++;
+	} else {
+		uint16_t* const p = &fbyptr[x & 0x1FF];
+		if (MSBOn) {
+			pix = *p | 0x8000;
+			ret += 5;
+		} else {
+			if (HalfBGEn) {
+				uint16_t bg_pix = *p;
+				ret += 5;
+				if (bg_pix & 0x8000) {
+					if (HalfFGEn) {
+						if (GouraudEn) {
+							pix = GouraudApply(g, pix);
+						}
+						pix = ((pix + bg_pix) - ((pix ^ bg_pix) & 0x8421)) >> 1;
+					} else {
+						if (GouraudEn) {
+							pix = 0;
+						} else {
+							pix = ((bg_pix & 0x7BDE) >> 1) | (bg_pix & 0x8000);
+						}
+					}
+				} else {
+					if (HalfFGEn) {
+						if (GouraudEn) {
+							pix = GouraudApply(g, pix);
+						}
+					} else {
+						if (GouraudEn) {
+							pix = 0;
+						} else {
+							pix = bg_pix;
+						}
+					}
+				}
+			} else {
+				if (GouraudEn) {
+					pix = GouraudApply(g, pix);
+				}
+				if (HalfFGEn) {
+					pix = ((pix & 0x7BDE) >> 1) | (pix & 0x8000);
+				}
+			}
+		}
+		if (!transparent) {
+			*p = pix;
+		}
+		ret++;
+	}
+	return ret;
+}
+
+// Not sure of this overhead's exact nature, probably frame buffer and VRAM refresh and something
+// else; 8 bpp timing is best-case-ish (Mednafen). Returns 0 for 0 cycles.
+static INLINE int32_t AdjustDrawTiming(const int32_t cycles)
+{
+	uint32_t extra_cycles;
+	DTACounter += cycles * ((TVMR & TVMR_8BPP) ? 24 : 48);
+	extra_cycles = DTACounter >> 8;
+	DTACounter &= 0xFF;
+	return cycles + extra_cycles;
+}
+
+// (Mednafen: possible problem with AA and drawn_ac.)
+#define PBODY(pxy) \
+	{ \
+		const uint32_t px = (uint16_t) (pxy); \
+		const uint32_t py = (pxy) >> 16; \
+		bool clipped; \
+		if (UserClipEn && !UserClipMode) { \
+			clipped = ((uclipo1 - pxy) | (pxy - uclipo0)) & 0x80008000; \
+		} else { \
+			clipped = (clipo - pxy) & 0x80008000; \
+		} \
+		if (UNLIKELY((clipped ^ lid.drawn_ac) & clipped)) { \
+			return ret; \
+		} \
+		lid.drawn_ac &= clipped; \
+		if (UserClipEn) { \
+			if (!UserClipMode) { \
+				clipped |= (bool) ((clipo - pxy) & 0x80008000); \
+			} else { \
+				clipped |= !(((uclipo1 - pxy) | (pxy - uclipo0)) & 0x80008000); \
+			} \
+		} \
+		ret += PlotPixel(die, bpp8, MSBOn, MeshEn, GouraudEn, HalfFGEn, HalfBGEn, px, py, pix, transparent | clipped, &lid.g); \
+	}
+
+static INLINE int32_t DrawLine(const bool AA, const bool Textured, const bool die, const unsigned bpp8, const bool MSBOn, const bool UserClipEn, const bool UserClipMode,
+	const bool MeshEn, const bool ECD, const bool SPD, const bool GouraudEn, const bool HalfFGEn, const bool HalfBGEn, bool* need_line_resume)
+{
+	const uint32_t clipo = ((SysClipY & 0x3FF) << 16) | (SysClipX & 0x3FF);
+	const uint32_t uclipo0 = ((UserClipY0 & 0x3FF) << 16) | (UserClipX0 & 0x3FF);
+	const uint32_t uclipo1 = ((UserClipY1 & 0x3FF) << 16) | (UserClipX1 & 0x3FF);
+	struct line_inner_data lid = LineInnerData;
+	int32_t ret = 0;
+
+	do {
+		bool transparent;
+		uint16_t pix;
+
+		if (Textured) {
+			while (VileTexIncPending(&lid.t)) {
+				int32_t tx = VileTexDoPendingInc(&lid.t);
+				lid.texel = LineData.tffn(tx);
+				if (!ECD && UNLIKELY(LineData.ec_count <= 0)) {
+					return ret;
+				}
+			}
+			VileTexAddError(&lid.t);
+			transparent = (SPD && ECD) ? false : (lid.texel >> 31);
+			pix = lid.texel;
+		} else {
+			pix = lid.color;
+			transparent = !SPD;
+		}
+
+		lid.xy = (lid.xy + lid.xy_inc[0]) & 0x07FF07FF;
+		lid.error += lid.error_inc;
+		if ((int32_t) lid.error >= lid.error_cmp) {
+			lid.error += lid.error_adj;
+			if (AA) {
+				const uint32_t aa_xy = (lid.xy + lid.aa_xy_inc) & 0x07FF07FF;
+				PBODY(aa_xy);
+			}
+			lid.xy = (lid.xy + lid.xy_inc[1]) & 0x07FF07FF;
+		}
+
+		PBODY(lid.xy);
+
+		if (GouraudEn) {
+			GouraudStep(&lid.g);
+		}
+
+		if (UNLIKELY(ret >= VDP1_SuspendResumeThreshold) && lid.xy != lid.term_xy) {
+			LineInnerData.xy = lid.xy;
+			LineInnerData.error = lid.error;
+			LineInnerData.drawn_ac = lid.drawn_ac;
+			if (Textured) {
+				LineInnerData.texel = lid.texel;
+				LineInnerData.t = lid.t;
+			}
+			if (GouraudEn) {
+				LineInnerData.g = lid.g;
+			}
+			*need_line_resume = true;
+			return ret;
+		}
+	} while (LIKELY(lid.xy != lid.term_xy));
+
+	return ret;
+}
+
+typedef int32_t (*LineFn)(bool* need_line_resume);
+// LineFuncTab_{Line,Poly,Sprite}[die][bpp8][mode bits 6-10][color calculation, 8 = MSB on]
+#include "vdp1_tables.inc"
+
+// ---- Texture fetching
+
+static INLINE uint32_t TexFetch(const unsigned ECDSPDMode, uint32_t x)
+{
+	const uint32_t base = LineData.tex_base;
+	const bool ECD = ECDSPDMode & 0x10;
+	const bool SPD = ECDSPDMode & 0x08;
+	const unsigned ColorMode = ECDSPDMode & 0x07;
+	uint32_t rtd;
+	uint32_t ret_or = 0;
+
+	switch (ColorMode) {
+	default:
+	case 0:  // 16 colors, color bank
+		rtd = (VRAM[(base + (x >> 2)) & 0x3FFFF] >> (((x & 0x3) ^ 0x3) << 2)) & 0xF;
+		if (!ECD && rtd == 0xF) {
+			LineData.ec_count--;
+			return -1;
+		}
+		ret_or = LineData.cb_or;
+		if (!SPD) {
+			ret_or |= (int32_t) (rtd - 1) >> 31;
+		}
+		return rtd | ret_or;
+	case 1:  // 16 colors, lookup table
+		rtd = (VRAM[(base + (x >> 2)) & 0x3FFFF] >> (((x & 0x3) ^ 0x3) << 2)) & 0xF;
+		if (!ECD && rtd == 0xF) {
+			LineData.ec_count--;
+			return -1;
+		}
+		if (!SPD) {
+			ret_or |= (int32_t) (rtd - 1) >> 31;
+		}
+		return LineData.CLUT[rtd] | ret_or;
+	case 2:  // 64 colors, color bank
+	case 3:  // 128 colors, color bank
+	case 4:  // 256 colors, color bank
+		rtd = (VRAM[(base + (x >> 1)) & 0x3FFFF] >> (((x & 0x1) ^ 0x1) << 3)) & 0xFF;
+		if (!ECD && rtd == 0xFF) {
+			LineData.ec_count--;
+			return -1;
+		}
+		ret_or = LineData.cb_or;
+		if (!SPD) {
+			ret_or |= (int32_t) (rtd - 1) >> 31;
+		}
+		return (rtd & (ColorMode == 2 ? 0x3F : ColorMode == 3 ? 0x7F : 0xFF)) | ret_or;
+	case 5:  // 32K colors, RGB
+	case 6:
+	case 7:
+		if (ColorMode >= 6) {
+			rtd = VRAM[0];
+		} else {
+			rtd = VRAM[(base + x) & 0x3FFFF];
+		}
+		if (!ECD && (rtd & 0xC000) == 0x4000) {
+			LineData.ec_count--;
+			return -1;
+		}
+		if (!SPD) {
+			ret_or |= (int32_t) (rtd - 0x4000) >> 31;
+		}
+		return rtd | ret_or;
+	}
+}
+
+#define TF(a) \
+	static uint32_t TexFetch_##a(uint32_t x) { return TexFetch(a, x); }
+TF(0x00) TF(0x01) TF(0x02) TF(0x03) TF(0x04) TF(0x05) TF(0x06) TF(0x07)
+TF(0x08) TF(0x09) TF(0x0A) TF(0x0B) TF(0x0C) TF(0x0D) TF(0x0E) TF(0x0F)
+TF(0x10) TF(0x11) TF(0x12) TF(0x13) TF(0x14) TF(0x15) TF(0x16) TF(0x17)
+TF(0x18) TF(0x19) TF(0x1A) TF(0x1B) TF(0x1C) TF(0x1D) TF(0x1E) TF(0x1F)
+#undef TF
+
+static const TexFetchFn TexFetchTab[0x20] = {
+	TexFetch_0x00, TexFetch_0x01, TexFetch_0x02, TexFetch_0x03, TexFetch_0x04, TexFetch_0x05, TexFetch_0x06, TexFetch_0x07,
+	TexFetch_0x08, TexFetch_0x09, TexFetch_0x0A, TexFetch_0x0B, TexFetch_0x0C, TexFetch_0x0D, TexFetch_0x0E, TexFetch_0x0F,
+	TexFetch_0x10, TexFetch_0x11, TexFetch_0x12, TexFetch_0x13, TexFetch_0x14, TexFetch_0x15, TexFetch_0x16, TexFetch_0x17,
+	TexFetch_0x18, TexFetch_0x19, TexFetch_0x1A, TexFetch_0x1B, TexFetch_0x1C, TexFetch_0x1D, TexFetch_0x1E, TexFetch_0x1F,
+};
+
+static bool SetupDrawLine(int32_t* const cycle_counter, const bool AA, const bool Textured, const uint16_t mode)
+{
+	const bool HSS = (mode & 0x1000);
+	const bool PCD = (mode & 0x800);
+	const bool UserClipEn = (mode & 0x400);
+	const bool UserClipMode = (mode & 0x200);
+	const bool GouraudEn = (mode & 0x8004) == 0x4;
+	struct line_vertex p0 = LineData.p[0];
+	struct line_vertex p1 = LineData.p[1];
+	struct line_inner_data* const lid = &LineInnerData;
+	bool clipped = false;
+
+	p0.x &= 0x1FFF;
+	p0.y &= 0x1FFF;
+	p1.x &= 0x1FFF;
+	p1.y &= 0x1FFF;
+
+	if (!PCD) {
+		bool swapped = false;
+		*cycle_counter += 4;
+		if (UserClipEn && !UserClipMode) {
+			// System clipping is ignored for the pre-clip with UserClipEn 1 and UserClipMode 0.
+			clipped |= (bool) ((((UserClipX1 - p0.x) & (UserClipX1 - p1.x)) | ((p0.x - UserClipX0) & (p1.x - UserClipX0))) & 0x1000);
+			clipped |= (bool) ((((UserClipY1 - p0.y) & (UserClipY1 - p1.y)) | ((p0.y - UserClipY0) & (p1.y - UserClipY0))) & 0x1000);
+			swapped = (p0.y == p1.y) & ((p0.x < UserClipX0) | (p0.x > UserClipX1));
+		} else {
+			clipped |= (bool) ((((SysClipX - p0.x) & (SysClipX - p1.x)) | (p0.x & p1.x)) & 0x1000);
+			clipped |= (bool) ((((SysClipY - p0.y) & (SysClipY - p1.y)) | (p0.y & p1.y)) & 0x1000);
+			swapped = (p0.y == p1.y) & (p0.x > SysClipX);
+		}
+		// The VDP1 reduces a clipped line to a point, which can show in the frame buffer under
+		// some conditions of coordinate precision.
+		if (clipped) {
+			p1 = p0;
+		} else if (swapped) {
+			struct line_vertex tmp = p0;
+			p0 = p1;
+			p1 = tmp;
+		}
+	}
+
+	*cycle_counter += 8;
+
+	const int32_t dx = sign_x_to_s32(13, p1.x - p0.x);
+	const int32_t dy = sign_x_to_s32(13, p1.y - p0.y);
+	const int32_t abs_dx = abs(dx);
+	const int32_t abs_dy = abs(dy);
+	const int32_t max_adx_ady = MAX(abs_dx, abs_dy);
+	const int32_t x_inc = (dx >= 0) ? 1 : -1;
+	const int32_t y_inc = (dy >= 0) ? 1 : -1;
+	const int32_t lid_x_inc = (x_inc & 0x7FF) << 0;
+	const int32_t lid_y_inc = (y_inc & 0x7FF) << 16;
+
+	lid->xy = (p0.x & 0x7FF) + ((p0.y & 0x7FF) << 16);
+	lid->term_xy = (p1.x & 0x7FF) + ((p1.y & 0x7FF) << 16);
+	lid->drawn_ac = true;  // Drawn all-clipped
+	lid->color = LineData.color;
+
+	if (GouraudEn) {
+		GouraudSetup(&lid->g, max_adx_ady + 1, p0.g, p1.g);
+	}
+
+	if (Textured) {
+		LineData.ec_count = 2;  // Before tffn()
+		if (UNLIKELY(max_adx_ady < abs(p1.t - p0.t) && HSS)) {
+			LineData.ec_count = 0x7FFFFFFF;
+			VileTexSetup(&lid->t, max_adx_ady + 1, p0.t >> 1, p1.t >> 1, 2, (bool) (FBCR & FBCR_EOS));
+		} else {
+			VileTexSetup(&lid->t, max_adx_ady + 1, p0.t, p1.t, 1, 0);
+		}
+		lid->texel = LineData.tffn(lid->t.t);
+	}
+
+	{
+		int32_t aa_x_inc;
+		int32_t aa_y_inc;
+		if (abs_dy > abs_dx) {
+			if (y_inc < 0) {
+				aa_x_inc = (x_inc >> 31);
+				aa_y_inc = -(x_inc >> 31);
+			} else {
+				aa_x_inc = -(~x_inc >> 31);
+				aa_y_inc = (~x_inc >> 31);
+			}
+		} else {
+			if (x_inc < 0) {
+				aa_x_inc = -(~y_inc >> 31);
+				aa_y_inc = -(~y_inc >> 31);
+			} else {
+				aa_x_inc = (y_inc >> 31);
+				aa_y_inc = (y_inc >> 31);
+			}
+		}
+		lid->aa_xy_inc = (aa_x_inc & 0x7FF) + ((aa_y_inc & 0x7FF) << 16);
+	}
+
+	if (abs_dy > abs_dx) {
+		lid->error_inc = (2 * abs_dx);
+		lid->error_adj = -(2 * abs_dy);
+		lid->error = (abs_dy - (2 * abs_dy)) - 1;
+		lid->error_cmp = 0;
+		if (dy < 0 && !AA) {
+			lid->error_cmp--;
+		}
+		lid->error -= lid->error_inc;
+		lid->xy = (lid->xy + (0x8000000 - lid_y_inc)) & 0x07FF07FF;
+		lid->xy_inc[0] = lid_y_inc;
+		lid->xy_inc[1] = lid_x_inc;
+	} else {
+		lid->error_inc = (2 * abs_dy);
+		lid->error_adj = -(2 * abs_dx);
+		lid->error = (abs_dx - (2 * abs_dx)) - 1;
+		lid->error_cmp = 0;
+		if (dx < 0 && !AA) {
+			lid->error_cmp--;
+		}
+		lid->error -= lid->error_inc;
+		lid->xy = (lid->xy + (0x800 - lid_x_inc)) & 0x07FF07FF;
+		lid->xy_inc[0] = lid_x_inc;
+		lid->xy_inc[1] = lid_y_inc;
+	}
+	if (AA) {
+		lid->error++;
+		lid->error_cmp++;
+	}
+
+	lid->error_inc <<= 32 - 13;
+	lid->error_adj <<= 32 - 13;
+	lid->error <<= 32 - 13;
+	lid->error_cmp = (uint32_t) lid->error_cmp << (32 - 13);
+
+	return clipped;
+}
+
+static INLINE unsigned Bpp8Index(void)
+{
+	return (TVMR & TVMR_8BPP) ? ((TVMR & TVMR_ROTATE) ? 2 : 1) : 0;
+}
+
+// The SPD bit passed to the line drawing doubles as "opaque" (1) or "transparent" (0) for untextured
+// primitives (Mednafen).
+static INLINE bool SPDOpaque(const uint16_t mode)
+{
+	return (((mode >> 3) & 0x7) < 0x6) ? ((int32_t) (TexFetchTab[(mode >> 3) & 0x1F](0xFFFFFFFF)) >= 0) : true;
+}
+
+// ---- Lines and polylines (vdp1_line.cpp)
+
+static int32_t RESUME_Line(const uint16_t* cmd_data)
+{
+	const uint16_t mode = cmd_data[0x2];
+	const LineFn fnptr = LineFuncTab_Line[(bool) (FBCR & FBCR_DIE)][Bpp8Index()][((mode >> 6) & 0x1E) | SPDOpaque(mode)][(mode & 0x8000) ? 8 : (mode & 0x7)];
+	const uint32_t num_lines = (cmd_data[0] & 0x1) ? 4 : 1;
+	uint32_t iter = PrimData.iter;
+	int32_t ret = 0;
+
+	if (UNLIKELY(PrimData.need_line_resume)) {
+		PrimData.need_line_resume = false;
+		goto ResumeLine;
+	}
+
+	if (iter < num_lines) {
+		do {
+			LineData.p[0].x = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalX;
+			LineData.p[0].y = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalY;
+			LineData.p[1].x = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalX;
+			LineData.p[1].y = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalY;
+			if (mode & 0x4) {  // Gouraud
+				const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+				ret += 2;
+				LineData.p[0].g = gtb[(iter + 0) & 0x3];
+				LineData.p[1].g = gtb[(iter + 1) & 0x3];
+			}
+			SetupDrawLine(&ret, false, false, mode);
+		ResumeLine:;
+			ret += AdjustDrawTiming(fnptr(&PrimData.need_line_resume));
+			if (UNLIKELY(PrimData.need_line_resume)) {
+				break;
+			}
+		} while (++iter < num_lines && ret < VDP1_SuspendResumeThreshold);
+	}
+	PrimData.iter = iter;
+	return ret;
+}
+
+static int32_t CMD_Line(const uint16_t* cmd_data)
+{
+	LineData.tex_base = 0;
+	LineData.color = cmd_data[0x3];
+	PrimData.iter = 0;
+	PrimData.need_line_resume = false;
+	return 1;
+}
+
+// ---- Polygons (vdp1_poly.cpp) and sprites (vdp1_sprite.cpp)
+
+// e0 and e1 stay separate copies: a workaround for GCC bug 113255 (Mednafen).
+static INLINE int32_t PrimResumeBase(const bool gourauden, const bool sprite, const uint16_t* cmd_data)
+{
+	const uint16_t mode = cmd_data[0x2];
+	LineFn fnptr;
+	if (sprite) {
+		fnptr = LineFuncTab_Sprite[(bool) (FBCR & FBCR_DIE)][Bpp8Index()][(mode >> 6) & 0x1F][(mode & 0x8000) ? 8 : (mode & 0x7)];
+		LineData.tffn = TexFetchTab[(mode >> 3) & 0x1F];
+	} else {
+		fnptr = LineFuncTab_Poly[(bool) (FBCR & FBCR_DIE)][Bpp8Index()][((mode >> 6) & 0x1E) | SPDOpaque(mode)][(mode & 0x8000) ? 8 : (mode & 0x7)];
+	}
+	struct EdgeStepper e0 = PrimData.e[0];
+	struct EdgeStepper e1 = PrimData.e[1];
+	struct VileTex big_t = PrimData.big_t;
+	const uint32_t tex_base = PrimData.tex_base;
+	int32_t iter = PrimData.iter;
+	int32_t ret = 0;
+
+	if (UNLIKELY(PrimData.need_line_resume)) {
+		PrimData.need_line_resume = false;
+		goto ResumeLine;
+	}
+
+	if (iter >= 0) {
+		do {
+			EdgeGetVertex(&e0, gourauden, &LineData.p[0]);
+			EdgeGetVertex(&e1, gourauden, &LineData.p[1]);
+			if (sprite) {
+				LineData.tex_base = tex_base + VileTexPreStep(&big_t);
+			}
+			if (!SetupDrawLine(&ret, true, sprite, mode) || !iter) {
+			ResumeLine:;
+				ret += AdjustDrawTiming(fnptr(&PrimData.need_line_resume));
+				if (UNLIKELY(PrimData.need_line_resume)) {
+					break;
+				}
+			}
+			EdgeStep(&e0, gourauden);
+			EdgeStep(&e1, gourauden);
+		} while (LIKELY(--iter >= 0 && ret < VDP1_SuspendResumeThreshold));
+	}
+
+	PrimData.e[0] = e0;
+	PrimData.e[1] = e1;
+	if (sprite) {
+		PrimData.big_t = big_t;
+	}
+	PrimData.iter = iter;
+	return ret;
+}
+
+static int32_t RESUME_Polygon(const uint16_t* cmd_data)
+{
+	if (cmd_data[0x2] & 0x4) {
+		return PrimResumeBase(true, false, cmd_data);
+	}
+	return PrimResumeBase(false, false, cmd_data);
+}
+
+static int32_t RESUME_Sprite(const uint16_t* cmd_data)
+{
+	if (cmd_data[0x2] & 0x4) {
+		return PrimResumeBase(true, true, cmd_data);
+	}
+	return PrimResumeBase(false, true, cmd_data);
+}
+
+static INLINE int32_t QuadDMax(const struct line_vertex* p)
+{
+	int32_t dmax;
+	dmax = abs(sign_x_to_s32(13, p[3].x - p[0].x));
+	dmax = MAX(dmax, abs(sign_x_to_s32(13, p[3].y - p[0].y)));
+	dmax = MAX(dmax, abs(sign_x_to_s32(13, p[2].x - p[1].x)));
+	dmax = MAX(dmax, abs(sign_x_to_s32(13, p[2].y - p[1].y)));
+	return dmax & 0xFFF;
+}
+
+static int32_t CMD_Polygon(const uint16_t* cmd_data)
+{
+	const bool gourauden = cmd_data[0x2] & 0x4;
+	struct line_vertex p[4];
+	int32_t ret = 0;
+
+	LineData.tex_base = 0;
+	LineData.color = cmd_data[0x3];
+	for (unsigned i = 0; i < 4; i++) {
+		p[i].x = sign_x_to_s32(13, cmd_data[0x6 + (i << 1)]) + LocalX;
+		p[i].y = sign_x_to_s32(13, cmd_data[0x7 + (i << 1)]) + LocalY;
+		p[i].g = 0;
+		p[i].t = 0;
+	}
+	if (gourauden) {
+		const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+		ret += 4;
+		for (unsigned i = 0; i < 4; i++) {
+			p[i].g = gtb[i];
+		}
+	}
+	const int32_t dmax = QuadDMax(p);
+	EdgeSetup(&PrimData.e[0], gourauden, &p[0], &p[3], dmax);
+	EdgeSetup(&PrimData.e[1], gourauden, &p[1], &p[2], dmax);
+	PrimData.iter = dmax;
+	PrimData.need_line_resume = false;
+	return ret;
+}
+
+enum { FORMAT_NORMAL = 0, FORMAT_SCALED, FORMAT_DISTORTED };
+
+static INLINE int32_t SpriteBase(const unsigned format, const uint16_t* cmd_data)
+{
+	const unsigned dir = (cmd_data[0] >> 4) & 0x3;
+	const uint16_t mode = cmd_data[0x2];
+	const unsigned cm = (mode >> 3) & 0x7;
+	const uint16_t color = cmd_data[0x3];
+	const uint32_t w = ((cmd_data[0x5] >> 8) & 0x3F) << 3;
+	const uint32_t h = cmd_data[0x5] & 0xFF;
+	struct line_vertex p[4];
+	int32_t ret = 0;
+
+	memset(p, 0, sizeof(p));
+	LineData.color = cmd_data[0x3];
+
+	if (format == FORMAT_DISTORTED) {
+		for (unsigned i = 0; i < 4; i++) {
+			p[i].x = sign_x_to_s32(13, cmd_data[0x6 + (i << 1)]) + LocalX;
+			p[i].y = sign_x_to_s32(13, cmd_data[0x7 + (i << 1)]) + LocalY;
+		}
+	} else if (format == FORMAT_NORMAL) {
+		p[0].x = sign_x_to_s32(13, cmd_data[0x6]) + LocalX;
+		p[0].y = sign_x_to_s32(13, cmd_data[0x7]) + LocalY;
+		p[1].x = p[0].x + (MAX(w, 1u) - 1);
+		p[1].y = p[0].y;
+		p[2].x = p[1].x;
+		p[2].y = p[0].y + (MAX(h, 1u) - 1);
+		p[3].x = p[0].x;
+		p[3].y = p[2].y;
+	} else {
+		const unsigned zp = (cmd_data[0] >> 8) & 0xF;
+		int32_t zp_x = sign_x_to_s32(13, cmd_data[0x6]);
+		int32_t zp_y = sign_x_to_s32(13, cmd_data[0x7]);
+		int32_t disp_w = sign_x_to_s32(13, cmd_data[0x8]);
+		int32_t disp_h = sign_x_to_s32(13, cmd_data[0x9]);
+		int32_t alt_x = sign_x_to_s32(13, cmd_data[0xA]);
+		int32_t alt_y = sign_x_to_s32(13, cmd_data[0xB]);
+
+		for (unsigned i = 0; i < 4; i++) {
+			p[i].x = zp_x;
+			p[i].y = zp_y;
+		}
+		switch (zp >> 2) {
+		case 0x0:
+			p[2].y = alt_y;
+			p[3].y = alt_y;
+			break;
+		case 0x1:
+			p[2].y += disp_h;
+			p[3].y += disp_h;
+			break;
+		case 0x2:
+			p[0].y -= disp_h >> 1;
+			p[1].y -= disp_h >> 1;
+			p[2].y += (disp_h + 1) >> 1;
+			p[3].y += (disp_h + 1) >> 1;
+			break;
+		case 0x3:
+			p[0].y -= disp_h;
+			p[1].y -= disp_h;
+			break;
+		}
+		switch (zp & 0x3) {
+		case 0x0:
+			p[1].x = alt_x;
+			p[2].x = alt_x;
+			break;
+		case 0x1:
+			p[1].x += disp_w;
+			p[2].x += disp_w;
+			break;
+		case 0x2:
+			p[0].x -= disp_w >> 1;
+			p[1].x += (disp_w + 1) >> 1;
+			p[2].x += (disp_w + 1) >> 1;
+			p[3].x -= disp_w >> 1;
+			break;
+		case 0x3:
+			p[0].x -= disp_w;
+			p[3].x -= disp_w;
+			break;
+		}
+		for (unsigned i = 0; i < 4; i++) {
+			p[i].x += LocalX;
+			p[i].y += LocalY;
+		}
+	}
+
+	if (cmd_data[0x2] & 0x4) {  // Gouraud
+		const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+		ret += 4;
+		for (unsigned i = 0; i < 4; i++) {
+			p[i].g = gtb[i];
+		}
+	}
+
+	{
+		const bool h_inv = dir & 1;
+		LineData.p[0 ^ h_inv].t = 0;
+		LineData.p[1 ^ h_inv].t = w ? (w - 1) : 0;
+	}
+
+	switch (cm) {
+	case 0:
+		LineData.cb_or = color & ~0xF;
+		break;
+	case 1:
+		for (unsigned i = 0; i < 16; i++) {
+			LineData.CLUT[i] = VRAM[((color & ~0x3) << 2) | i];
+		}
+		ret += 16;
+		break;
+	case 2:
+		LineData.cb_or = color & ~0x3F;
+		break;
+	case 3:
+		LineData.cb_or = color & ~0x7F;
+		break;
+	case 4:
+		LineData.cb_or = color & ~0xFF;
+		break;
+	default:
+		break;
+	}
+
+	const int32_t dmax = QuadDMax(p);
+	int32_t tex_base = cmd_data[0x4] << 2;
+	const bool gourauden = (bool) (cmd_data[0x2] & 0x4);
+	if (cm == 5) {  // RGB
+		tex_base &= ~0x7;
+	}
+
+	EdgeSetup(&PrimData.e[0], gourauden, &p[0], &p[3], dmax);
+	EdgeSetup(&PrimData.e[1], gourauden, &p[1], &p[2], dmax);
+	PrimData.iter = dmax;
+	PrimData.tex_base = tex_base;
+	PrimData.need_line_resume = false;
+	{
+		const bool v_inv = dir & 2;
+		int32_t tv[2];
+		tv[0 ^ v_inv] = 0;
+		tv[1 ^ v_inv] = h ? (h - 1) : 0;
+		VileTexSetup(&PrimData.big_t, dmax + 1, tv[0], tv[1], w >> spr_w_shift_tab[cm], 0);
+	}
+	return ret;
+}
+
+static int32_t CMD_DistortedSprite(const uint16_t* cmd_data) { return SpriteBase(FORMAT_DISTORTED, cmd_data); }
+static int32_t CMD_NormalSprite(const uint16_t* cmd_data) { return SpriteBase(FORMAT_NORMAL, cmd_data); }
+static int32_t CMD_ScaledSprite(const uint16_t* cmd_data) { return SpriteBase(FORMAT_SCALED, cmd_data); }
+
+// ---- Commands
+
+static int32_t CMD_SetUserClip(const uint16_t* cmd_data)
+{
+	UserClipX0 = cmd_data[0x6] & 0x1FFF;
+	UserClipY0 = cmd_data[0x7] & 0x1FFF;
+	UserClipX1 = cmd_data[0xA] & 0x1FFF;
+	UserClipY1 = cmd_data[0xB] & 0x1FFF;
+	return 0;
+}
+
+static int32_t CMD_SetSystemClip(const uint16_t* cmd_data)
+{
+	SysClipX = cmd_data[0xA] & 0x1FFF;
+	SysClipY = cmd_data[0xB] & 0x1FFF;
+	return 0;
+}
+
+static int32_t CMD_SetLocalCoord(const uint16_t* cmd_data)
+{
+	LocalX = sign_x_to_s32(11, cmd_data[0x6] & 0x7FF);
+	LocalY = sign_x_to_s32(11, cmd_data[0x7] & 0x7FF);
+	return 0;
+}
+
+static int32_t (*const command_table[0xC])(const uint16_t* cmd_data) = {
+	CMD_NormalSprite, CMD_ScaledSprite, CMD_DistortedSprite, CMD_DistortedSprite,
+	CMD_Polygon, CMD_Line /* polyline */, CMD_Line, CMD_Line /* polyline */,
+	CMD_SetUserClip, CMD_SetSystemClip, CMD_SetLocalCoord, CMD_SetUserClip,
+};
+
+static int32_t (*const resume_table[0x8])(const uint16_t* cmd_data) = {
+	RESUME_Sprite, RESUME_Sprite, RESUME_Sprite, RESUME_Sprite,
+	RESUME_Polygon, RESUME_Line, RESUME_Line, RESUME_Line,
+};
+
+void VDP1_Init(void)
+{
+	vbcdpending = false;
+	for (int i = 0; i < 0x40; i++) {
+		gouraud_lut[i] = MIN(31, MAX(0, i - 16));
+	}
+	for (int i = 0; i < 8; i++) {
+		spr_w_shift_tab[i] = (7 - i) / 3;
+	}
+	SS_SetPhysMemMap(0x05C00000, 0x05C7FFFF, VRAM, sizeof(VRAM), true);
+	vb_status = false;
+	hb_status = false;
+	lastts = 0;
+	FBVBEraseLastTS = 0;
+	LastRWTS = 0;
+}
+
+void VDP1_Reset(bool powering_up)
+{
+	if (powering_up) {
+		for (unsigned i = 0; i < 0x40000; i++) {
+			uint16_t val;
+			if ((i & 0xF) == 0) {
+				val = 0x8000;
+			} else if (i & 0x1) {
+				val = 0x5555;
+			} else {
+				val = 0xAAAA;
+			}
+			VRAM[i] = val;
+		}
+		for (unsigned fb = 0; fb < 2; fb++) {
+			for (unsigned i = 0; i < 0x20000; i++) {
+				FB[fb][i] = 0xFFFF;
+			}
+		}
+		memset(&LineData, 0, sizeof(LineData));
+		memset(&LineInnerData, 0, sizeof(LineInnerData));
+		memset(&PrimData, 0, sizeof(PrimData));
+		// Registers with a somewhat undefined state at power-on:
+		EWDR = 0;
+		EWLR = 0;
+		EWRR = 0;
+		UserClipX0 = 0;
+		UserClipY0 = 0;
+		UserClipX1 = 0;
+		UserClipY1 = 0;
+		SysClipX = 0;
+		SysClipY = 0;
+		LocalX = 0;
+		LocalY = 0;
+	}
+
+	FBDrawWhich = 0;
+	FBDrawWhichPtr = FB[FBDrawWhich];
+	FBManualPending = false;
+	FBVBErasePending = false;
+	FBVBEraseActive = false;
+	LOPR = 0;
+	CurCommandAddr = 0;
+	RetCommandAddr = -1;
+	DrawingActive = false;
+	CycleCounter = 0;
+	CommandPhase = 0;
+	memset(CommandData, 0, sizeof(CommandData));
+	InstantDrawSanityLimit = 0;
+	DTACounter = 0;
+	// Confirmed to be initialized on reset:
+	TVMR = 0;
+	FBCR = 0;
+	PTMR = 0;
+	EDSR = 0;
+	memset(&EraseParams, 0, sizeof(EraseParams));
+	EraseYCounter = ~0U;
+}
+
+enum { CommandPhaseBias = __COUNTER__ + 1 };
+#define VDP1_EAT_CLOCKS(n) \
+	{ \
+		CycleCounter -= (n); \
+	case __COUNTER__: \
+		if (CycleCounter <= 0) { \
+			CommandPhase = __COUNTER__ - CommandPhaseBias - 1; \
+			goto Breakout; \
+		} \
+	}
+
+static INLINE void DoDrawing(void)
+{
+	if (UNLIKELY(ss_horrible_hacks & HORRIBLEHACK_VDP1INSTANT)) {
+		CycleCounter = InstantDrawSanityLimit;
+	}
+
+	switch (CommandPhase + CommandPhaseBias) {
+		for (;;) {
+		default:
+			VDP1_EAT_CLOCKS(0);
+			// Fetch the command
+			memcpy(CommandData, &VRAM[CurCommandAddr], sizeof(CommandData));
+			VDP1_EAT_CLOCKS(16);
+
+			if (LIKELY(!(CommandData[0] & 0xC000))) {
+				if (UNLIKELY((CommandData[0] & 0xF) >= 0xC)) {
+					DrawingActive = false;
+					goto Breakout;
+				} else {
+					VDP1_EAT_CLOCKS(command_table[CommandData[0] & 0xF](CommandData));
+					if (!(CommandData[0] & 0x8)) {
+						for (;;) {
+							int32_t cycles;
+							cycles = resume_table[CommandData[0] & 0x7](CommandData);
+							if (!cycles) {
+								break;
+							}
+							VDP1_EAT_CLOCKS(cycles);
+						}
+					}
+				}
+			} else if (UNLIKELY(CommandData[0] & 0x8000)) {
+				SS_DBG(SS_DBG_VDP1, "[VDP1] Drawing finished at 0x%05x\n", CurCommandAddr);
+				DrawingActive = false;
+				EDSR |= 0x2;  // (Mednafen TODO: does EDSR reflect the IRQ out status?)
+				SCU_SetInt(SCU_INT_VDP1, true);
+				SCU_SetInt(SCU_INT_VDP1, false);
+				goto Breakout;
+			}
+
+			CurCommandAddr = (CurCommandAddr + 0x10) & 0x3FFFF;
+			switch ((CommandData[0] >> 12) & 0x3) {
+			case 0:
+				break;
+			case 1:
+				CurCommandAddr = (CommandData[1] << 2) & ~0xF;
+				break;
+			case 2:
+				if (RetCommandAddr < 0) {
+					RetCommandAddr = CurCommandAddr;
+				}
+				CurCommandAddr = (CommandData[1] << 2) & ~0xF;
+				break;
+			case 3:
+				if (RetCommandAddr >= 0) {
+					CurCommandAddr = RetCommandAddr;
+					RetCommandAddr = -1;
+				}
+				break;
+			}
+		}
+	}
+Breakout:;
+	if (UNLIKELY(ss_horrible_hacks & HORRIBLEHACK_VDP1INSTANT)) {
+		InstantDrawSanityLimit = CycleCounter;
+	}
+}
+
+sscpu_timestamp_t VDP1_Update(sscpu_timestamp_t timestamp)
+{
+	if (UNLIKELY(timestamp < lastts)) {
+		// Carries on regardless: this might come from SetHBVB(), and drawing has to start before a
+		// program overwrites the start of the command table (Mednafen).
+		SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] [BUG] timestamp(%d) < lastts(%d)\n", timestamp, lastts);
+		timestamp = lastts;
+	}
+	int32_t cycles = timestamp - lastts;
+	lastts = timestamp;
+
+	CycleCounter += cycles;
+	if (CycleCounter > VDP1_UpdateTimingGran) {
+		CycleCounter = VDP1_UpdateTimingGran;
+	}
+	if (CycleCounter > 0 && SCU_CheckVDP1HaltKludge()) {
+		CycleCounter = 0;
+	} else if (DrawingActive) {
+		DoDrawing();
+	}
+	return timestamp + (DrawingActive ? MAX(VDP1_UpdateTimingGran, 0 - CycleCounter) : VDP1_IdleTimingGran);
+}
+
+// The minimum x amount of the draw-clear is 2 (16-bit units) for normal and 8 bpp, 8 for rotation;
+// rotation seems to force the v-blank erase mode (Mednafen).
+static void StartDrawing(void)
+{
+	if (DrawingActive) {
+		SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Drawing interrupted by new drawing start request.\n");
+	}
+	SS_DBG(SS_DBG_VDP1, "[VDP1] Started drawing to framebuffer %d.\n", FBDrawWhich);
+	EDSR &= ~0x2;  // Drawing start clears CEF.
+	CurCommandAddr = 0;
+	RetCommandAddr = -1;
+	DrawingActive = true;
+	CommandPhase = 0;
+	CycleCounter = VDP1_UpdateTimingGran;
+}
+
+void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool new_vb_status)
+{
+	const bool old_hb_status = hb_status;
+	const bool old_vb_status = vb_status;
+
+	hb_status = new_hb_status;
+	vb_status = new_vb_status;
+
+	if (UNLIKELY(vbcdpending & hb_status & (old_hb_status ^ hb_status))) {
+		vbcdpending = false;
+		if (vb_status) {
+			// Going into v-blank: the v-blank erase
+			if ((TVMR & TVMR_VBE) || FBVBErasePending) {
+				SS_DBG(SS_DBG_VDP1, "[VDP1] VB erase start of framebuffer %d.\n", !FBDrawWhich);
+				FBVBErasePending = false;
+				FBVBEraseActive = true;
+				FBVBEraseLastTS = event_timestamp;
+			}
+		} else {
+			// Leaving v-blank
+			InstantDrawSanityLimit = 1000000;
+			// The v-blank erase runs at once at the end of v-blank (Mednafen: not strictly
+			// accurate; side effects only with the debugger and reset).
+			if (FBVBEraseActive) {
+				int32_t count = event_timestamp - FBVBEraseLastTS;
+				uint32_t y = EraseParams.y_start;
+				do {
+					uint16_t* fbyptr;
+					uint32_t x = EraseParams.x_start;
+					fbyptr = &FB[!FBDrawWhich][(y & 0xFF) << 9];
+					if (EraseParams.rot8) {
+						fbyptr += (y & 0x100);
+					}
+					count -= 8;
+					do {
+						for (unsigned sub = 0; sub < 8; sub++) {
+							fbyptr[x & EraseParams.fb_x_mask] = EraseParams.fill_data;
+							x++;
+						}
+						count -= 8;
+						if (UNLIKELY(count <= 0)) {
+							SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] VB erase of framebuffer %d ran out of time.\n", !FBDrawWhich);
+							goto AbortVBErase;
+						}
+					} while (x < EraseParams.x_bound);
+				} while (++y <= EraseParams.y_end);
+			AbortVBErase:;
+				FBVBEraseActive = false;
+			}
+
+			if (!(FBCR & FBCR_FCM) || (FBManualPending && (FBCR & FBCR_FCT))) {
+				// Swap the frame buffers
+				if ((ss_horrible_hacks & HORRIBLEHACK_VDP1VRAM5000FIX) && DrawingActive && VRAM[0] == 0x5000 && VRAM[1] == 0x0000) {
+					VRAM[0] = 0x8000;
+				}
+				if (DrawingActive) {
+					SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Drawing aborted by framebuffer swap.\n");
+					DrawingActive = false;
+				}
+				FBDrawWhich = !FBDrawWhich;
+				FBDrawWhichPtr = FB[FBDrawWhich];
+				SS_DBG(SS_DBG_VDP1, "[VDP1] Displayed framebuffer changed to %d.\n", !FBDrawWhich);
+
+				// The swap copies CEF to BEF, clears CEF and copies COPR to LOPR.
+				EDSR = EDSR >> 1;
+				LOPR = CurCommandAddr >> 2;
+
+				EraseParams.rot8 = (TVMR & (TVMR_8BPP | TVMR_ROTATE)) == (TVMR_8BPP | TVMR_ROTATE);
+				EraseParams.fb_x_mask = EraseParams.rot8 ? 0xFF : 0x1FF;
+				EraseParams.y_start = EWLR & 0x1FF;
+				EraseParams.x_start = ((EWLR >> 9) & 0x3F) << 3;
+				EraseParams.y_end = EWRR & 0x1FF;
+				EraseParams.x_bound = ((EWRR >> 9) & 0x7F) << 3;
+				EraseParams.fill_data = EWDR;
+
+				if (PTMR & 0x2) {  // Start drawing (only after a swap)
+					StartDrawing();
+					SS_SetEventNT(&events[SS_EVENT_VDP1], VDP1_Update(event_timestamp));
+				}
+			}
+
+			EraseYCounter = ~0U;
+			if (!(FBCR & FBCR_FCM) || (FBManualPending && !(FBCR & FBCR_FCT))) {
+				if (TVMR & TVMR_ROTATE) {
+					FBVBErasePending = true;
+				} else {
+					EraseYCounter = EraseParams.y_start;
+				}
+			}
+			FBManualPending = false;
+		}
+	}
+	vbcdpending |= old_vb_status ^ vb_status;
+}
+
+bool VDP1_GetLine(int line, uint16_t* buf, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc)
+{
+	bool ret = false;
+
+	if (TVMR & TVMR_ROTATE) {
+		const uint16_t* fbptr = FB[!FBDrawWhich];
+		if (TVMR & TVMR_8BPP) {
+			for (unsigned i = 0; LIKELY(i < w); i++) {
+				const uint32_t fb_x = rot_x >> 9;
+				const uint32_t fb_y = rot_y >> 9;
+				if ((fb_x | fb_y) & ~0x1FF) {
+					buf[i] = 0;  // Not 0xFF00
+				} else {
+					const uint16_t* fbyptr = fbptr + ((fb_y & 0xFF) << 9);
+					uint8_t tmp = ne16_rbo_be8(fbyptr, (fb_x & 0x1FF) | ((fb_y & 0x100) << 1));
+					buf[i] = 0xFF00 | tmp;
+				}
+				rot_x += rot_xinc;
+				rot_y += rot_yinc;
+			}
+		} else {
+			for (unsigned i = 0; LIKELY(i < w); i++) {
+				const uint32_t fb_x = rot_x >> 9;
+				const uint32_t fb_y = rot_y >> 9;
+				if ((fb_x & ~0x1FF) | (fb_y & ~0xFF)) {
+					buf[i] = 0;
+				} else {
+					buf[i] = fbptr[(fb_y << 9) + fb_x];
+				}
+				rot_x += rot_xinc;
+				rot_y += rot_yinc;
+			}
+		}
+	} else {
+		const uint16_t* fbyptr = &FB[!FBDrawWhich][(line & 0xFF) << 9];
+		if (TVMR & TVMR_8BPP) {
+			ret = true;
+		}
+		for (unsigned i = 0; LIKELY(i < w); i++) {
+			buf[i] = fbyptr[i];
+		}
+	}
+
+	if (EraseYCounter <= EraseParams.y_end) {
+		uint16_t* fbyptr;
+		uint32_t x = EraseParams.x_start;
+		fbyptr = &FB[!FBDrawWhich][(EraseYCounter & 0xFF) << 9];
+		if (EraseParams.rot8) {
+			fbyptr += (EraseYCounter & 0x100);
+		}
+		do {
+			for (unsigned sub = 0; sub < 2; sub++) {
+				fbyptr[x & EraseParams.fb_x_mask] = EraseParams.fill_data;
+				x++;
+			}
+		} while (x < EraseParams.x_bound);
+		EraseYCounter++;
+	}
+	return ret;
+}
+
+void VDP1_AdjustTS(int32_t delta)
+{
+	lastts += delta;
+	if (FBVBEraseActive) {
+		FBVBEraseLastTS += delta;
+	}
+	LastRWTS = MAX(-1000000, LastRWTS + delta);
+}
+
+static INLINE void WriteReg(const unsigned which, const uint16_t value)
+{
+	SS_SetEventNT(&events[SS_EVENT_VDP2], VDP2_Update(SH7095_mem_timestamp));
+	sscpu_timestamp_t nt = VDP1_Update(SH7095_mem_timestamp);
+
+	SS_DBG(SS_DBG_VDP1_REGW, "[VDP1] Register write: 0x%02x: 0x%04x\n", which << 1, value);
+	switch (which) {
+	default:
+		SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Unknown write of value 0x%04x to register 0x%02x\n", value, which << 1);
+		break;
+	case 0x0:  // TVMR
+		TVMR = value & 0xF;
+		break;
+	case 0x1:  // FBCR
+		FBCR = value & 0x1F;
+		FBManualPending |= (bool) (value & 0x2);
+		break;
+	case 0x2:  // PTMR
+		PTMR = (value & 0x3);
+		if (value & 0x1) {
+			StartDrawing();
+			nt = SH7095_mem_timestamp + 1;
+		}
+		break;
+	case 0x3:  // EWDR
+		EWDR = value;
+		break;
+	case 0x4:  // EWLR
+		EWLR = value & 0x7FFF;
+		break;
+	case 0x5:  // EWRR
+		EWRR = value;
+		break;
+	case 0x6:  // ENDR
+		if (DrawingActive) {
+			DrawingActive = false;
+			if (CycleCounter < 0) {
+				CycleCounter = 0;
+			}
+			nt = SH7095_mem_timestamp + VDP1_IdleTimingGran;
+			SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Program forced termination of VDP1 drawing.\n");
+		}
+		break;
+	}
+	SS_SetEventNT(&events[SS_EVENT_VDP1], nt);
+}
+
+static INLINE uint16_t ReadReg(const unsigned which)
+{
+	switch (which) {
+	default:
+		SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Unknown read from register 0x%02x\n", which);
+		return 0;
+	case 0x8:  // EDSR
+		return EDSR;
+	case 0x9:  // LOPR
+		return LOPR;
+	case 0xA:  // COPR
+		return CurCommandAddr >> 2;
+	case 0xB:  // MODR
+		return (0x1 << 12) | ((PTMR & 0x2) << 7) | ((FBCR & 0x1E) << 3) | (TVMR << 0);
+	}
+}
+
+// The emulated CPUs run faster than real ones (no instruction cache, some pipeline details and memory
+// refresh missing), so a program could write too much too fast, time drawing out and hang waiting for
+// it; so this is on only for the programs known to want it (horrible hacks) (Mednafen).
+void VDP1_Write_CheckDrawSlowdown(uint32_t A, sscpu_timestamp_t time_thing)
+{
+	if (DrawingActive && time_thing > LastRWTS && (ss_horrible_hacks & HORRIBLEHACK_VDP1RWDRAWSLOWDOWN)) {
+		const int32_t count = (A & 0x100000) ? 22 : 25;
+		const uint32_t a = MIN((uint32_t) count, (uint32_t) (time_thing - LastRWTS));
+		CycleCounter -= a;
+		LastRWTS = time_thing;
+	}
+}
+
+void VDP1_Read_CheckDrawSlowdown(uint32_t A, sscpu_timestamp_t time_thing)
+{
+	if (!(A & 0x100000) && time_thing > LastRWTS && DrawingActive && (ss_horrible_hacks & HORRIBLEHACK_VDP1RWDRAWSLOWDOWN)) {
+		const int32_t count = (A & 0x80000) ? 44 : 41;
+		const uint32_t a = MIN((uint32_t) count, (uint32_t) (time_thing - LastRWTS));
+		CycleCounter -= a;
+		LastRWTS = time_thing;
+	}
+}
+
+static INLINE uint32_t FBAddr(uint32_t A)
+{
+	if ((TVMR & (TVMR_8BPP | TVMR_ROTATE)) == (TVMR_8BPP | TVMR_ROTATE)) {
+		A = (A & 0x1FF) | ((A << 1) & 0x3FC00) | ((A >> 8) & 0x200);
+	}
+	return A;
+}
+
+void VDP1_Write8_DB(uint32_t A, uint16_t DB)
+{
+	A &= 0x1FFFFF;
+	if (A < 0x80000) {
+		ne16_wbo_be8(VRAM, A, DB >> (((A & 1) ^ 1) << 3));
+		return;
+	}
+	if (A < 0x100000) {
+		ne16_wbo_be8(FB[FBDrawWhich], FBAddr(A) & 0x3FFFF, DB >> (((A & 1) ^ 1) << 3));
+		return;
+	}
+	SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] 8-bit write to 0x%08x(DB=0x%04x)\n", A, DB);
+	WriteReg((A - 0x100000) >> 1, DB);
+}
+
+void VDP1_Write16_DB(uint32_t A, uint16_t DB)
+{
+	A &= 0x1FFFFE;
+	if (A < 0x80000) {
+		VRAM[A >> 1] = DB;
+		return;
+	}
+	if (A < 0x100000) {
+		FB[FBDrawWhich][(FBAddr(A) >> 1) & 0x1FFFF] = DB;
+		return;
+	}
+	WriteReg((A - 0x100000) >> 1, DB);
+}
+
+uint16_t VDP1_Read16_DB(uint32_t A)
+{
+	A &= 0x1FFFFE;
+	if (A < 0x080000) {
+		return VRAM[A >> 1];
+	}
+	if (A < 0x100000) {
+		return FB[FBDrawWhich][(FBAddr(A) >> 1) & 0x1FFFF];
+	}
+	return ReadReg((A - 0x100000) >> 1);
+}
+
+void VDP1_StateAction(struct StateMem* sm, bool load)
+{
+	const TexFetchFn tffn = LineData.tffn;
+	STATE_VAR(sm, load, VRAM);
+	STATE_VAR(sm, load, FB);
+	STATE_VAR(sm, load, FBDrawWhich);
+	STATE_VAR(sm, load, FBManualPending);
+	STATE_VAR(sm, load, FBVBErasePending);
+	STATE_VAR(sm, load, FBVBEraseActive);
+	STATE_VAR(sm, load, FBVBEraseLastTS);
+	STATE_VAR(sm, load, SysClipX);
+	STATE_VAR(sm, load, SysClipY);
+	STATE_VAR(sm, load, UserClipX0);
+	STATE_VAR(sm, load, UserClipY0);
+	STATE_VAR(sm, load, UserClipX1);
+	STATE_VAR(sm, load, UserClipY1);
+	STATE_VAR(sm, load, LocalX);
+	STATE_VAR(sm, load, LocalY);
+	STATE_VAR(sm, load, CurCommandAddr);
+	STATE_VAR(sm, load, RetCommandAddr);
+	STATE_VAR(sm, load, DrawingActive);
+	STATE_VAR(sm, load, LOPR);
+	STATE_VAR(sm, load, EWDR);
+	STATE_VAR(sm, load, EWLR);
+	STATE_VAR(sm, load, EWRR);
+	STATE_VAR(sm, load, EraseParams);
+	STATE_VAR(sm, load, EraseYCounter);
+	STATE_VAR(sm, load, TVMR);
+	STATE_VAR(sm, load, FBCR);
+	STATE_VAR(sm, load, PTMR);
+	STATE_VAR(sm, load, EDSR);
+	STATE_VAR(sm, load, vb_status);
+	STATE_VAR(sm, load, hb_status);
+	STATE_VAR(sm, load, lastts);
+	STATE_VAR(sm, load, CycleCounter);
+	STATE_VAR(sm, load, CommandPhase);
+	STATE_VAR(sm, load, CommandData);
+	STATE_VAR(sm, load, DTACounter);
+	STATE_VAR(sm, load, vbcdpending);
+	STATE_VAR(sm, load, LastRWTS);
+	STATE_VAR(sm, load, InstantDrawSanityLimit);
+	STATE_VAR(sm, load, PrimData);
+	STATE_VAR(sm, load, LineInnerData);
+	STATE_VAR(sm, load, LineData);
+	LineData.tffn = tffn;
+	if (load) {
+		CurCommandAddr &= 0x3FFFF;
+		if (RetCommandAddr >= 0) {
+			RetCommandAddr &= 0x3FFFF;
+		}
+		DTACounter &= 0xFF;
+		EraseParams.fb_x_mask = EraseParams.rot8 ? 0xFF : 0x1FF;
+		EraseParams.y_start &= 0x1FF;
+		EraseParams.x_start &= 0x3F << 3;
+		EraseParams.y_end &= 0x1FF;
+		EraseParams.x_bound &= 0x7F << 3;
+		FBDrawWhichPtr = FB[FBDrawWhich];
+		if (!LineData.tffn) {
+			LineData.tffn = TexFetchTab[0];
+		}
+	}
+}

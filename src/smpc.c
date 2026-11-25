@@ -14,6 +14,8 @@
  *
  * Only the digital gamepad (or nothing) on each port for now; no multitap, no ST-V. The command
  * sequencer is Mednafen's switch coroutine (GCC's __COUNTER__ works in C too). */
+#include <time.h>
+
 #include "parts.h"
 #include "sh2.h"
 
@@ -164,24 +166,33 @@ static uint8_t U8_to_BCD(uint8_t v)
 	return ((v / 10) << 4) | (v % 10);
 }
 
-struct tm;
-static void SMPC_SetRTC(const struct tm* ht, uint8_t lang)
+void SMPC_SetRTC(const struct tm* ht, uint8_t lang)
 {
-	(void) ht;
 	RTC.ClockAccum = 0;
-	RTC.Valid = false;
-	RTC.year[0] = 0x19;
-	RTC.year[1] = 0x93;
-	RTC.wday_mon = 0x5C;
-	RTC.mday = 0x31;
-	RTC.hour = 0x23;
-	RTC.minute = 0x59;
-	RTC.second = 0x59;
-	for (unsigned i = 0; i < 4; i++) {
-		SaveMem[i] = 0x00;
+	if (!ht) {
+		RTC.Valid = false;
+		RTC.year[0] = 0x19;
+		RTC.year[1] = 0x93;
+		RTC.wday_mon = 0x5C;
+		RTC.mday = 0x31;
+		RTC.hour = 0x23;
+		RTC.minute = 0x59;
+		RTC.second = 0x59;
+		for (unsigned i = 0; i < 4; i++) {
+			SaveMem[i] = 0x00;
+		}
+	} else {
+		int year_adj = ht->tm_year;
+		RTC.Valid = true;
+		RTC.year[0] = U8_to_BCD(19 + year_adj / 100);
+		RTC.year[1] = U8_to_BCD(year_adj % 100);
+		RTC.wday_mon = (MIN(6u, (unsigned) ht->tm_wday) << 4) | ((MIN(11u, (unsigned) ht->tm_mon) + 1) << 0);
+		RTC.mday = U8_to_BCD(MIN(31u, (unsigned) ht->tm_mday));
+		RTC.hour = U8_to_BCD(MIN(23u, (unsigned) ht->tm_hour));
+		RTC.minute = U8_to_BCD(MIN(59u, (unsigned) ht->tm_min));
+		RTC.second = U8_to_BCD(MIN(59u, (unsigned) ht->tm_sec));
+		SaveMem[3] = (SaveMem[3] & 0xF0) | lang;
 	}
-	(void) lang;
-	(void) U8_to_BCD;
 }
 
 void SMPC_Init(uint8_t area_code_arg, int32_t master_clock_arg)

@@ -43,6 +43,10 @@ enum {
 	SMPC_AREA__PAL_MASK = 0x8,
 };
 void SMPC_Init(uint8_t area_code, int32_t master_clock);
+// The clock and the language (0 English, 1 German, 2 French, 3 Spanish, 4 Italian, 5 Japanese);
+// NULL: the clock unset, as on a console whose battery ran out.
+struct tm;
+void SMPC_SetRTC(const struct tm* ht, uint8_t lang);
 void SMPC_Reset(bool powering_up);
 void SMPC_Write(sscpu_timestamp_t timestamp, uint8_t A, uint8_t V);
 uint8_t SMPC_Read(sscpu_timestamp_t timestamp, uint8_t A);

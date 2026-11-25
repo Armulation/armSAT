@@ -17,12 +17,16 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/deps/libchdr/CMakeLists.txt)
 endif()
 
 add_library(armsat STATIC
+	src/cdb.c
 	src/disc.c
+	src/m68k.c
 	src/sat.c
+	src/scsp.c
 	src/scu.c
 	src/sh2.c
 	src/smpc.c
 	src/stubs.c
+	src/vdp1.c
 	src/vdp2.c
 	src/vdp2_render.c
 )
@@ -32,7 +36,8 @@ target_link_libraries(armsat PUBLIC ${ARMSAT_CHD} m Threads::Threads)
 target_compile_options(armsat PRIVATE -O2)
 set_target_properties(armsat PROPERTIES C_VISIBILITY_PRESET hidden)
 # The SMPC's command sequencer falls through case labels on purpose (Mednafen's coroutine).
-set_source_files_properties(src/smpc.c PROPERTIES COMPILE_OPTIONS -Wno-implicit-fallthrough)
+set_source_files_properties(src/cdb.c PROPERTIES COMPILE_OPTIONS "-Wno-implicit-fallthrough;-Wno-type-limits;-Wno-sign-compare")
+set_source_files_properties(src/smpc.c src/vdp1.c PROPERTIES COMPILE_OPTIONS -Wno-implicit-fallthrough)
 
 add_executable(satrun tests/satrun.c)
 target_link_libraries(satrun armsat)

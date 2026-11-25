@@ -1,0 +1,1562 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * The SCSP (sound) and its 68000's bus. A C port of Mednafen 1.32.1's ss/scsp.h, scsp.inc and
+ * sound.cpp:
+ *
+ *   Mednafen Sega Saturn Emulation Module
+ *   Copyright (C) 2015-2021 Mednafen Team
+ *
+ *   This program is free software; you can redistribute it and/or modify it under the terms of the
+ *   GNU General Public License as published by the Free Software Foundation; either version 2 of the
+ *   License, or (at your option) any later version.
+ *
+ * Mednafen's TODOs: relative timing of timers, LFO, EG and the DSP ring buffer; open bus in the audio
+ * when a slot ends by loop end with the 68K running; cycle granularity (music a very little too fast);
+ * MIDI hookup; proper reset state; Mem4Mb; DSP corner cases of MRT/MWT/IWT. The sound comes out at
+ * the SCSP's 44100 Hz; no resampler. No ST-V mapping. */
+#include <setjmp.h>
+
+#include "m68k.h"
+#include "parts.h"
+
+enum {
+	ENV_PHASE_ATTACK = 0,
+	ENV_PHASE_DECAY1 = 1,
+	ENV_PHASE_DECAY2 = 2,
+	ENV_PHASE_RELEASE = 3,
+};
+
+struct Slot {
+	uint32_t StartAddr;  // 20 bits, memory address
+	uint16_t LoopStart;  // 16 bits, in samples
+	uint16_t LoopEnd;    // 16 bits, in samples
+	bool KeyBit;
+	bool WF8Bit;
+	uint8_t LoopMode;
+	uint8_t SourceControl;
+	uint16_t SBXOR;
+	uint8_t EnvRates[4];
+	bool AttackHold;
+	bool AttackLoopLink;
+	uint8_t DecayLevel;
+	uint8_t KRS;
+	uint8_t TotalLevel;
+	bool EGBypass;           // EG output forced to 0 (no attenuation); TL and ALFO still apply
+	bool SoundDirect;        // EG, TL and ALFO volume control bypassed
+	bool StackWriteInhibit;
+	uint8_t ModLevel;
+	uint8_t ModInputX;
+	uint8_t ModInputY;
+	uint8_t Octave;
+	uint16_t FreqNum;
+	uint8_t ALFOModLevel;
+	uint8_t ALFOWaveform;
+	uint8_t PLFOModLevel;
+	uint8_t PLFOWaveform;
+	uint8_t LFOFreq;
+	bool LFOReset;
+	uint8_t ToDSPSelect;
+	uint8_t ToDSPLevel;
+	int16_t DirectVolume[2];  // 1.14 fixed point, from DISDL and DIPAN
+	int16_t EffectVolume[2];  // 1.14 fixed point, from EFSDL and EFPAN
+	uint32_t ShortWaveMask;
+	bool ShortWave;
+	uint16_t CurrentAddr;
+	uint32_t PhaseWhacker;
+	bool InLoop;
+	bool LoopSub;
+	bool WFAllowAccess;
+	uint8_t EnvPhase;   // ENV_PHASE_*
+	uint32_t EnvLevel;  // 0 ... 0x3FF
+	uint8_t LFOCounter;
+	uint16_t LFOTimeCounter;
+};
+
+enum {
+	MIDIF_INPUT_EMPTY = 0x01,
+	MIDIF_INPUT_FULL = 0x02,
+	MIDIF_INPUT_OFLOW = 0x04,
+	MIDIF_OUTPUT_EMPTY = 0x08,
+	MIDIF_OUTPUT_FULL = 0x10,
+};
+
+static const uint16_t SB_XOR_Table[4] = { 0x0000, 0x7FFF, 0x8000, 0xFFFF };
+
+static struct {
+	uint16_t SlotRegs[0x20][0x10];
+	struct Slot Slots[32];
+	uint16_t EXTS[2];
+	uint16_t SoundStack[0x40];
+	uint16_t SoundStackDelayer[4];
+	uint16_t MasterVolume;  // 1.8 fixed point, from MVOL
+	uint8_t MVOL;
+	bool DAC18bit;
+	bool Mem4Mb;
+	uint32_t SlotMonitorWhich;
+	uint16_t SlotMonitorData;
+	bool KeyExecute;
+	uint32_t LFSR;
+	uint32_t GlobalCounter;
+	struct {
+		uint8_t InputFIFO[4];
+		uint8_t InputRP, InputWP, InputCount;
+		uint8_t OutputFIFO[4];
+		uint8_t OutputRP, OutputWP, OutputCount;
+		uint8_t Flags;
+		uint8_t SimuClockDivider;
+		uint8_t TransmitBitCounter;
+		uint16_t TransmitBuffer;
+	} MIDI;
+	uint16_t SCIEB;
+	uint16_t SCIPD;
+	uint16_t MCIEB;
+	uint16_t MCIPD;
+	uint8_t SCILV[3];
+	struct {
+		uint8_t Control;
+		uint8_t Counter;
+		int32_t Reload;
+	} Timers[3];
+	// DMEA, DRGA and DTLG are apparently not altered by executing DMA.
+	uint32_t DMEA;
+	uint16_t DRGA;
+	uint16_t DTLG;
+	bool DMA_Execute;
+	bool DMA_Direction;
+	bool DMA_Gate;
+	uint8_t RBP;
+	uint8_t RBL;
+	struct {
+		uint64_t MPROG[0x80];
+		uint32_t TEMP[0x80];   // 24 bit
+		uint32_t MEMS[0x20];   // 24 bit
+		uint16_t COEF[64];     // 13 bit
+		uint16_t MADRS[32];    // 16 bit
+		uint32_t MIXS[0x10];   // 20 bit
+		uint16_t EFREG[0x10];
+		uint32_t INPUTS;       // 24 bit
+		uint32_t SFT_REG;      // 26 bit
+		uint16_t FRC_REG;      // 13 bit
+		uint32_t Y_REG;        // 24 bit, latches INPUTS
+		uint16_t ADRS_REG;     // 12 bit, latches A_SEL's output
+		uint16_t MDEC_CT;
+		uint32_t RWAddr;
+		bool WritePending;
+		uint16_t WriteValue;
+		uint8_t ReadPending;  // 1 (NOFL=0), 2 (NOFL=1) at the time of MRT
+		uint32_t ReadValue;
+		bool MPROG_Dirty;
+	} DSP;
+	// *2: a dummy half, so the playback code needs fewer conditionals.
+	uint16_t RAM[262144 * 2];
+} SCSP;
+
+static struct M68K SoundCPU;
+static int64_t run_until_time;  // 32.32
+static int32_t next_scsp_time;
+static uint32_t clock_ratio;
+static sscpu_timestamp_t lastts;
+static jmp_buf jbuf;
+static int16_t IBuffer[1024][2];
+static uint32_t IBufferCount;
+
+static INLINE int32_t sign_x_to_s32(unsigned bits, uint32_t v)
+{
+	return (int32_t) (v << (32 - bits)) >> (32 - bits);
+}
+
+static void RecalcSoundInt(void)
+{
+	unsigned mask_test;
+	unsigned lvmasked[3];
+	unsigned out_level = 0;
+	mask_test = SCSP.SCIPD & SCSP.SCIEB;
+	if (mask_test & ~0xFF) {
+		mask_test = (mask_test & 0xFF) | 0x80;
+	}
+	lvmasked[0] = SCSP.SCILV[0] & mask_test;
+	lvmasked[1] = SCSP.SCILV[1] & mask_test;
+	lvmasked[2] = SCSP.SCILV[2] & mask_test;
+	if (lvmasked[2]) {
+		out_level |= 0x4;
+		lvmasked[1] &= lvmasked[2];
+		lvmasked[0] &= lvmasked[2];
+	}
+	if (lvmasked[1]) {
+		out_level |= 0x2;
+		lvmasked[0] &= lvmasked[1];
+	}
+	out_level |= (bool) lvmasked[0];
+	m68kSetIPL(&SoundCPU, out_level);
+}
+
+static void RecalcMainInt(void)
+{
+	SCU_SetInt(SCU_INT_SCSP, (bool) (SCSP.MCIPD & SCSP.MCIEB));
+}
+
+static INLINE void RecalcShortWaveMask(struct Slot* s)
+{
+	const unsigned lev = s->LoopEnd & 0x780;
+	s->ShortWaveMask = 0xFFFFFFFF;
+	if (s->ShortWave && lev) {
+		s->ShortWaveMask = (1u << __builtin_ctz(lev)) - 1;
+	}
+}
+
+static void MIDI_Reset(void)
+{
+	memset(SCSP.MIDI.InputFIFO, 0, sizeof(SCSP.MIDI.InputFIFO));
+	memset(SCSP.MIDI.OutputFIFO, 0, sizeof(SCSP.MIDI.OutputFIFO));
+	SCSP.MIDI.InputRP = SCSP.MIDI.InputWP = SCSP.MIDI.InputCount = 0;
+	SCSP.MIDI.OutputRP = SCSP.MIDI.OutputWP = SCSP.MIDI.OutputCount = 0;
+	SCSP.MIDI.Flags = MIDIF_INPUT_EMPTY | MIDIF_OUTPUT_EMPTY;
+	SCSP.MIDI.SimuClockDivider = 0;
+	SCSP.MIDI.TransmitBitCounter = 0;
+	SCSP.MIDI.TransmitBuffer = 0x00;
+}
+
+static void SCSP_Reset(bool powering_up)
+{
+	// (Mednafen: may need a DecodeSlotReg() with more aggressive slot register optimizations.)
+	memset(SCSP.SlotRegs, 0, sizeof(SCSP.SlotRegs));
+	memset(SCSP.Slots, 0, sizeof(SCSP.Slots));
+	for (unsigned i = 0; i < 32; i++) {
+		// Some SSFs need this (Mednafen TODO: correct for a reset?)
+		SCSP.Slots[i].EnvLevel = 0x3FF;
+		SCSP.Slots[i].EnvPhase = ENV_PHASE_RELEASE;
+		SCSP.Slots[i].LFOTimeCounter = 1;
+		RecalcShortWaveMask(&SCSP.Slots[i]);
+	}
+	SCSP.EXTS[0] = SCSP.EXTS[1] = 0;
+	memset(SCSP.SoundStack, 0, sizeof(SCSP.SoundStack));
+	memset(SCSP.SoundStackDelayer, 0, sizeof(SCSP.SoundStackDelayer));
+	if (powering_up) {
+		memset(&SCSP.RAM[0], 0, 0x40000 * sizeof(uint16_t));
+	}
+	SCSP.MVOL = 0;
+	SCSP.MasterVolume = 0;
+	SCSP.SlotMonitorWhich = 0;
+	SCSP.SlotMonitorData = 0;
+	SCSP.DAC18bit = false;
+	SCSP.Mem4Mb = false;
+	SCSP.KeyExecute = false;
+	SCSP.LFSR = 1;
+	SCSP.GlobalCounter = 0;
+	MIDI_Reset();
+	SCSP.DMEA = 0;
+	SCSP.DRGA = 0;
+	SCSP.DTLG = 0;
+	SCSP.DMA_Execute = false;
+	SCSP.DMA_Direction = false;
+	SCSP.DMA_Gate = false;
+	for (unsigned i = 0; i < 3; i++) {
+		SCSP.Timers[i].Control = 0;
+		SCSP.Timers[i].Counter = 0;
+		SCSP.Timers[i].Reload = -1;
+	}
+	SCSP.RBP = 0;
+	SCSP.RBL = 0;
+	memset(&SCSP.DSP, 0, sizeof(SCSP.DSP));
+	SCSP.DSP.MDEC_CT = 0;
+	SCSP.SCIEB = 0;
+	SCSP.SCIPD = 0;
+	SCSP.MCIEB = 0;
+	SCSP.MCIPD = 0;
+	SCSP.SCILV[0] = SCSP.SCILV[1] = SCSP.SCILV[2] = 0;
+	RecalcSoundInt();
+	RecalcMainInt();
+}
+
+static INLINE uint8_t MIDI_ReadInput(void)
+{
+	uint8_t ret = SCSP.MIDI.InputFIFO[SCSP.MIDI.InputRP];  // Mednafen TODO: may not be right for InputCount == 0.
+	if (SCSP.MIDI.InputCount) {
+		SCSP.MIDI.InputRP = (SCSP.MIDI.InputRP + 1) & 0x3;
+		SCSP.MIDI.InputCount--;
+		SCSP.MIDI.Flags &= ~MIDIF_INPUT_FULL;
+		SCSP.MIDI.Flags &= ~MIDIF_INPUT_OFLOW;
+		if (!SCSP.MIDI.InputCount) {
+			SCSP.MIDI.Flags |= MIDIF_INPUT_EMPTY;
+			SCSP.SCIPD &= ~0x008;
+			SCSP.MCIPD &= ~0x008;
+			RecalcSoundInt();
+			RecalcMainInt();
+		}
+	}
+	return ret;
+}
+
+static INLINE void MIDI_WriteOutput(uint8_t V)
+{
+	if (SCSP.MIDI.OutputCount == 4) {
+		return;  // Mednafen TODO: discarded, or replaces the last entry?
+	}
+	SCSP.MIDI.OutputFIFO[SCSP.MIDI.OutputWP] = V;
+	SCSP.MIDI.OutputWP = (SCSP.MIDI.OutputWP + 1) & 0x3;
+	SCSP.MIDI.OutputCount++;
+	SCSP.MIDI.Flags &= ~MIDIF_OUTPUT_EMPTY;
+	if (SCSP.MIDI.OutputCount == 4) {
+		SCSP.MIDI.Flags |= MIDIF_OUTPUT_FULL;
+	}
+	SCSP.SCIPD &= ~0x200;
+	SCSP.MCIPD &= ~0x200;
+	RecalcSoundInt();
+	RecalcMainInt();
+}
+
+static INLINE void MIDI_Run(void)
+{
+	SCSP.MIDI.SimuClockDivider += 32;
+	if (SCSP.MIDI.SimuClockDivider >= 45) {
+		SCSP.MIDI.SimuClockDivider -= 45;
+		if (!SCSP.MIDI.TransmitBitCounter) {
+			if (SCSP.MIDI.OutputCount) {
+				SCSP.MIDI.TransmitBitCounter = 10;
+				SCSP.MIDI.TransmitBuffer = (uint32_t) (SCSP.MIDI.OutputFIFO[SCSP.MIDI.OutputRP] | ~0xFF) << 1;
+				SCSP.MIDI.OutputRP = (SCSP.MIDI.OutputRP + 1) & 0x3;
+				SCSP.MIDI.OutputCount--;
+				SCSP.MIDI.Flags &= ~MIDIF_OUTPUT_FULL;
+				if (!SCSP.MIDI.OutputCount) {
+					SCSP.MIDI.Flags |= MIDIF_OUTPUT_EMPTY;
+					SCSP.SCIPD |= 0x200;
+					SCSP.MCIPD |= 0x200;
+					RecalcSoundInt();
+					RecalcMainInt();
+				}
+			}
+		}
+		SCSP.MIDI.TransmitBitCounter -= (bool) SCSP.MIDI.TransmitBitCounter;
+	}
+}
+
+static INLINE void SDL_PAN_ToVolume(int16_t* outvol, const unsigned level, const unsigned pan)
+{
+	const bool pan_which = (bool) (pan & 0x10);
+	unsigned basev;
+	unsigned panv;
+	basev = (0x80 << level);
+	if (!level) {
+		basev = 0;
+	}
+	panv = basev >> ((pan & 0x0F) >> 1);
+	if (pan & 0x01) {
+		panv -= (panv >> 2);
+	}
+	if ((pan & 0x0F) == 0x0F) {
+		panv = 0;
+	}
+	outvol[pan_which] = panv;
+	outvol[!pan_which] = basev;
+}
+
+// Big-endian byte order over host-order 16-bit (or 64-bit) units.
+static INLINE void rw16(void* base, uint32_t off, unsigned size, bool IsWrite, uint32_t* DBV)
+{
+	if (size == 1) {
+		uint8_t* p = (uint8_t*) base + (off ^ 1);
+		if (IsWrite) {
+			*p = *DBV;
+		} else {
+			*DBV = *p;
+		}
+	} else {
+		uint16_t* p = (uint16_t*) ((uint8_t*) base + (off & ~1));
+		if (IsWrite) {
+			*p = *DBV;
+		} else {
+			*DBV = *p;
+		}
+	}
+}
+
+static INLINE void rw64(uint64_t* base, uint32_t off, unsigned size, bool IsWrite, uint32_t* DBV)
+{
+	uint64_t* w = &base[off >> 3];
+	const unsigned shift = size == 1 ? (7 - (off & 7)) * 8 : (3 - ((off & 7) >> 1)) * 16;
+	const uint64_t mask = (size == 1 ? 0xFFull : 0xFFFFull) << shift;
+	if (IsWrite) {
+		*w = (*w & ~mask) | (((uint64_t) *DBV << shift) & mask);
+	} else {
+		*DBV = (*w & mask) >> shift;
+	}
+}
+
+static void RunDMA(void);
+
+static void SCSP_RW(uint32_t A, uint32_t* DBVp, unsigned size, bool IsWrite)
+{
+	uint32_t DBV = IsWrite ? *DBVp & (size == 1 ? 0xFF : 0xFFFF) : 0;
+
+	if (A < 0x100000) {
+		if (UNLIKELY(A >= 0x80000)) {
+			if (!IsWrite) {
+				DBV = 0;
+			}
+		} else {
+			rw16(SCSP.RAM, A, size, IsWrite, &DBV);
+		}
+		goto Done;
+	}
+
+	A &= 0xFFF;
+
+	if (A < 0x400) {
+		// Slot registers
+		const unsigned slotnum = (A >> 5) & 0x1F;
+		rw16(SCSP.SlotRegs[slotnum], A & 0x1F, size, IsWrite, &DBV);
+		if (IsWrite) {
+			struct Slot* s = &SCSP.Slots[slotnum];
+			uint16_t* SRV = &SCSP.SlotRegs[slotnum][(A >> 1) & 0xF];
+			switch ((A >> 1) & 0xF) {
+			case 0x00:
+				SCSP.KeyExecute |= (bool) (*SRV & 0x1000);
+				*SRV &= 0x0FFF;
+				s->KeyBit = (*SRV >> 11) & 0x1;
+				s->SBXOR = SB_XOR_Table[(*SRV >> 9) & 0x3];
+				s->SourceControl = (*SRV >> 7) & 0x3;
+				s->LoopMode = (*SRV >> 5) & 0x3;
+				s->WF8Bit = (*SRV >> 4) & 0x1;
+				s->StartAddr = (s->StartAddr & 0xFFFF) | ((*SRV & 0xF) << 16);
+				break;
+			case 0x01:
+				s->StartAddr = (s->StartAddr & ~0xFFFF) | *SRV;
+				break;
+			case 0x02:
+				s->LoopStart = *SRV;
+				break;
+			case 0x03:
+				s->LoopEnd = *SRV;
+				RecalcShortWaveMask(s);
+				break;
+			case 0x04:
+				s->EnvRates[ENV_PHASE_ATTACK] = *SRV & 0x1F;
+				s->AttackHold = (*SRV >> 5) & 0x1;
+				s->EnvRates[ENV_PHASE_DECAY1] = (*SRV >> 6) & 0x1F;
+				s->EnvRates[ENV_PHASE_DECAY2] = (*SRV >> 11) & 0x1F;
+				break;
+			case 0x05:
+				s->EnvRates[ENV_PHASE_RELEASE] = *SRV & 0x1F;
+				s->DecayLevel = (*SRV >> 5) & 0x1F;
+				s->KRS = (*SRV >> 10) & 0xF;
+				s->AttackLoopLink = (*SRV >> 14) & 0x1;
+				s->EGBypass = (*SRV >> 15) & 0x1;
+				break;
+			case 0x06:
+				*SRV &= 0x0FFF;
+				s->TotalLevel = *SRV & 0xFF;
+				s->SoundDirect = (*SRV >> 8) & 0x1;
+				s->StackWriteInhibit = (*SRV >> 9) & 0x1;
+				break;
+			case 0x07:
+				s->ModInputY = *SRV & 0x3F;
+				s->ModInputX = (*SRV >> 6) & 0x3F;
+				s->ModLevel = (*SRV >> 12) & 0xF;
+				break;
+			case 0x08:
+				s->FreqNum = *SRV & 0x7FF;
+				s->Octave = (*SRV >> 11) & 0xF;
+				s->ShortWave = (*SRV >> 15) & 0x1;
+				RecalcShortWaveMask(s);
+				break;
+			case 0x09:
+				s->ALFOModLevel = *SRV & 0x7;
+				s->ALFOWaveform = (*SRV >> 3) & 0x3;
+				s->PLFOModLevel = (*SRV >> 5) & 0x7;
+				s->PLFOWaveform = (*SRV >> 8) & 0x3;
+				s->LFOFreq = (*SRV >> 10) & 0x1F;
+				s->LFOReset = (*SRV >> 15) & 0x1;
+				break;
+			case 0x0A:
+				*SRV &= 0x00FF;
+				s->ToDSPLevel = *SRV & 0x7;
+				s->ToDSPSelect = (*SRV >> 3) & 0xF;
+				break;
+			case 0x0B:
+				SDL_PAN_ToVolume(s->DirectVolume, (*SRV >> 13) & 0x7, (*SRV >> 8) & 0x1F);
+				SDL_PAN_ToVolume(s->EffectVolume, (*SRV >> 5) & 0x7, (*SRV >> 0) & 0x1F);
+				break;
+			default:
+				*SRV = 0;
+				break;
+			}
+		}
+		goto Done;
+	}
+
+	if (A < 0x430) {
+		unsigned mask = 0xFFFF;
+		unsigned shift = 0;
+		if (size == 1) {
+			shift = ((A & 1) ^ 1) << 3;
+			mask = 0xFF << shift;
+		}
+		// Common registers
+		switch ((A >> 1) & 0x1F) {
+		case 0x00:  // MVOL (W), DB (W), M4 (W)
+			if (IsWrite) {
+				uint16_t tmp = SCSP.MVOL | (SCSP.DAC18bit << 8) | (SCSP.Mem4Mb << 9);
+				tmp = (tmp & ~mask) | ((DBV << shift) & mask);
+				SCSP.MVOL = (tmp & 0xF);
+				SCSP.DAC18bit = (tmp >> 8) & 1;
+				SCSP.Mem4Mb = (tmp >> 9) & 1;
+				unsigned mv = 0x2 << (SCSP.MVOL >> 1);
+				if (!(SCSP.MVOL & 1)) {
+					mv -= (mv >> 2);
+				}
+				if (!SCSP.MVOL) {
+					mv = 0;
+				}
+				SCSP.MasterVolume = mv;
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x01:  // RBP (W), RBL (W)
+			if (IsWrite) {
+				uint16_t tmp = SCSP.RBP | (SCSP.RBL << 7);
+				tmp = (tmp & ~mask) | ((DBV << shift) & mask);
+				SCSP.RBP = tmp & 0x7F;
+				SCSP.RBL = (tmp >> 7) & 0x3;
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x02:  // MIDI input buffer and flags (R)
+			if (!IsWrite) {
+				if (!shift) {
+					// Mednafen TODO: flags latching versus input fetching order.
+					unsigned tmp = SCSP.MIDI.Flags << 8;
+					tmp |= MIDI_ReadInput();
+					DBV = tmp & mask;
+				} else {
+					DBV = SCSP.MIDI.Flags;
+				}
+			}
+			break;
+		case 0x03:  // MOBUF (W)
+			if (IsWrite) {
+				if (!shift) {
+					MIDI_WriteOutput(DBV);
+				}
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x04:  // CA/SGC/EG (R), MSLC (W)
+			if (IsWrite) {
+				uint16_t tmp = (SCSP.SlotMonitorWhich << 11);
+				tmp = (tmp & ~mask) | ((DBV << shift) & mask);
+				SCSP.SlotMonitorWhich = (tmp >> 11) & 0x1F;
+			} else {
+				DBV = (SCSP.SlotMonitorData & mask) >> shift;
+			}
+			break;
+		case 0x05:
+		case 0x06:
+		case 0x07:
+			if (!IsWrite) {
+				DBV = 0;
+			}
+			break;
+		case 0x08:  // TEST
+			if (!IsWrite) {
+				DBV = 0;
+			}
+			break;
+		case 0x09:  // DMEA (low) (W)
+			if (IsWrite) {
+				uint16_t tmp = SCSP.DMEA << 1;
+				tmp = (tmp & ~mask) | ((DBV << shift) & mask);
+				SCSP.DMEA = tmp >> 1;
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x0A:  // DRGA (W), DMEA (high) (W)
+			if (IsWrite) {
+				uint16_t tmp = ((SCSP.DMEA >> 3) & 0xF000) | (SCSP.DRGA << 1);
+				tmp = (tmp & ~mask) | ((DBV << shift) & mask);
+				SCSP.DMEA = (SCSP.DMEA & 0x7FFF) | ((tmp & 0xF000) << 3);
+				SCSP.DRGA = (tmp >> 1) & 0x7FF;
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x0B:  // DTLG (W), EX (R/W), DI (R/W), GA (R/W)
+			if (IsWrite) {
+				uint16_t tmp = (SCSP.DTLG << 1) | (SCSP.DMA_Execute << 12) | (SCSP.DMA_Direction << 13) | (SCSP.DMA_Gate << 14);
+				tmp = (tmp & ~mask) | ((DBV << shift) & mask);
+				SCSP.DTLG = (tmp >> 1) & 0x7FF;
+				SCSP.DMA_Execute |= (tmp >> 12) & 0x1;
+				SCSP.DMA_Direction = (tmp >> 13) & 0x1;
+				SCSP.DMA_Gate = (tmp >> 14) & 0x1;
+				RunDMA();
+			} else {
+				uint16_t tmp = (SCSP.DMA_Execute << 12) | (SCSP.DMA_Direction << 13) | (SCSP.DMA_Gate << 14);
+				DBV = (tmp & mask) >> shift;
+			}
+			break;
+		case 0x0C:  // TIMA (W), TACTL (W)
+		case 0x0D:  // TIMB (W), TBCTL (W)
+		case 0x0E:  // TIMC (W), TCCTL (W)
+			if (IsWrite) {
+				__typeof__(SCSP.Timers[0])* t = &SCSP.Timers[((A >> 1) & 0x1F) - 0x0C];
+				uint16_t tmp = (t->Control << 8);
+				tmp = (tmp & ~mask) | ((DBV << shift) & mask);
+				t->Control = (tmp >> 8) & 0x7;
+				if (!shift) {
+					t->Reload = DBV & 0xFF;
+				}
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x0F:  // SCIEB (R/W)
+			if (IsWrite) {
+				SCSP.SCIEB = (SCSP.SCIEB & ~mask) | ((DBV << shift) & mask & 0x7FF);
+				RecalcSoundInt();
+			} else {
+				DBV = (SCSP.SCIEB & mask) >> shift;
+			}
+			break;
+		case 0x10:  // SCIPD (R) (b5 can be written, like MCIPD)
+			if (IsWrite) {
+				SCSP.SCIPD |= ((DBV << shift) & mask & 0x020);
+				RecalcSoundInt();
+			} else {
+				DBV = (SCSP.SCIPD & mask) >> shift;
+			}
+			break;
+		case 0x11:  // SCIRE (W)
+			if (IsWrite) {
+				SCSP.SCIPD &= ~((DBV << shift) & mask);
+				RecalcSoundInt();
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x12:  // SCILV0 (W)
+		case 0x13:  // SCILV1 (W)
+		case 0x14:  // SCILV2 (W)
+			if (IsWrite) {
+				const unsigned index = ((A >> 1) & 0x1F) - 0x12;
+				SCSP.SCILV[index] = (SCSP.SCILV[index] & ~mask) | ((DBV << shift) & mask & 0x00FF);
+				RecalcSoundInt();
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x15:  // MCIEB (W)
+			if (IsWrite) {
+				SCSP.MCIEB = (SCSP.MCIEB & ~mask) | ((DBV << shift) & mask & 0x7FF);
+				RecalcMainInt();
+			} else {
+				DBV = 0;
+			}
+			break;
+		case 0x16:  // MCIPD (R) (writing b5=1 sets it; 0 has no apparent effect)
+			if (IsWrite) {
+				SCSP.MCIPD |= ((DBV << shift) & mask & 0x020);
+				RecalcMainInt();
+			} else {
+				DBV = (SCSP.MCIPD & mask) >> shift;
+			}
+			break;
+		case 0x17:  // MCIRE (W)
+			if (IsWrite) {
+				SCSP.MCIPD &= ~((DBV << shift) & mask);
+				RecalcMainInt();
+			} else {
+				DBV = 0;
+			}
+			break;
+		default:
+			if (!IsWrite) {
+				DBV = 0;
+			}
+			break;
+		}
+		goto Done;
+	}
+
+	if (A >= 0x600 && A <= 0x67F) {
+		// Sound stack data
+		rw16(SCSP.SoundStack, A & 0x7F, size, IsWrite, &DBV);
+		goto Done;
+	}
+
+	if (A >= 0x700 && A <= 0x77F) {
+		// DSP coefficients
+		const unsigned index = (A & 0x7F) >> 1;
+		unsigned mask = 0xFFFF;
+		unsigned shift = 0;
+		if (size == 1) {
+			shift = ((A & 1) ^ 1) << 3;
+			mask = 0xFF << shift;
+		}
+		if (IsWrite) {
+			SCSP.DSP.COEF[index] = (((SCSP.DSP.COEF[index] << 3) & ~mask) | ((DBV << shift) & mask)) >> 3;
+		} else {
+			DBV = ((SCSP.DSP.COEF[index] << 3) & mask) >> shift;
+		}
+		goto Done;
+	}
+
+	if (A >= 0x780 && A <= 0x7BF) {
+		// DSP memory addresses
+		rw16(SCSP.DSP.MADRS, A & 0x3F, size, IsWrite, &DBV);
+		goto Done;
+	}
+
+	if (A >= 0x800 && A <= 0xBFF) {
+		// DSP microprogram
+		rw64(SCSP.DSP.MPROG, A & 0x3FF, size, IsWrite, &DBV);
+		if (IsWrite) {
+			SCSP.DSP.MPROG_Dirty = true;
+		}
+		goto Done;
+	}
+
+	if ((A >= 0xC00 && A <= 0xDFF) || (A >= 0xE00 && A <= 0xE7F) || (A >= 0xE80 && A <= 0xEBF)) {
+		// DSP work buffer (TEMP), memory read stack (MEMS), mix stack (MIXS)
+		uint32_t* arr;
+		unsigned index;
+		unsigned shift;
+		unsigned lowmask;
+		if (A < 0xE00) {
+			arr = SCSP.DSP.TEMP;
+			index = (A & 0x1FF) >> 2;
+			shift = (A & 2) ? 8 : 0;
+			lowmask = 0xFF;
+		} else if (A < 0xE80) {
+			arr = SCSP.DSP.MEMS;
+			index = (A & 0x7F) >> 2;
+			shift = (A & 2) ? 8 : 0;
+			lowmask = 0xFF;
+		} else {
+			arr = SCSP.DSP.MIXS;
+			index = (A & 0x3F) >> 2;
+			shift = (A & 2) ? 4 : 0;
+			lowmask = 0x0F;
+		}
+		unsigned mask;
+		if (size == 1) {
+			shift += ((A & 1) ^ 1) << 3;
+			mask = 0xFF << shift;
+		} else {
+			mask = 0xFFFF << shift;
+		}
+		if (!(A & 2)) {
+			mask &= lowmask;
+		}
+		if (IsWrite) {
+			arr[index] = (arr[index] & ~mask) | ((DBV << shift) & mask & 0xFFFFFF);
+		} else {
+			DBV = (arr[index] & mask) >> shift;
+		}
+		goto Done;
+	}
+
+	if (A >= 0xEC0 && A <= 0xEDF) {
+		rw16(SCSP.DSP.EFREG, A & 0x1F, size, IsWrite, &DBV);
+		goto Done;
+	}
+
+	if (A >= 0xEE0 && A <= 0xEE3) {
+		if (!IsWrite) {
+			rw16(SCSP.EXTS, A & 0x3, size, false, &DBV);
+		}
+		goto Done;
+	}
+
+	if (!IsWrite) {
+		DBV = 0;
+	}
+Done:
+	if (!IsWrite) {
+		*DBVp = DBV;
+	}
+}
+
+// The gate bit only forces the value to 0; the read still seems to happen (Mednafen).
+static NO_INLINE void RunDMA(void)
+{
+	if (!SCSP.DMA_Execute) {
+		return;
+	}
+	uint32_t length = SCSP.DTLG;
+	uint32_t mem_addr = SCSP.DMEA;
+	uint32_t reg_addr = SCSP.DRGA;
+	bool dir = SCSP.DMA_Direction;
+	bool gate = SCSP.DMA_Gate;
+	while (length) {
+		if (dir) {
+			uint32_t tmp;
+			SCSP_RW(0x100000 | (reg_addr << 1), &tmp, 2, false);
+			if (gate) {
+				tmp = 0;
+			}
+			if (LIKELY(mem_addr < 0x40000)) {
+				SCSP.RAM[mem_addr] = tmp;
+			}
+		} else {
+			uint32_t tmp = SCSP.RAM[mem_addr];
+			if (gate) {
+				tmp = 0;
+			}
+			SCSP_RW(0x100000 | (reg_addr << 1), &tmp, 2, true);
+		}
+		reg_addr = (reg_addr + 1) & 0x000007FF;
+		mem_addr = (mem_addr + 1) & 0x0007FFFF;
+		length = length - 1;
+	}
+	SCSP.DMA_Execute = false;
+	SCSP.SCIPD |= 0x10;
+	SCSP.MCIPD |= 0x10;
+	RecalcSoundInt();
+	RecalcMainInt();
+}
+
+static INLINE void RunEG(struct Slot* s, const unsigned key_eg_scale, const uint32_t sc, const uint32_t scxc)
+{
+	const uint32_t EnvLevelCache = s->EnvLevel;
+	const unsigned ERateNoScale = s->EnvRates[s->EnvPhase];
+	const unsigned ERate = MIN(0x1Fu, key_eg_scale + ERateNoScale);
+	const unsigned ERateWBT = (0x18 - MIN(0x18u, ERate)) >> 1;
+	const bool ShiftAdj = (ERate < 0x18) & ERate;
+	bool ClockEG;
+	// With SampleCounter instead of SampleCounterXC: with ShiftAdj 0, a 1 at bit ERateWBT and lower
+	// bits 0 (bit 0 must be 0 when ERateWBT is 0); with ShiftAdj 1, a 1 at bit ERateWBT + 1 or + 2 and
+	// lower bits 0 (Mednafen).
+	ClockEG = ((scxc | (scxc >> ShiftAdj)) >> (ERateWBT + ShiftAdj)) & (bool) ERateNoScale;
+	if (s->EnvPhase == ENV_PHASE_ATTACK && (ERateNoScale + key_eg_scale) >= 0x20) {
+		ClockEG = false;
+	}
+	if (ClockEG) {
+		const int32_t inc_base = (s->EnvPhase == ENV_PHASE_ATTACK) ? (int32_t) ~EnvLevelCache : 16;
+		const unsigned ermaxo = MAX(0x18u, MIN(0x1Eu, ERate));
+		const uint32_t srac = ((0x20 - ermaxo) >> 1) + (ermaxo & 1 & (sc >> (ERateWBT + 1)));
+		int32_t NewEnvLevel = EnvLevelCache + (inc_base >> srac);
+		if (NewEnvLevel > 0x3FF) {
+			NewEnvLevel = 0x3FF;
+		}
+		if (NewEnvLevel < 0) {
+			NewEnvLevel = 0;
+		}
+		s->EnvLevel = NewEnvLevel;
+	}
+	// EnvLevelCache rather than s->EnvLevel here on purpose (Mednafen).
+	if (s->EnvPhase == ENV_PHASE_DECAY1) {
+		if ((EnvLevelCache >> 5) == s->DecayLevel) {
+			s->EnvPhase = ENV_PHASE_DECAY2;
+		}
+	} else if (s->EnvPhase == ENV_PHASE_ATTACK) {
+		if ((s->AttackLoopLink && s->InLoop) || (!s->AttackLoopLink && EnvLevelCache == 0)) {
+			s->EnvPhase = ENV_PHASE_DECAY1;
+		}
+	}
+}
+
+// LFSR handled with care, or noise-ALFO-modulated noise's volume is off or biased (Mednafen).
+static INLINE uint8_t GetALFO(struct Slot* s)
+{
+	uint8_t ret;
+	switch (s->ALFOWaveform) {
+	default:
+	case 0:  // Saw
+		ret = s->LFOCounter & ~1;
+		break;
+	case 1:  // Square
+		ret = ((int8_t) s->LFOCounter >> 7) & ~1;
+		break;
+	case 2:  // Triangle
+		ret = (unsigned) (s->LFOCounter ^ ((int8_t) s->LFOCounter >> 7)) << 1;
+		break;
+	case 3:  // Noise
+		ret = SCSP.LFSR & ~1;
+		break;
+	}
+	ret >>= (7 - s->ALFOModLevel);
+	if (!s->ALFOModLevel) {
+		ret = 0;
+	}
+	return ret;
+}
+
+static INLINE int GetPLFO(struct Slot* s)
+{
+	int ret;
+	switch (s->PLFOWaveform) {
+	default:
+	case 0:  // Saw
+		ret = (int8_t) (s->LFOCounter & ~1);
+		break;
+	case 1:  // Square
+		ret = (int8_t) ((s->LFOCounter & 0x80) ? 0x80 : 0x7E);
+		break;
+	case 2:  // Triangle
+		ret = (int8_t) (((s->LFOCounter & 0x3F) ^ ((s->LFOCounter & 0x40) ? 0x3F : 0x00) ^ ((s->LFOCounter & 0x80) ? 0x7F : 0x00)) << 1);
+		break;
+	case 3:  // Noise
+		ret = (int8_t) (SCSP.LFSR & ~1);
+		break;
+	}
+	ret >>= (7 - s->PLFOModLevel);
+	if (!s->PLFOModLevel) {
+		ret = 0;
+	}
+	ret = ((0x40 ^ (s->FreqNum >> 4)) * ret) >> 6;
+	return ret;
+}
+
+static INLINE void RunLFO(struct Slot* s)
+{
+	s->LFOTimeCounter--;
+	if (!s->LFOTimeCounter) {
+		s->LFOCounter++;
+		s->LFOTimeCounter = (((8 - (s->LFOFreq & 0x3)) << 7) >> (s->LFOFreq >> 2)) - 4;
+	}
+	if (s->LFOReset) {
+		s->LFOCounter = 0;
+	}
+}
+
+static INLINE uint32_t dspfloat_to_int(const uint16_t inv)
+{
+	const uint32_t sign_xor = (int32_t) ((uint32_t) (inv & 0x8000) << 16) >> 1;
+	const uint32_t exp = (inv >> 11) & 0xF;
+	uint32_t ret;
+	ret = inv & 0x7FF;
+	if (exp < 12) {
+		ret |= 0x800;
+	}
+	ret <<= 11 + 8;
+	ret ^= sign_xor;
+	ret = (int32_t) ret >> (8 + MIN(11u, exp));
+	return ret & 0xFFFFFF;
+}
+
+static INLINE uint32_t int_to_dspfloat(const uint32_t inv)
+{
+	const uint32_t invsl8 = inv << 8;
+	const uint32_t sign_xor = (int32_t) invsl8 >> 31;
+	uint32_t exp, shift;
+	uint32_t ret;
+	exp = __builtin_clz(((invsl8 ^ sign_xor) << 1) | (1 << 19));
+	shift = exp - (bool) (exp == 12);
+	ret = (int32_t) invsl8 >> (19 - shift);
+	ret &= 0x87FF;
+	ret |= exp << 11;
+	return ret;
+}
+
+// Mednafen's notes on the instruction fields: bit 0 NXADDR; 1 ADRGB; 2-6 MASA; 8 NOFL (no float
+// conversion, a shift by 8; with MRT=1 or MWT=1); 9-14 CRA; 16 BSEL; 17 ZERO; 18 NEGB (no effect with
+// ZERO=1); 19 YRL; 20 SHFT0; 21 SHFT1; 22 FRCL; 23 ADRL; 24-27 EWA; 28 EWT; 29 MRT; 30 MWT; 31 TABLE;
+// 32-36 IWA; 37 IWT; 38-43 IRA (0x00-0x1F MEMS, 0x20-0x2F MIXS); 45-46 YSEL; 47 XSEL; 48-54 TWA; 55
+// TWT (all 128 steps can freeze a CPU accessing TEMP); 56-62 TRA.
+static INLINE void RunDSP(void)
+{
+	for (unsigned step = 0; step < 128; step++) {
+		const uint64_t instr = SCSP.DSP.MPROG[step];
+		const bool NXADDR = (instr >> 0) & 1;
+		const bool ADRGB = (instr >> 1) & 1;
+		const unsigned MASA = (instr >> 2) & 0x1F;
+		const bool NOFL = (instr >> 8) & 1;
+		const unsigned CRA = (instr >> 9) & 0x3F;
+		const bool BSEL = (instr >> 16) & 1;
+		const bool ZERO = (instr >> 17) & 1;
+		const bool NEGB = (instr >> 18) & 1;
+		const bool YRL = (instr >> 19) & 1;
+		const bool SHFT0 = (instr >> 20) & 1;
+		const bool SHFT1 = (instr >> 21) & 1;
+		const bool FRCL = (instr >> 22) & 1;
+		const bool ADRL = (instr >> 23) & 1;
+		const unsigned EWA = (instr >> 24) & 0x0F;
+		const bool EWT = (instr >> 28) & 1;
+		const bool MRT = (instr >> 29) & 1;
+		const bool MWT = (instr >> 30) & 1;
+		const bool TABLE = (instr >> 31) & 1;
+		const unsigned IWA = (instr >> 32) & 0x1F;
+		const bool IWT = (instr >> 37) & 1;
+		const unsigned IRA = (instr >> 38) & 0x3F;
+		const unsigned YSEL = (instr >> 45) & 0x03;
+		const bool XSEL = (instr >> 47) & 1;
+		const unsigned TEMPWriteAddr = ((instr >> 48) + SCSP.DSP.MDEC_CT) & 0x7F;
+		const bool TWT = (instr >> 55) & 1;
+		const unsigned TEMPReadAddr = ((instr >> 56) + SCSP.DSP.MDEC_CT) & 0x7F;
+
+		if (IRA & 0x20) {
+			if (IRA & 0x10) {
+				if (!(IRA & 0xE)) {
+					SCSP.DSP.INPUTS = SCSP.EXTS[IRA & 0x1] << 8;
+				}
+			} else {
+				SCSP.DSP.INPUTS = SCSP.DSP.MIXS[IRA & 0xF] << 4;
+			}
+		} else {
+			SCSP.DSP.INPUTS = SCSP.DSP.MEMS[IRA & 0x1F];
+		}
+
+		const int32_t INPUTS = sign_x_to_s32(24, SCSP.DSP.INPUTS);
+		const uint16_t Y_SEL_Inputs[4] = { SCSP.DSP.FRC_REG, SCSP.DSP.COEF[CRA], (uint16_t) ((SCSP.DSP.Y_REG >> 11) & 0x1FFF), (uint16_t) ((SCSP.DSP.Y_REG >> 4) & 0x0FFF) };
+		if (YRL) {
+			SCSP.DSP.Y_REG = INPUTS & 0xFFFFFF;
+		}
+		int32_t ShifterOutput = (uint32_t) sign_x_to_s32(26, SCSP.DSP.SFT_REG) << (SHFT0 ^ SHFT1);
+		if (!SHFT1) {
+			if (ShifterOutput > 0x7FFFFF) {
+				ShifterOutput = 0x7FFFFF;
+			} else if (ShifterOutput < -0x800000) {
+				ShifterOutput = 0x800000;
+			}
+		}
+		ShifterOutput &= 0xFFFFFF;
+		if (FRCL) {
+			const unsigned F_SEL_Inputs[2] = { (unsigned) (ShifterOutput >> 11), (unsigned) (ShifterOutput & 0xFFF) };
+			SCSP.DSP.FRC_REG = F_SEL_Inputs[SHFT0 & SHFT1];
+		}
+		{
+			const int32_t TEMP = sign_x_to_s32(24, SCSP.DSP.TEMP[TEMPReadAddr]);
+			const uint32_t SGA_Inputs[2] = { (uint32_t) TEMP, SCSP.DSP.SFT_REG };
+			const int32_t X_SEL_Inputs[2] = { TEMP, INPUTS };
+			const uint32_t Product = ((int64_t) sign_x_to_s32(13, Y_SEL_Inputs[YSEL]) * X_SEL_Inputs[XSEL]) >> 12;
+			uint32_t SGAOutput = SGA_Inputs[BSEL];
+			if (NEGB) {
+				SGAOutput = -SGAOutput;
+			}
+			if (ZERO) {
+				SGAOutput = 0;
+			}
+			SCSP.DSP.SFT_REG = (Product + SGAOutput) & 0x3FFFFFF;
+		}
+		if (EWT) {
+			SCSP.DSP.EFREG[EWA] = (ShifterOutput >> 8);
+		}
+		if (TWT) {
+			SCSP.DSP.TEMP[TEMPWriteAddr] = ShifterOutput;
+		}
+		if (IWT) {
+			SCSP.DSP.MEMS[IWA] = SCSP.DSP.ReadValue;
+		}
+		if (SCSP.DSP.ReadPending) {
+			uint16_t tmp = SCSP.RAM[SCSP.DSP.RWAddr];
+			SCSP.DSP.ReadValue = (SCSP.DSP.ReadPending == 2) ? (uint32_t) (tmp << 8) : dspfloat_to_int(tmp);
+			SCSP.DSP.ReadPending = false;
+		} else if (SCSP.DSP.WritePending) {
+			if (!(SCSP.DSP.RWAddr & 0x40000)) {
+				SCSP.RAM[SCSP.DSP.RWAddr] = SCSP.DSP.WriteValue;
+			}
+			SCSP.DSP.WritePending = false;
+		}
+		{
+			uint16_t addr;
+			addr = SCSP.DSP.MADRS[MASA];
+			addr += NXADDR;
+			if (ADRGB) {
+				addr += sign_x_to_s32(12, SCSP.DSP.ADRS_REG);
+			}
+			if (!TABLE) {
+				addr += SCSP.DSP.MDEC_CT;
+				addr &= (0x2000 << SCSP.RBL) - 1;
+			}
+			SCSP.DSP.RWAddr = (addr + (SCSP.RBP << 12)) & 0x7FFFF;
+			if (MRT) {
+				SCSP.DSP.ReadPending = 1 + NOFL;
+			}
+			if (MWT) {
+				SCSP.DSP.WritePending = true;
+				SCSP.DSP.WriteValue = NOFL ? (uint32_t) (ShifterOutput >> 8) : int_to_dspfloat(ShifterOutput);
+			}
+		}
+		if (ADRL) {
+			// INPUTS is sign-extended above.
+			const uint16_t A_SEL_Inputs[2] = { (uint16_t) ((INPUTS >> 16) & 0xFFF), (uint16_t) (ShifterOutput >> 12) };
+			SCSP.DSP.ADRS_REG = A_SEL_Inputs[SHFT0 & SHFT1];
+		}
+	}
+	if (!SCSP.DSP.MDEC_CT) {
+		SCSP.DSP.MDEC_CT = (0x2000 << SCSP.RBL);
+	}
+	SCSP.DSP.MDEC_CT--;
+}
+
+static INLINE void RunSample(int16_t* outlr)
+{
+	const uint32_t SampleCounter = SCSP.GlobalCounter >> 5;
+	const uint32_t SampleCounterXC = (SampleCounter ^ (SampleCounter - 1)) & (SampleCounter ^ 1);
+	int32_t out_accum[2] = { 0, 0 };
+
+	MIDI_Run();
+	for (unsigned i = 0; i < 3; i++) {
+		__typeof__(SCSP.Timers[0])* t = &SCSP.Timers[i];
+		const bool DoClock = !(SampleCounter & ((1u << t->Control) - 1));
+		if (DoClock) {
+			if (t->Reload >= 0) {
+				t->Counter = t->Reload;
+				t->Reload = -1;
+			} else {
+				t->Counter++;
+			}
+			if (t->Counter == 0xFF) {
+				SCSP.SCIPD |= 0x40 << i;
+				SCSP.MCIPD |= 0x40 << i;
+			}
+		}
+	}
+	SCSP.SCIPD |= 0x400;
+	SCSP.MCIPD |= 0x400;
+	RecalcSoundInt();
+	RecalcMainInt();
+
+	RunDSP();
+	for (unsigned i = 0; i < 0x10; i++) {
+		SCSP.DSP.MIXS[i] = 0;
+	}
+
+	for (unsigned slot = 0; slot < 32; slot++) {
+		struct Slot* s = &SCSP.Slots[slot];
+		unsigned key_eg_scale;
+		s->WFAllowAccess &= (s->EnvLevel < 0x3C0 || s->EGBypass);
+		if (s->KRS == 0xF) {
+			key_eg_scale = 0x00;
+		} else {
+			key_eg_scale = MAX(0x00, MIN(0x0F, s->KRS + (s->Octave ^ 0x8) - 0x8));
+		}
+		RunEG(s, key_eg_scale, SampleCounter, SampleCounterXC);
+		if (SCSP.KeyExecute && (s->EnvPhase == ENV_PHASE_RELEASE) == s->KeyBit) {
+			if (s->KeyBit) {
+				s->PhaseWhacker = 0;
+				s->CurrentAddr = 0;
+				s->InLoop = false;
+				s->LoopSub = false;
+				s->WFAllowAccess = true;
+				s->EnvPhase = ENV_PHASE_ATTACK;
+				if ((s->EnvRates[ENV_PHASE_ATTACK] + key_eg_scale) >= 0x20) {
+					s->EnvLevel = 0x000;
+				} else {
+					s->EnvLevel = 0x280;
+				}
+			} else {
+				s->EnvPhase = ENV_PHASE_RELEASE;
+			}
+		}
+		if (!s->InLoop) {
+			if ((uint16_t) (s->CurrentAddr + 1) > s->LoopStart) {
+				if (s->LoopMode == 2) {
+					s->CurrentAddr += -(s->LoopStart + s->LoopEnd);
+					s->LoopSub = true;
+				}
+				s->InLoop = true;
+			}
+		} else {
+			const uint16_t ca = 1 + (s->LoopSub ? ~s->CurrentAddr : s->CurrentAddr);
+			const uint16_t comp = (s->LoopSub && (s->LoopMode & 0x2)) ? s->LoopStart : s->LoopEnd;
+			if (s->LoopSub ^ (ca > comp)) {
+				if (s->LoopMode == 0) {
+					s->WFAllowAccess = false;
+				}
+				if (s->LoopMode == 3) {
+					s->LoopSub = !s->LoopSub;
+					if (s->LoopSub) {
+						s->CurrentAddr -= s->LoopEnd << 1;
+					} else {
+						s->CurrentAddr += s->LoopStart << 1;
+					}
+				} else {
+					if (s->LoopSub && !(s->LoopMode & 0x2)) {
+						s->CurrentAddr += s->LoopEnd - s->LoopStart;
+					} else {
+						s->CurrentAddr += s->LoopStart - s->LoopEnd;
+					}
+				}
+			}
+		}
+	}
+
+	for (unsigned slot = 0; slot < 32; slot++) {
+		struct Slot* s = &SCSP.Slots[slot];
+		uint32_t mdata = 0;
+		uint16_t sample = 0;
+		if (s->SourceControl == 1) {
+			sample = SCSP.LFSR << 8;
+		}
+		// For the zero and noise cases only; waveforms need it before interpolation.
+		sample ^= s->SBXOR;
+		if (s->WFAllowAccess) {
+			uint32_t modalizer_int[2];
+			uint32_t tmppw = s->PhaseWhacker;
+			uint16_t tmpa = s->CurrentAddr;
+			if (s->LoopSub) {
+				tmppw = ~tmppw;
+				tmpa = ~tmpa;
+			}
+			mdata |= ((tmpa >> 12) << 7);
+			uint32_t sia;
+			int16_t s0, s1;
+			{
+				// Mednafen TODO/FIXME: the slot 31->0 FM interpolation case with reverse looping needs
+				// sub-sample timing.
+				struct Slot* ns = &SCSP.Slots[(slot + 1) & 0x1F];
+				uint32_t modalizer;
+				uint32_t ns_sia;
+				modalizer = (int16_t) SCSP.SoundStack[(SCSP.GlobalCounter + s->ModInputX) & 0x3F];
+				modalizer += (int16_t) SCSP.SoundStack[(SCSP.GlobalCounter + s->ModInputY) & 0x3F];
+				modalizer = ((modalizer << 6) >> (0x10 - s->ModLevel)) & ~1u;
+				if (s->ModLevel <= 0x04) {
+					modalizer = 0;
+				}
+				sia = modalizer + ((tmppw >> (14 - 6)) & 0x3F);
+				ns_sia = modalizer + (((ns->PhaseWhacker >> (14 - 6)) ^ (ns->LoopSub ? 0x3F : 0x00)) & 0x3F);
+				modalizer_int[0] = sign_x_to_s32(11, sia >> 6);
+				modalizer_int[1] = sign_x_to_s32(11, ns_sia >> 6);
+				sia &= 0x3F;
+			}
+			if (s->WF8Bit) {
+				const uint32_t addr0 = (s->StartAddr + ((modalizer_int[0] + (uint16_t) (tmpa + 0)) & s->ShortWaveMask)) & 0xFFFFF;
+				const uint32_t addr1 = (s->StartAddr + ((modalizer_int[1] + (uint16_t) (tmpa + 1)) & s->ShortWaveMask)) & 0xFFFFF;
+				s0 = ne16_rbo_be8(SCSP.RAM, addr0) << 8;
+				s1 = ne16_rbo_be8(SCSP.RAM, addr1) << 8;
+			} else {
+				s0 = SCSP.RAM[((s->StartAddr >> 1) + ((modalizer_int[0] + (uint16_t) (tmpa + 0)) & s->ShortWaveMask)) & 0x7FFFF];
+				s1 = SCSP.RAM[((s->StartAddr >> 1) + ((modalizer_int[1] + (uint16_t) (tmpa + 1)) & s->ShortWaveMask)) & 0x7FFFF];
+			}
+			s0 ^= s->SBXOR;
+			s1 ^= s->SBXOR;
+			if (s->SourceControl == 0) {
+				sample = ((s0 * (0x40 - (int32_t) sia)) + (s1 * (int32_t) sia)) >> 6;
+			}
+			s->PhaseWhacker += (((0x400 ^ s->FreqNum) + GetPLFO(s)) << (s->Octave ^ 0x8)) >> 4;
+			s->CurrentAddr += s->PhaseWhacker >> 14;
+			s->PhaseWhacker &= (1u << 14) - 1;
+		}
+		RunLFO(s);  // Between PLFO and ALFO fetching
+		// LFSR clocked between sample fetching and ALFO fetching.
+		SCSP.LFSR = (SCSP.LFSR >> 1) | (((SCSP.LFSR >> 5) ^ SCSP.LFSR) & 1) << 16;
+		{
+			int32_t vlevel = ((s->EnvPhase == ENV_PHASE_ATTACK && s->AttackHold) || s->EGBypass) ? 0 : (int32_t) s->EnvLevel;
+			mdata |= (s->EnvPhase << 5) | (vlevel >> 5);
+			if (!s->SoundDirect) {
+				vlevel += s->TotalLevel << 2;
+				vlevel += GetALFO(s);
+				if (vlevel > 0x3FF) {
+					vlevel = 0x3FF;
+				}
+				sample = ((int16_t) sample * ((vlevel & 0x3F) ^ 0x7F)) >> ((vlevel >> 6) + 7);
+			}
+		}
+		if (!SCSP.Slots[(SCSP.GlobalCounter - 4) & 0x1F].StackWriteInhibit) {
+			SCSP.SoundStack[(SCSP.GlobalCounter - 4) & 0x3F] = SCSP.SoundStackDelayer[3];
+		}
+		SCSP.SoundStackDelayer[3] = SCSP.SoundStackDelayer[2];
+		SCSP.SoundStackDelayer[2] = SCSP.SoundStackDelayer[1];
+		SCSP.SoundStackDelayer[1] = SCSP.SoundStackDelayer[0];
+		SCSP.SoundStackDelayer[0] = sample;
+		if (SCSP.SlotMonitorWhich == slot) {
+			SCSP.SlotMonitorData = mdata;
+		}
+		if (s->ToDSPLevel) {
+			SCSP.DSP.MIXS[s->ToDSPSelect] = (SCSP.DSP.MIXS[s->ToDSPSelect] + (((uint32_t) (int16_t) sample << 4) >> (7 - s->ToDSPLevel))) & 0xFFFFF;
+		}
+		out_accum[0] += ((int16_t) sample * s->DirectVolume[0]) >> 14;
+		out_accum[1] += ((int16_t) sample * s->DirectVolume[1]) >> 14;
+		{
+			const uint16_t eff_sample = (slot & 0x10) ? ((slot & 0xE) ? 0 : SCSP.EXTS[slot & 0x1]) : SCSP.DSP.EFREG[slot];
+			out_accum[0] += ((int16_t) eff_sample * s->EffectVolume[0]) >> 14;
+			out_accum[1] += ((int16_t) eff_sample * s->EffectVolume[1]) >> 14;
+		}
+		SCSP.GlobalCounter++;
+	}
+	SCSP.KeyExecute = false;
+	out_accum[0] = (out_accum[0] * SCSP.MasterVolume) >> 8;
+	out_accum[1] = (out_accum[1] * SCSP.MasterVolume) >> 8;
+	out_accum[0] = MIN(32767, MAX(-32768, out_accum[0]));
+	out_accum[1] = MIN(32767, MAX(-32768, out_accum[1]));
+	if (SCSP.DAC18bit) {
+		// Doesn't seem to improve precision (Mednafen).
+		out_accum[0] = (uint32_t) out_accum[0] << 2;
+		out_accum[1] = (uint32_t) out_accum[1] << 2;
+	}
+	outlr[0] = out_accum[0];
+	outlr[1] = out_accum[1];
+}
+
+// ---- The sound CPU's bus and the sound timing (sound.cpp)
+
+void CDB_GetCDDA(uint16_t* outbuf);
+
+static NO_INLINE void RunSCSP(void)
+{
+	CDB_GetCDDA(SCSP.EXTS);
+	int16_t* const bp = IBuffer[IBufferCount];
+	RunSample(bp);
+	bp[0] = (bp[0] * 27 + 16) >> 5;
+	bp[1] = (bp[1] * 27 + 16) >> 5;
+	IBufferCount = (IBufferCount + 1) & 1023;
+	next_scsp_time += 256;
+}
+
+static uint8_t SoundCPU_BusRead8(uint32_t A)
+{
+	if (UNLIKELY(A & 0xE00000)) {
+		SoundCPU.timestamp += 4;
+		m68kSignalDTACKHalted(&SoundCPU, A);
+		longjmp(jbuf, 1);
+	}
+	uint32_t ret;
+	SoundCPU.timestamp += 4;
+	if (UNLIKELY(SoundCPU.timestamp >= next_scsp_time)) {
+		RunSCSP();
+	}
+	SCSP_RW(A & 0x1FFFFF, &ret, 1, false);
+	SoundCPU.timestamp += 2;
+	return ret;
+}
+
+static uint16_t SoundCPU_BusRead16(uint32_t A)
+{
+	if (UNLIKELY(A & (0xE00000 | 1))) {
+		SoundCPU.timestamp += 4;
+		if (A & 1) {
+			m68kSignalAddressError(&SoundCPU, A, 0x3);
+		} else {
+			m68kSignalDTACKHalted(&SoundCPU, A);
+		}
+		longjmp(jbuf, 1);
+	}
+	uint32_t ret;
+	SoundCPU.timestamp += 4;
+	if (UNLIKELY(SoundCPU.timestamp >= next_scsp_time)) {
+		RunSCSP();
+	}
+	SCSP_RW(A & 0x1FFFFF, &ret, 2, false);
+	SoundCPU.timestamp += 2;
+	return ret;
+}
+
+static uint16_t SoundCPU_BusReadInstr(uint32_t A)
+{
+	if (UNLIKELY(A & 0xE00001)) {
+		SoundCPU.timestamp += 4;
+		if (A & 1) {
+			m68kSignalAddressError(&SoundCPU, A, 0x2);
+		} else {
+			m68kSignalDTACKHalted(&SoundCPU, A);
+		}
+		longjmp(jbuf, 1);
+	}
+	uint32_t ret;
+	SoundCPU.timestamp += 4;
+	SCSP_RW(A & 0x1FFFFF, &ret, 2, false);
+	SoundCPU.timestamp += 2;
+	return ret;
+}
+
+static INLINE void SoundCPU_BusWrite(uint32_t A, uint32_t V, unsigned size)
+{
+	if (UNLIKELY(A & (0xE00000 | (size - 1)))) {
+		SoundCPU.timestamp += 4;
+		if (A & (size - 1)) {
+			m68kSignalAddressError(&SoundCPU, A, 0x1);
+		} else {
+			m68kSignalDTACKHalted(&SoundCPU, A);
+		}
+		longjmp(jbuf, 1);
+	}
+	SoundCPU.timestamp += 2;
+	if (UNLIKELY(SoundCPU.timestamp >= next_scsp_time)) {
+		RunSCSP();
+	}
+	SoundCPU.timestamp += 2;
+	SCSP_RW(A & 0x1FFFFF, &V, size, true);
+	SoundCPU.timestamp += 2;
+}
+
+static void SoundCPU_BusWrite8(uint32_t A, uint8_t V)
+{
+	SoundCPU_BusWrite(A, V, 1);
+}
+
+static void SoundCPU_BusWrite16(uint32_t A, uint16_t V)
+{
+	SoundCPU_BusWrite(A, V, 2);
+}
+
+static void SoundCPU_BusRMW(uint32_t A, M68KRmwCallback cb)
+{
+	if (UNLIKELY(A & 0xE00000)) {
+		SoundCPU.timestamp += 4;
+		m68kSignalDTACKHalted(&SoundCPU, A);
+		longjmp(jbuf, 1);
+	}
+	uint32_t tmp;
+	SoundCPU.timestamp += 4;
+	if (UNLIKELY(SoundCPU.timestamp >= next_scsp_time)) {
+		RunSCSP();
+	}
+	SCSP_RW(A & 0x1FFFFF, &tmp, 1, false);
+	tmp = cb(&SoundCPU, tmp);
+	SoundCPU.timestamp += 6;
+	SCSP_RW(A & 0x1FFFFF, &tmp, 1, true);
+	SoundCPU.timestamp += 2;
+}
+
+static unsigned SoundCPU_BusIntAck(uint8_t level)
+{
+	(void) level;
+	SoundCPU.timestamp += 10;
+	return ~0u;  // Autovector
+}
+
+static void SoundCPU_BusRESET(bool state)
+{
+	if (state) {
+		m68kReset(&SoundCPU, false);
+	}
+}
+
+void SOUND_Init(void)
+{
+	memset(IBuffer, 0, sizeof(IBuffer));
+	IBufferCount = 0;
+	run_until_time = 0;
+	next_scsp_time = 0;
+	lastts = 0;
+	m68kInit(&SoundCPU, true);
+	SoundCPU.BusRead8 = SoundCPU_BusRead8;
+	SoundCPU.BusRead16 = SoundCPU_BusRead16;
+	SoundCPU.BusWrite8 = SoundCPU_BusWrite8;
+	SoundCPU.BusWrite16 = SoundCPU_BusWrite16;
+	SoundCPU.BusReadInstr = SoundCPU_BusReadInstr;
+	SoundCPU.BusRMW = SoundCPU_BusRMW;
+	SoundCPU.BusIntAck = SoundCPU_BusIntAck;
+	SoundCPU.BusRESET = SoundCPU_BusRESET;
+	memset(&SCSP.RAM[0x40000], 0x00, 0x40000 * sizeof(uint16_t));  // The dummy half
+	SCSP_Reset(true);
+	SS_SetPhysMemMap(0x05A00000, 0x05A7FFFF, SCSP.RAM, 0x80000, true);
+}
+
+static INLINE void ResetTS_68K(void)
+{
+	next_scsp_time -= SoundCPU.timestamp;
+	run_until_time -= (int64_t) SoundCPU.timestamp << 32;
+	SoundCPU.timestamp = 0;
+}
+
+void SOUND_AdjustTS(int32_t delta)
+{
+	ResetTS_68K();
+	lastts += delta;
+}
+
+void SOUND_Reset(bool powering_up)
+{
+	SCSP_Reset(powering_up);
+	m68kReset(&SoundCPU, powering_up);
+}
+
+void SOUND_Reset68K(void)
+{
+	m68kReset(&SoundCPU, false);
+}
+
+void SOUND_Set68KActive(bool active)
+{
+	m68kSetExtHalted(&SoundCPU, !active);
+}
+
+uint16_t SOUND_Read16(uint32_t A)
+{
+	uint32_t ret;
+	SCSP_RW(A, &ret, 2, false);
+	return ret;
+}
+
+void SOUND_Write8(uint32_t A, uint8_t V)
+{
+	uint32_t v = V;
+	SCSP_RW(A, &v, 1, true);
+}
+
+void SOUND_Write16(uint32_t A, uint16_t V)
+{
+	uint32_t v = V;
+	SCSP_RW(A, &v, 2, true);
+}
+
+// The ratio between the SH-2 clock and the 68K's (the sound clock / 2).
+void SOUND_SetClockRatio(uint32_t ratio)
+{
+	clock_ratio = ratio;
+}
+
+sscpu_timestamp_t SOUND_Update(sscpu_timestamp_t timestamp)
+{
+	run_until_time += ((uint64_t) (timestamp - lastts) * clock_ratio);
+	lastts = timestamp;
+	setjmp(jbuf);
+	if (LIKELY(SoundCPU.timestamp < (run_until_time >> 32))) {
+		do {
+			int32_t next_time = MIN(next_scsp_time, (int32_t) (run_until_time >> 32));
+			m68kRun(&SoundCPU, next_time);
+			if (SoundCPU.timestamp >= next_scsp_time) {
+				RunSCSP();
+			}
+		} while (LIKELY(SoundCPU.timestamp < (run_until_time >> 32)));
+	} else {
+		while (next_scsp_time < (run_until_time >> 32)) {
+			RunSCSP();
+		}
+	}
+	return timestamp + 128;  // Mednafen FIXME
+}
+
+void SOUND_StartFrame(void)
+{
+}
+
+int32_t SOUND_FlushOutput(int16_t* buf, int32_t capacity)
+{
+	int32_t n = MIN((int32_t) IBufferCount, capacity);
+	if (buf) {
+		memcpy(buf, IBuffer, n * 2 * sizeof(int16_t));
+	}
+	IBufferCount = 0;
+	return n;
+}
+
+void SOUND_StateAction(struct StateMem* sm, bool load)
+{
+	next_scsp_time -= SoundCPU.timestamp;
+	run_until_time -= (int64_t) SoundCPU.timestamp << 32;
+	STATE_VAR(sm, load, next_scsp_time);
+	STATE_VAR(sm, load, run_until_time);
+	next_scsp_time += SoundCPU.timestamp;
+	run_until_time += (int64_t) SoundCPU.timestamp << 32;
+	stateBytes(sm, load, &SoundCPU, offsetof(struct M68K, Revision_E));
+	stateBytes(sm, load, &SCSP, offsetof(__typeof__(SCSP), RAM) + 262144 * sizeof(uint16_t));
+	if (load) {
+		SoundCPU.XPending &= XPENDING_MASK__VALID;
+		for (unsigned i = 0; i < 32; i++) {
+			SCSP.Slots[i].EnvLevel &= 0x3FF;
+			SCSP.Slots[i].EnvPhase &= 0x3;
+		}
+		SCSP.SlotMonitorWhich &= 0x1F;
+		SCSP.MIDI.InputRP &= 0x3;
+		SCSP.MIDI.InputWP &= 0x3;
+		SCSP.MIDI.OutputRP &= 0x3;
+		SCSP.MIDI.OutputWP &= 0x3;
+		SCSP.DMEA &= 0x7FFFF;
+		SCSP.DRGA &= 0x7FF;
+		SCSP.DTLG &= 0x7FF;
+		SCSP.RBP &= 0x7F;
+		SCSP.RBL &= 0x3;
+		SCSP.DSP.RWAddr &= 0x7FFFF;
+		SCSP.DSP.MPROG_Dirty = true;
+		RecalcSoundInt();
+		RecalcMainInt();
+	}
+}
