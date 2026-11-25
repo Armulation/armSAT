@@ -1,4 +1,4 @@
-switch(Pipe_ID >> 24)
+switch(SH2_OPSEL)
 {
  #include "sh2_opdefs.inc"
 
