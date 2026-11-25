@@ -148,6 +148,7 @@ static struct {
 		uint8_t ReadPending;  // 1 (NOFL=0), 2 (NOFL=1) at the time of MRT
 		uint32_t ReadValue;
 		bool MPROG_Dirty;
+		uint8_t Len;  // steps up to the last nonzero one (when not MPROG_Dirty)
 	} DSP;
 	// *2: a dummy half, so the playback code needs fewer conditionals.
 	uint16_t RAM[262144 * 2];
@@ -958,9 +959,9 @@ static INLINE uint32_t int_to_dspfloat(const uint32_t inv)
 // ZERO=1); 19 YRL; 20 SHFT0; 21 SHFT1; 22 FRCL; 23 ADRL; 24-27 EWA; 28 EWT; 29 MRT; 30 MWT; 31 TABLE;
 // 32-36 IWA; 37 IWT; 38-43 IRA (0x00-0x1F MEMS, 0x20-0x2F MIXS); 45-46 YSEL; 47 XSEL; 48-54 TWA; 55
 // TWT (all 128 steps can freeze a CPU accessing TEMP); 56-62 TRA.
-static INLINE void RunDSP(void)
+static INLINE void DSPStep(const unsigned step)
 {
-	for (unsigned step = 0; step < 128; step++) {
+	{
 		const uint64_t instr = SCSP.DSP.MPROG[step];
 		const bool NXADDR = (instr >> 0) & 1;
 		const bool ADRGB = (instr >> 1) & 1;
@@ -1076,6 +1077,31 @@ static INLINE void RunDSP(void)
 			// INPUTS is sign-extended above.
 			const uint16_t A_SEL_Inputs[2] = { (uint16_t) ((INPUTS >> 16) & 0xFFF), (uint16_t) (ShifterOutput >> 12) };
 			SCSP.DSP.ADRS_REG = A_SEL_Inputs[SHFT0 & SHFT1];
+		}
+	}
+}
+
+// An all-zero instruction only sets INPUTS, SFT_REG and RWAddr, which the next step sets again, and
+// finishes a pending memory read or write. So after the last nonzero instruction the first zero step
+// and step 127 leave the DSP as all the zero steps would.
+static INLINE void RunDSP(void)
+{
+	if (UNLIKELY(SCSP.DSP.MPROG_Dirty)) {
+		unsigned len = 128;
+		while (len && !SCSP.DSP.MPROG[len - 1]) {
+			len--;
+		}
+		SCSP.DSP.Len = len;
+		SCSP.DSP.MPROG_Dirty = false;
+	}
+	const unsigned len = SCSP.DSP.Len;
+	for (unsigned step = 0; step < len; step++) {
+		DSPStep(step);
+	}
+	if (len < 128) {
+		DSPStep(len);
+		if (len < 127) {
+			DSPStep(127);
 		}
 	}
 	if (!SCSP.DSP.MDEC_CT) {

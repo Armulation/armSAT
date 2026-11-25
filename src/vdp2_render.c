@@ -12,11 +12,16 @@
  *   License, or (at your option) any later version.
  *
  * Mednafen's templates are always-inline functions here, their constant arguments giving the same
- * specialized copies, picked through the same function tables. Mednafen runs this on its own thread
- * behind a command queue; here it runs inline (a thread can come back later). */
+ * specialized copies, picked through the same function tables. As in Mednafen it runs on a thread of
+ * its own behind a command queue (VRAM, CRAM and register writes, line draws, resets), which the
+ * emulation waits on at the end of each frame. */
 #include "vdp2_render.h"
 
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <time.h>
 
 static bool PAL;
 static bool CorrectAspect;
@@ -2315,10 +2320,142 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 
 #include "vdp2_tables.inc"
 
+// ---- The render thread and its command queue (Mednafen's RThreadEntry, WWQ)
+
+enum {
+	COMMAND_WRITE8 = 0,
+	COMMAND_WRITE16,
+	COMMAND_DRAW_LINE,
+	COMMAND_SET_LEM,
+	COMMAND_SET_BUSYWAIT,
+	COMMAND_RESET,
+};
+
+struct WQ_Entry {
+	uint16_t Command;
+	uint16_t Arg16;
+	uint32_t Arg32;
+};
+
+#define WQ_SIZE 0x80000
+static struct WQ_Entry WQ[WQ_SIZE];
+static size_t WQ_ReadPos, WQ_WritePos;
+static atomic_uint_least32_t WQ_InCount;
+static atomic_int_least32_t DrawCounter;
+static bool DoBusyWait;
+static sem_t WakeupSem;
+static bool DoWakeupIfNecessary;
+static bool RThreadStarted;
+static pthread_t RThread;
+
+static void SleepMS(unsigned ms)
+{
+	struct timespec t = { 0, (long) ms * 1000000 };
+	nanosleep(&t, NULL);
+}
+
+static bool Threaded = true;
+static void RunCommand(const struct WQ_Entry* wqe);
+
+static INLINE void WWQ(uint16_t command, uint32_t arg32, uint16_t arg16)
+{
+	if (!Threaded) {
+		const struct WQ_Entry e = { command, arg16, arg32 };
+		RunCommand(&e);
+		return;
+	}
+	while (UNLIKELY(atomic_load_explicit(&WQ_InCount, memory_order_acquire) == WQ_SIZE)) {
+		SleepMS(1);
+	}
+	struct WQ_Entry* wqe = &WQ[WQ_WritePos];
+	wqe->Command = command;
+	wqe->Arg16 = arg16;
+	wqe->Arg32 = arg32;
+	WQ_WritePos = (WQ_WritePos + 1) % WQ_SIZE;
+	atomic_fetch_add_explicit(&WQ_InCount, 1, memory_order_release);
+}
+
+static void RunCommand(const struct WQ_Entry* wqe);
+
+static void* RThreadEntry(void* data)
+{
+	(void) data;
+	for (;;) {
+		while (UNLIKELY(atomic_load_explicit(&WQ_InCount, memory_order_acquire) == 0)) {
+			if (!DoBusyWait) {
+				struct timespec t;
+				clock_gettime(CLOCK_REALTIME, &t);
+				t.tv_nsec += 1000000;
+				if (t.tv_nsec >= 1000000000) {
+					t.tv_sec++;
+					t.tv_nsec -= 1000000000;
+				}
+				sem_timedwait(&WakeupSem, &t);
+			} else {
+				for (int i = 1000; i; i--) {
+					__asm__ volatile("" ::: "memory");
+				}
+			}
+		}
+		RunCommand(&WQ[WQ_ReadPos]);
+		WQ_ReadPos = (WQ_ReadPos + 1) % WQ_SIZE;
+		atomic_fetch_sub_explicit(&WQ_InCount, 1, memory_order_release);
+	}
+	return NULL;
+}
+
+static void RunCommand(const struct WQ_Entry* wqe)
+{
+		switch (wqe->Command) {
+		case COMMAND_WRITE8:
+			MemW(wqe->Arg32, wqe->Arg16, 1);
+			break;
+		case COMMAND_WRITE16:
+			MemW(wqe->Arg32, wqe->Arg16, 2);
+			break;
+		case COMMAND_DRAW_LINE:
+			DrawLine((uint16_t) wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
+			atomic_fetch_sub_explicit(&DrawCounter, 1, memory_order_release);
+			break;
+		case COMMAND_RESET:
+			Reset(wqe->Arg32);
+			break;
+		case COMMAND_SET_LEM:
+			UserLayerEnableMask = wqe->Arg32;
+			break;
+		case COMMAND_SET_BUSYWAIT:
+			DoBusyWait = wqe->Arg32;
+			break;
+		}
+}
+
+// Everything queued done.
+static void WaitIdle(void)
+{
+	if (!Threaded) {
+		return;
+	}
+	while (UNLIKELY(atomic_load_explicit(&WQ_InCount, memory_order_acquire) != 0)) {
+		SleepMS(1);
+	}
+}
+
 // ---- Interface
+
+// On (the default), the picture is drawn on a thread of its own; off, inline.
+void VDP2REND_SetThreaded(bool on)
+{
+	if (RThreadStarted) {
+		WaitIdle();
+	}
+	Threaded = on && RThreadStarted;
+}
 
 void VDP2REND_Init(bool IsPAL)
 {
+	if (RThreadStarted) {
+		WaitIdle();
+	}
 	PAL = IsPAL;
 	VisibleLines = PAL ? 288 : 240;
 	UserLayerEnableMask = ~0u;
@@ -2328,6 +2465,15 @@ void VDP2REND_Init(bool IsPAL)
 	DoHBlend = false;
 	LineVisFirst = 0;
 	LineVisLast = PAL ? 287 : 239;
+	WQ_ReadPos = 0;
+	WQ_WritePos = 0;
+	atomic_store_explicit(&WQ_InCount, 0, memory_order_release);
+	atomic_store_explicit(&DrawCounter, 0, memory_order_release);
+	if (!RThreadStarted) {
+		sem_init(&WakeupSem, 0, 0);
+		RThreadStarted = pthread_create(&RThread, NULL, RThreadEntry, NULL) == 0;
+		Threaded = Threaded && RThreadStarted;
+	}
 }
 
 void VDP2REND_SetVideoParams(bool caspect, int sls, int sle, bool show_h_overscan, bool dohblend)
@@ -2362,6 +2508,9 @@ void VDP2REND_EndFrame(void)
 	if (!frame) {
 		return;
 	}
+	while (UNLIKELY(atomic_load_explicit(&DrawCounter, memory_order_acquire) != 0)) {
+	}
+	WWQ(COMMAND_SET_BUSYWAIT, false, 0);
 	while (NextOutLine < VisibleLines) {
 		uint16_t out_line = NextOutLine;
 		if (frame->interlaced) {
@@ -2382,38 +2531,53 @@ struct VDP2Rend_LIB* VDP2REND_GetLIB(unsigned line)
 
 void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool field)
 {
+	const unsigned bwthresh = VisibleLines - 48;
 	if (LIKELY(crt_line < VisibleLines) && frame) {
 		uint16_t out_line = crt_line;
 		if (frame->interlaced) {
 			out_line = (out_line << 1) | frame->field;
 		}
-		DrawLine(out_line, (uint16_t) vdp2_line, field);
+		const int32_t wdcq = atomic_fetch_add_explicit(&DrawCounter, 1, memory_order_release);
+		WWQ(COMMAND_DRAW_LINE, ((uint32_t) (uint16_t) vdp2_line << 16) | out_line, field);
+		// Near the end of the frame the thread spins instead of sleeping (Mednafen).
+		if (crt_line == bwthresh) {
+			WWQ(COMMAND_SET_BUSYWAIT, true, 0);
+			sem_post(&WakeupSem);
+		} else if (crt_line < bwthresh) {
+			if (wdcq == 0) {
+				DoWakeupIfNecessary = true;
+			} else if ((wdcq + 1) >= 64 && DoWakeupIfNecessary) {
+				sem_post(&WakeupSem);
+				DoWakeupIfNecessary = false;
+			}
+		}
 		NextOutLine = crt_line + 1;
 	}
 }
 
 void VDP2REND_Reset(bool powering_up)
 {
-	Reset(powering_up);
+	WWQ(COMMAND_RESET, powering_up, 0);
 }
 
 void VDP2REND_SetLayerEnableMask(uint64_t mask)
 {
-	UserLayerEnableMask = mask;
+	WWQ(COMMAND_SET_LEM, mask, 0);
 }
 
 void VDP2REND_Write8_DB(uint32_t A, uint16_t DB)
 {
-	MemW(A, DB, 1);
+	WWQ(COMMAND_WRITE8, A, DB);
 }
 
 void VDP2REND_Write16_DB(uint32_t A, uint16_t DB)
 {
-	MemW(A, DB, 2);
+	WWQ(COMMAND_WRITE16, A, DB);
 }
 
 void VDP2REND_LoadState(const uint16_t* rr, const uint16_t* cr, const uint16_t* vr)
 {
+	WaitIdle();
 	// Register writes before the VRAM and CRAM copies (Mednafen).
 	for (unsigned i = 0; i < 0x100; i++) {
 		RegsWrite(i << 1, rr[i]);
@@ -2425,6 +2589,7 @@ void VDP2REND_LoadState(const uint16_t* rr, const uint16_t* cr, const uint16_t* 
 
 void VDP2REND_StateAction(struct StateMem* sm, bool load)
 {
+	WaitIdle();
 	STATE_VAR(sm, load, Clock28M);
 	STATE_VAR(sm, load, MosaicVCount);
 	STATE_VAR(sm, load, VCLast);

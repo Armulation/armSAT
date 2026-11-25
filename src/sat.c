@@ -401,19 +401,7 @@ static int32_t RunLoop(void)
 		Running = true;
 		ForceEventUpdates(eff_ts);
 		do {
-			do {
-				sh2StepMaster();
-				sh2DmaBusTimingKludge(&CPU[0]);
-				while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
-					sh2StepSlave();
-				}
-				eff_ts = CPU[0].timestamp;
-				if (SH7095_mem_timestamp > eff_ts) {
-					eff_ts = SH7095_mem_timestamp;
-				} else {
-					SH7095_mem_timestamp = eff_ts;
-				}
-			} while (LIKELY(eff_ts < next_event_ts));
+			eff_ts = sh2RunSlice(&next_event_ts);
 		} while (LIKELY(EventHandler(eff_ts)));
 	} while (LIKELY(Running != 0));
 	return eff_ts;

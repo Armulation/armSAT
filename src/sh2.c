@@ -1991,6 +1991,7 @@ void sh2StepSlave(void)
 	sh2Step(&CPU[1]);
 }
 
+
 #undef R
 #undef PC
 #undef SR
@@ -2025,4 +2026,26 @@ void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load)
 	if (load) {
 		SetCCR(c, c->CCR);
 	}
+}
+
+// The run loop's inner part (sat.c RunLoop, after Mednafen's) with both CPUs' steps inlined: the
+// master a step, the slave until it catches up, until the bus time reaches the next event.
+int32_t sh2RunSlice(const int32_t* next_event_ts)
+{
+	int32_t eff_ts;
+	do {
+		sh2Step(&CPU[0]);
+		CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
+		CPU[0].DMA_PenaltyKludgeAccum = 0;
+		while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
+			sh2Step(&CPU[1]);
+		}
+		eff_ts = CPU[0].timestamp;
+		if (SH7095_mem_timestamp > eff_ts) {
+			eff_ts = SH7095_mem_timestamp;
+		} else {
+			SH7095_mem_timestamp = eff_ts;
+		}
+	} while (LIKELY(eff_ts < *next_event_ts));
+	return eff_ts;
 }

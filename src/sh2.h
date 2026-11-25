@@ -215,6 +215,7 @@ void sh2CacheWriteUpdate8(struct Sh2* c, uint32_t A, uint8_t V);
 // One instruction (the pipeline's next stage) of the master or slave.
 void sh2StepMaster(void);
 void sh2StepSlave(void);
+int32_t sh2RunSlice(const int32_t* next_event_ts);
 void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load);
 
 #endif

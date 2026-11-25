@@ -47,6 +47,7 @@ struct VDP2Rend_LIB {
 };
 
 void VDP2REND_Init(bool IsPAL);
+void VDP2REND_SetThreaded(bool on);
 void VDP2REND_SetVideoParams(bool caspect, int sls, int sle, bool show_h_overscan, bool dohblend);
 void VDP2REND_StartFrame(struct SatFrame* frame, bool clock28m, int SurfInterlaceField);
 void VDP2REND_EndFrame(void);

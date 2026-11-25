@@ -7,7 +7,14 @@ if(NOT CMAKE_BUILD_TYPE)
 	set(CMAKE_BUILD_TYPE Release)
 endif()
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+# Link-time optimisation where the compiler has it (calls between the chips' files get inlined).
+option(ARMSAT_LTO "Link-time optimisation" ON)
+include(CheckIPOSupported)
+check_ipo_supported(RESULT ARMSAT_IPO OUTPUT ARMSAT_IPO_ERROR LANGUAGES C)
+if(ARMSAT_IPO AND ARMSAT_LTO)
+	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
+add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-stack-protector)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 

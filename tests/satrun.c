@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * satrun bios frames [disc]: runs headless. SATRUN_SHOTS=prefix saves pictures (PPM) at
- * SATRUN_AT=frame,frame...; SATRUN_STATE=frame saves the state there and at the end loads it, runs
+ * SATRUN_AT=frame,frame...; SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
  * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
  * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
@@ -17,6 +17,7 @@
 #include "game.h"
 #include "parts.h"
 #include "sh2.h"
+#include "vdp2_render.h"
 
 static uint32_t pixels[704 * 576];
 static int32_t lineWidths[576];
@@ -127,6 +128,10 @@ int main(int argc, char** argv)
 		SMPC_SetRTC(&ht, 0);
 	}
 	CDB_SetDisc(false, disc);
+	// SATRUN_THREAD=0: the VDP2 picture drawn inline instead of on its own thread.
+	if (getenv("SATRUN_THREAD")) {
+		VDP2REND_SetThreaded(atoi(getenv("SATRUN_THREAD")));
+	}
 
 	const char* shots = getenv("SATRUN_SHOTS");
 	const char* at = getenv("SATRUN_AT");
@@ -139,6 +144,7 @@ int main(int argc, char** argv)
 	const int stateAt = getenv("SATRUN_STATE") ? atoi(getenv("SATRUN_STATE")) : 0;
 	struct StateMem state = { NULL, 0, 0, false };
 	uint64_t* hashes = calloc(frames + 1, sizeof(uint64_t));
+	uint64_t soundHash = 1469598103934665603ULL;
 	for (int i = 1; i <= frames; i++) {
 		if (i == stateAt + 1 && stateAt) {
 			struct StateMem count = { NULL, 0, 0, false };
@@ -162,13 +168,16 @@ int main(int argc, char** argv)
 		SMPC_SetPad(0, pad);
 		satEmulateFrame(&f);
 		hashes[i] = hashPicture(&f);
+		for (int k = 0; k < f.soundFrames * 2; k++) {
+			soundHash = (soundHash ^ (uint16_t) sound[k]) * 1099511628211ULL;
+		}
 		if (shots && atFrame(at, i)) {
 			char path[1024];
 			snprintf(path, sizeof(path), "%s-%05d.ppm", shots, i);
 			savePicture(&f, path);
 		}
 		if (every && i % every == 0) {
-			printf("frame %5d pc %08x slave %08x picture %016llx (%dx%d)\n", i, CPU[0].PC, CPU[1].PC, (unsigned long long) hashPicture(&f), lineWidths[f.y], f.h);
+			printf("frame %5d pc %08x slave %08x picture %016llx (%dx%d) sound %016llx\n", i, CPU[0].PC, CPU[1].PC, (unsigned long long) hashPicture(&f), lineWidths[f.y], f.h, (unsigned long long) soundHash);
 			fflush(stdout);
 		}
 	}
