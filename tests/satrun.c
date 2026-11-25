@@ -12,6 +12,9 @@
 #include <stdio.h>
 #include <sys/time.h>
 #include <ucontext.h>
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -47,6 +50,10 @@ static void crashReport(int sig, siginfo_t* si, void* ucv)
 	uintptr_t cs, cb, ce;
 	sh2JitCodeRange(&cs, &cb, &ce);
 	fprintf(stderr, "signal %d at fault address %p; code %lx stubs-end %lx\n", sig, si->si_addr, (unsigned long) cs, (unsigned long) cb);
+	for (int c = 0; c < 2; c++) {
+		fprintf(stderr, "cpu%d PC %08x ts %d Pipe_ID %08x Pipe_IF %08x EPending %08x FRT %d resume %p\n", c, CPU[c].PC, CPU[c].timestamp, CPU[c].Pipe_ID, CPU[c].Pipe_IF, CPU[c].EPending, CPU[c].FRT_WDT_NextTS, CPU[c].jit_resume);
+	}
+	fprintf(stderr, "mem_ts %d\n", SH7095_mem_timestamp);
 #if defined(__aarch64__)
 	fprintf(stderr, "pc %llx (code+%llx) lr %llx (code+%llx)\n", (unsigned long long) uc->uc_mcontext.pc, (unsigned long long) (uc->uc_mcontext.pc - cs),
 		(unsigned long long) uc->uc_mcontext.regs[30], (unsigned long long) (uc->uc_mcontext.regs[30] - cs));
@@ -56,6 +63,40 @@ static void crashReport(int sig, siginfo_t* si, void* ucv)
 	fprintf(stderr, "\n");
 #endif
 	_exit(3);
+}
+
+// SATRUN_PMU=1: hardware counters over the run (perf_event_open, no perf tool needed).
+static const struct { uint32_t type; uint64_t config; const char* name; } pmuEvents[] = {
+	{ PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, "cycles" },
+	{ PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS, "instructions" },
+	{ PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES, "branch-misses" },
+	{ PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1I | (PERF_COUNT_HW_CACHE_OP_READ << 8) | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16), "L1I-misses" },
+	{ PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1D | (PERF_COUNT_HW_CACHE_OP_READ << 8) | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16), "L1D-misses" },
+	{ PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_ITLB | (PERF_COUNT_HW_CACHE_OP_READ << 8) | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16), "iTLB-misses" },
+};
+static int pmuFd[6];
+
+static void pmuStart(void)
+{
+	for (unsigned i = 0; i < 6; i++) {
+		struct perf_event_attr a;
+		memset(&a, 0, sizeof(a));
+		a.size = sizeof(a);
+		a.type = pmuEvents[i].type;
+		a.config = pmuEvents[i].config;
+		a.exclude_kernel = 1;
+		pmuFd[i] = syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+	}
+}
+
+static void pmuReport(void)
+{
+	for (unsigned i = 0; i < 6; i++) {
+		uint64_t v = 0;
+		if (pmuFd[i] >= 0 && read(pmuFd[i], &v, sizeof(v)) == sizeof(v)) {
+			printf("%s %llu\n", pmuEvents[i].name, (unsigned long long) v);
+		}
+	}
 }
 
 static uint32_t pixels[704 * 576];
@@ -184,6 +225,11 @@ int main(int argc, char** argv)
 		sigaction(SIGSEGV, &cr, NULL);
 		sigaction(SIGBUS, &cr, NULL);
 		sigaction(SIGILL, &cr, NULL);
+		// SATRUN_WATCHDOG=seconds: where it is when that runs out.
+		if (getenv("SATRUN_WATCHDOG")) {
+			sigaction(SIGALRM, &cr, NULL);
+			alarm(atoi(getenv("SATRUN_WATCHDOG")));
+		}
 	}
 	if (getenv("SATRUN_PROF")) {
 		struct sigaction sa;
@@ -193,6 +239,9 @@ int main(int argc, char** argv)
 		sigaction(SIGPROF, &sa, NULL);
 		struct itimerval it = { { 0, 100 }, { 0, 100 } };
 		setitimer(ITIMER_PROF, &it, NULL);
+	}
+	if (getenv("SATRUN_PMU")) {
+		pmuStart();
 	}
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -254,6 +303,9 @@ int main(int argc, char** argv)
 		printf("after loading the state: %d of %d frames the same\n", same, frames - stateAt);
 	}
 	double s = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+	if (getenv("SATRUN_PMU")) {
+		pmuReport();
+	}
 	if (getenv("SATRUN_PROF")) {
 		struct itimerval off = { { 0, 0 }, { 0, 0 } };
 		setitimer(ITIMER_PROF, &off, NULL);

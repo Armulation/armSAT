@@ -47,6 +47,17 @@ enum {
 	OP_SHAR_REG = 0x5b, OP_SHLL_REG = 0x5c, OP_SHLR_REG = 0x5d, OP_SHLL2_REG = 0x5e, OP_SHLR2_REG = 0x5f,
 	OP_SHLL8_REG = 0x60, OP_SHLR8_REG = 0x61, OP_SHLL16_REG = 0x62, OP_SHLR16_REG = 0x63,
 	OP_BF = 0x64, OP_BT = 0x66, OP_BRA = 0x68, OP_CLRT = 0x6f, OP_NOP = 0x75, OP_SETT = 0x77,
+	OP_MOV_B_REG0_REGINDIRDISP = 0x11, OP_MOV_W_REG0_REGINDIRDISP = 0x12, OP_MOV_B_REGINDIRDISP_REG0 = 0x14,
+	OP_MOV_W_REGINDIRDISP_REG0 = 0x15, OP_MOV_B_REG_IDXREGINDIR = 0x17, OP_MOV_W_REG_IDXREGINDIR = 0x18,
+	OP_MOV_L_REG_IDXREGINDIR = 0x19, OP_MOV_B_IDXREGINDIR_REG = 0x1a, OP_MOV_W_IDXREGINDIR_REG = 0x1b,
+	OP_MOV_L_IDXREGINDIR_REG = 0x1c, OP_MOV_B_REG0_GBRINDIRDISP = 0x1d, OP_MOV_W_REG0_GBRINDIRDISP = 0x1e,
+	OP_MOV_L_REG0_GBRINDIRDISP = 0x1f, OP_MOV_B_GBRINDIRDISP_REG0 = 0x20, OP_MOV_W_GBRINDIRDISP_REG0 = 0x21,
+	OP_MOV_L_GBRINDIRDISP_REG0 = 0x22, OP_MOVA_PCREL_REG0 = 0x23, OP_XTRCT_REG_REG = 0x27, OP_ADDC_REG_REG = 0x2a,
+	OP_DMULS_L_REG_REG = 0x38, OP_DMULU_L_REG_REG = 0x39, OP_MAC_L = 0x3f, OP_MUL_L_REG_REG = 0x41,
+	OP_MULS_W_REG_REG = 0x42, OP_MULU_W_REG_REG = 0x43, OP_SUBC_REG_REG = 0x47,
+	OP_BF_S = 0x65, OP_BT_S = 0x67, OP_BRAF_REG = 0x69, OP_BSR = 0x6a, OP_BSRF_REG = 0x6b, OP_JMP_REGINDIR = 0x6c,
+	OP_JSR_REGINDIR = 0x6d, OP_RTS = 0x6e, OP_CLRMAC = 0x70, OP_LDC = 0x71, OP_LDS = 0x73, OP_LDS_L = 0x74,
+	OP_STC = 0x79, OP_STS = 0x7b, OP_STS_L = 0x7c,
 };
 
 // Registers. x19 the CPU running, x20 the other CPU, x21 the host address of the block's first
@@ -59,13 +70,16 @@ enum {
 // catch-up) it saves where it goes on (jit_resume) and jumps to where the slave left off, and back;
 // a CPU with no native code at its state sends both back to C (the Exit stub), the run loop carrying
 // on from the same point.
-enum { RC = 19, ROTHER = 20, RPAGE = 21, RTS = 22, RMEMP = 23, RMEM = 24, REVENT = 25, RFRT = 26, RMA = 27, REP = 28, RSNAP = 29 };
+// x25, x26: the limits a boundary compares the timestamp with (master: the slave's timestamp + 1;
+// the next event and the timers, or 0x80000000 once the bus time has reached the event; slave: the
+// lower of the master's timestamp and the timers), x18 MA_until - 0x20000000 (a fetch at PC & 2).
+enum { RC = 19, ROTHER = 20, RPAGE = 21, RTS = 22, RMEMP = 23, RMEM = 24, RLIM = 25, RMA = 27, REP = 28, RSNAP = 29, RMAK = 18 };
 
 #define OFF(f) ((uint32_t) offsetof(struct Sh2, f))
 #define OFF_R(n) (OFF(R) + 4 * (n))
 #define OFF_WB(n) (OFF(WB_until) + 4 * (n))
 
-#define CODE_SIZE (32u << 20)
+#define CODE_SIZE (64u << 20)
 #define BLOCK_MAX 48
 
 struct Entry {
@@ -88,27 +102,117 @@ static uint32_t* StubDispatch;
 static uint32_t* StubExitLazy[2];  // x9: the boundary's state writer
 static uint32_t* StubExitMem[2];
 static uint32_t* StubSwitch[2];    // x9: the state writer or 0, x30: where to go on
-static uint32_t* StubResume;
+static uint32_t* StubBoundary[2];  // a boundary's slow path: x9 the state writer or 0, x30 its compare
+static uint32_t* StubResume[2];
 static uint32_t* CodeBlocks;
 
 static uint32_t* Code;
-static uint32_t* CodeNext;
+static uint32_t* CodeNext;   // the current chunk's hot (main path) part
+static uint32_t* HotEnd;
+static uint32_t* ColdNext;   // its cold (out-of-line) part
+static uint32_t* ColdEnd;
+// Code goes in 1 MiB chunks, main paths packed in the first half and the out-of-line pieces in the
+// second (all within a conditional branch's reach).
+#define CHUNK_WORDS (1u << 18)
+
+static void chunkAt(uint32_t* base)
+{
+	CodeNext = base;
+	HotEnd = base + CHUNK_WORDS / 2;
+	ColdNext = HotEnd;
+	ColdEnd = base + CHUNK_WORDS;
+}
+
+// Room for another block here, or in the next chunk (false: the buffer is full).
+static bool chunkRoom(bool move)
+{
+	if (CodeNext + 16384 <= HotEnd && ColdNext + 32768 <= ColdEnd) {
+		return true;
+	}
+	if (ColdEnd + CHUNK_WORDS > Code + CODE_SIZE / 4) {
+		return false;
+	}
+	if (move) {
+		chunkAt(ColdEnd);
+	}
+	return true;
+}
 static const int32_t* NextEvent;
 static const uint8_t* Decode;
 static uint64_t StatBlocks, StatRuns, StatInstrs, StatFlushes, StatBytes;
 enum { ST_INSTR, ST_X_OTHER, ST_X_EVENT, ST_X_FRT, ST_X_PIPE, ST_X_CHAIN, ST_X_END, ST__COUNT };
 static uint64_t Stats[2][ST__COUNT];
+// With ARMSAT_JITSTATS: the steps left to the interpreter, by op (Pipe_ID's top byte).
+static uint64_t InterpOps[256];
 static bool WantStats;
+// Compiled once a state has come up this often (ARMSAT_JITHOT).
+static uint16_t Threshold = 2;
 
-static void stubReload(struct A64* e)
+static struct Entry* lookupOrCompile(struct Sh2* c, unsigned which, bool mayFlush);
+
+// The slave's catch-up when it has no native code to go on with (from the master's Switch stub):
+// interpreter steps as the run loop does, until it catches up (0) or there's a block for its state
+// (1, then into it through Dispatch).
+static int SlaveCatchUp(void)
+{
+	struct Sh2* const s = &CPU[1];
+	while (LIKELY(CPU[0].timestamp > s->timestamp)) {
+		if (s->timestamp < s->FRT_WDT_NextTS && lookupOrCompile(s, 1, false)) {
+			return 1;
+		}
+		sh2StepCpu(s);
+	}
+	return 0;
+}
+
+// The cached registers from memory, and the limits from them (after a memory access or the other
+// CPU's turn).
+// The limit a boundary compares the timestamp with (x25). Master: the lowest of the slave's
+// timestamp + 1, the next event and the timers, or 0x80000000 when the bus time has reached the
+// event or a DMA timing penalty waits (all into the Boundary stub). Slave: the lower of the master's
+// timestamp and the timers.
+static void emitLimit(struct A64* e, unsigned which)
+{
+	a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
+	a64_ldr_w(e, 11, RC, OFF(FRT_WDT_NextTS));
+	if (which == 0) {
+		// (An inactive slave's timestamp is 0x7FFFFFFF: no +1 past it.)
+		a64_adds_w_imm(e, RLIM, 10, 1);
+		a64_csel_w(e, RLIM, 10, RLIM, A64_VS);
+		a64_cmp_w(e, RLIM, 11);
+		a64_csel_w(e, RLIM, RLIM, 11, A64_LT);
+		a64_ldr_x(e, 16, RC, OFF(jit_next_event));
+		a64_ldr_w(e, 12, 16, 0);
+		a64_cmp_w(e, RLIM, 12);
+		a64_csel_w(e, RLIM, RLIM, 12, A64_LT);
+		a64_movz_w(e, 13, 0x8000, 1);
+		a64_cmp_w(e, RMEM, 12);
+		a64_csel_w(e, RLIM, 13, RLIM, A64_GE);
+		a64_ldr_w(e, 12, RC, OFF(DMA_PenaltyKludgeAccum));
+		a64_cmp_w(e, 12, WZR);
+		a64_csel_w(e, RLIM, 13, RLIM, A64_NE);
+	} else {
+		a64_cmp_w(e, 10, 11);
+		a64_csel_w(e, RLIM, 10, 11, A64_LT);
+	}
+}
+
+// The cached registers from memory, and the limit (after a memory access or the other CPU's turn).
+static void emitReload(struct A64* e, unsigned which)
 {
 	a64_ldr_w(e, RTS, RC, OFF(timestamp));
 	a64_ldr_w(e, RMEM, RMEMP, 0);
-	a64_ldr_x(e, 16, RC, OFF(jit_next_event));
-	a64_ldr_w(e, REVENT, 16, 0);
-	a64_ldr_w(e, RFRT, RC, OFF(FRT_WDT_NextTS));
 	a64_ldr_w(e, RMA, RC, OFF(MA_until));
+	a64_movz_w(e, 9, 0x2000, 1);
+	a64_sub_w(e, RMAK, RMA, 9);
 	a64_ldr_w(e, REP, RC, OFF(EPending));
+	emitLimit(e, which);
+}
+
+static void updateMAK(struct A64* e)
+{
+	a64_movz_w(e, 9, 0x2000, 1);
+	a64_sub_w(e, RMAK, RMA, 9);
 }
 
 static void stubWriteBack(struct A64* e, unsigned which)
@@ -197,12 +301,14 @@ static void makeStubs(void)
 	a64_br(e, 13);
 
 	// Resume: a CPU's registers again after the other's turn, then on where it left (jit_back).
-	StubResume = e->p;
-	stubReload(e);
-	a64_ldr_w(e, RSNAP, RC, OFF(jit_snap));
-	a64_ldr_x(e, RPAGE, RC, OFF(jit_page));
-	a64_ldr_x(e, 30, RC, OFF(jit_back));
-	a64_br(e, 30);
+	for (unsigned w = 0; w < 2; w++) {
+		StubResume[w] = e->p;
+		emitReload(e, w);
+		a64_ldr_w(e, RSNAP, RC, OFF(jit_snap));
+		a64_ldr_x(e, RPAGE, RC, OFF(jit_page));
+		a64_ldr_x(e, 30, RC, OFF(jit_back));
+		a64_br(e, 30);
+	}
 
 	for (unsigned w = 0; w < 2; w++) {
 		// ExitLazy: the registers written back, the pipeline state by x9(x0 = CPU, w1 = snapshot).
@@ -237,17 +343,73 @@ static void makeStubs(void)
 			toExit[nExit++] = a64_b(e);
 			a64_patch(masterThere, e->p);
 		}
-		a64_mov_x_imm(e, 10, (uintptr_t) StubResume);
+		a64_mov_x_imm(e, 10, (uintptr_t) StubResume[w]);
 		a64_str_x(e, 10, RC, OFF(jit_resume));
 		a64_mov_x(e, 10, RC);
 		a64_mov_x(e, RC, ROTHER);
 		a64_mov_x(e, ROTHER, 10);
 		a64_ldr_x(e, 10, RC, OFF(jit_resume));
-		if (w == 0) {
-			toDispatch[nDispatch++] = a64_cbz_x(e, 10);
-		}
+		uint32_t* none = w == 0 ? a64_cbz_x(e, 10) : NULL;
 		a64_str_x(e, XZR, RC, OFF(jit_resume));
 		a64_br(e, 10);
+		if (w == 0) {
+			// The slave has nothing to go on with: its catch-up in C; then into its block, or back
+			// to the master.
+			a64_patch(none, e->p);
+			a64_mov_x_imm(e, 16, (uintptr_t) SlaveCatchUp);
+			a64_blr(e, 16);
+			toDispatch[nDispatch++] = a64_cbnz_w(e, 0);
+			a64_mov_x(e, 10, RC);
+			a64_mov_x(e, RC, ROTHER);
+			a64_mov_x(e, ROTHER, 10);
+			a64_ldr_x(e, 10, RC, OFF(jit_resume));
+			a64_str_x(e, XZR, RC, OFF(jit_resume));
+			a64_br(e, 10);
+		}
+	}
+
+	// Boundary: a boundary's timestamp reached its limit. The run loop's work in its order: the DMA
+	// timing penalty, the other CPU's turn, the bus time, the next event and the timers; back to the
+	// compare (x30) with the limit again, or out.
+	for (unsigned w = 0; w < 2; w++) {
+		StubBoundary[w] = e->p;
+		uint32_t* out[4];
+		unsigned nout = 0;
+		if (w == 0) {
+			a64_ldr_w(e, 10, RC, OFF(DMA_PenaltyKludgeAccum));
+			uint32_t* none = a64_cbz_w(e, 10);
+			a64_add_w(e, RTS, RTS, 10);
+			a64_str_w(e, WZR, RC, OFF(DMA_PenaltyKludgeAccum));
+			a64_patch(none, e->p);
+			a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
+			a64_cmp_w(e, RTS, 10);
+			a64_patch(a64_bcond(e, A64_GT), StubSwitch[0]);
+			a64_cmp_w(e, RMEM, RTS);
+			a64_csel_w(e, RMEM, RMEM, RTS, A64_GT);
+			a64_ldr_x(e, 16, RC, OFF(jit_next_event));
+			a64_ldr_w(e, 11, 16, 0);
+			a64_cmp_w(e, RMEM, 11);
+			out[nout++] = a64_bcond(e, A64_GE);
+			a64_ldr_w(e, 12, RC, OFF(FRT_WDT_NextTS));
+			a64_cmp_w(e, RTS, 12);
+			out[nout++] = a64_bcond(e, A64_GE);
+		} else {
+			a64_ldr_w(e, 12, RC, OFF(FRT_WDT_NextTS));
+			a64_cmp_w(e, RTS, 12);
+			out[nout++] = a64_bcond(e, A64_GE);
+			a64_patch(a64_b(e), StubSwitch[1]);
+		}
+		if (w == 0) {
+			emitLimit(e, 0);
+			a64_br(e, 30);
+		}
+		for (unsigned i = 0; i < nout; i++) {
+			a64_patch(out[i], e->p);
+		}
+		uint32_t* lazy = a64_cbnz_x(e, 9);
+		a64_patch(a64_b(e), StubExitMem[w]);
+		a64_patch(lazy, e->p);
+		a64_patch(a64_b(e), StubExitLazy[w]);
 	}
 
 	for (unsigned i = 0; i < nExit; i++) {
@@ -258,6 +420,12 @@ static void makeStubs(void)
 	}
 	CodeBlocks = e->p;
 	__builtin___clear_cache((char*) Code, (char*) e->p);
+	if (getenv("ARMSAT_JITSTATS")) {
+		fprintf(stderr, "stubs: exit +%lx dispatch +%lx resume +%lx +%lx exitlazy +%lx +%lx exitmem +%lx +%lx switch +%lx +%lx end +%lx\n",
+			(long) ((char*) StubExit - (char*) Code), (long) ((char*) StubDispatch - (char*) Code), (long) ((char*) StubResume[0] - (char*) Code), (long) ((char*) StubResume[1] - (char*) Code),
+			(long) ((char*) StubExitLazy[0] - (char*) Code), (long) ((char*) StubExitLazy[1] - (char*) Code), (long) ((char*) StubExitMem[0] - (char*) Code), (long) ((char*) StubExitMem[1] - (char*) Code),
+			(long) ((char*) StubSwitch[0] - (char*) Code), (long) ((char*) StubSwitch[1] - (char*) Code), (long) ((char*) CodeBlocks - (char*) Code));
+	}
 }
 
 void sh2JitInit(const int32_t* next_event_ts)
@@ -273,7 +441,7 @@ void sh2JitInit(const int32_t* next_event_ts)
 		Code = p;
 	}
 	makeStubs();
-	CodeNext = CodeBlocks;
+	chunkAt(CodeBlocks);
 	memset(Table, 0, sizeof(Table));
 	for (unsigned w = 0; w < 2; w++) {
 		CPU[w].jit_table = Table[w];
@@ -284,6 +452,9 @@ void sh2JitInit(const int32_t* next_event_ts)
 	// Off by default until it is faster than the interpreter (ARMSAT_JIT=1 turns it on).
 	sh2JitOn = getenv("ARMSAT_JIT") && atoi(getenv("ARMSAT_JIT"));
 	WantStats = getenv("ARMSAT_JITSTATS") != NULL;
+	if (getenv("ARMSAT_JITHOT")) {
+		Threshold = atoi(getenv("ARMSAT_JITHOT"));
+	}
 }
 
 void sh2JitPrintStats(void)
@@ -293,6 +464,26 @@ void sh2JitPrintStats(void)
 		printf("%s:", w ? "slave" : "master");
 		for (unsigned i = 0; i < ST__COUNT; i++) {
 			printf(" %s %llu", names[i], (unsigned long long) Stats[w][i]);
+		}
+		printf("\n");
+	}
+	{
+		unsigned order[256];
+		for (unsigned i = 0; i < 256; i++) {
+			order[i] = i;
+		}
+		for (unsigned i = 0; i < 256; i++) {
+			for (unsigned j = i + 1; j < 256; j++) {
+				if (InterpOps[order[j]] > InterpOps[order[i]]) {
+					unsigned t = order[i];
+					order[i] = order[j];
+					order[j] = t;
+				}
+			}
+		}
+		printf("interpreted by op:");
+		for (unsigned i = 0; i < 24 && InterpOps[order[i]]; i++) {
+			printf(" %02x:%llu", order[i], (unsigned long long) InterpOps[order[i]]);
 		}
 		printf("\n");
 	}
@@ -328,15 +519,16 @@ struct State {
 };
 
 // Out-of-line pieces emitted after the block's main path.
-enum { TH_FMISS, TH_MAT, TH_EXITLAZY };
+enum { TH_FMISS, TH_MAT, TH_EXITLAZY, TH_SLOW };
 
 struct Thunk {
 	unsigned kind;
 	uint32_t* site;    // FMISS: the branch to it; MAT: the ADR of it; EXITLAZY: the first branch
 	uint32_t* back;    // FMISS: where it goes on
 	struct State st;
-	unsigned mat;      // EXITLAZY: its state writer's thunk
-	uint32_t* sites[4];
+	unsigned mat;      // EXITLAZY, SWITCH: its state writer's thunk (~0: none)
+	unsigned exitThunk;  // SWITCH: the lazy exit (~0: a memory-state exit)
+	uint32_t* sites[6];
 	unsigned nsites;
 	uint32_t* adrs[4];
 	unsigned nadrs;
@@ -344,6 +536,7 @@ struct Thunk {
 
 struct Ctx {
 	struct A64 e;
+	struct A64 cold;  // where emitThunks() puts the out-of-line pieces
 	uint64_t* stats;
 	unsigned which;
 	uint32_t pageAddr;  // the SH-2 address x21 points at
@@ -352,6 +545,7 @@ struct Ctx {
 	struct Thunk thunks[BLOCK_MAX * 4 + 16];
 	unsigned nthunks;
 	uint32_t* memExits[BLOCK_MAX * 8 + 16];  // to the block's one ExitMem trampoline
+	uint32_t* memTramp;
 	unsigned nmemExits;
 };
 
@@ -394,13 +588,7 @@ static void memExit(struct Ctx* x, uint32_t* br)
 // The cached registers from memory (after a memory access or the other CPU's turn).
 static void reloadRegs(struct Ctx* x)
 {
-	ld(x, RTS, OFF(timestamp));
-	a64_ldr_w(&x->e, RMEM, RMEMP, 0);
-	a64_ldr_x(&x->e, 16, RC, OFF(jit_next_event));
-	a64_ldr_w(&x->e, REVENT, 16, 0);
-	ld(x, RFRT, OFF(FRT_WDT_NextTS));
-	ld(x, RMA, OFF(MA_until));
-	ld(x, REP, OFF(EPending));
+	emitReload(&x->e, x->which);
 }
 
 static void setPage(struct Ctx* x)
@@ -477,23 +665,26 @@ static void setTCond(struct Ctx* x, int cond)
 static void fetchTiming(struct Ctx* x, uint32_t addr, bool forceFill)
 {
 	struct A64* e = &x->e;
-	if (!forceFill && (addr & 2)) {
-		a64_movz_w(e, 9, 0x2000, 1);
-		a64_sub_w(e, 9, RMA, 9);
-		a64_cmp_w(e, RTS, 9);
-	} else {
-		a64_cmp_w(e, RTS, RMA);
-	}
+	a64_cmp_w(e, RTS, (!forceFill && (addr & 2)) ? RMAK : RMA);
 	a64_csel_w(e, RTS, RMA, RTS, A64_LT);
 	a64_add_w_imm(e, RTS, RTS, 1);
 }
 
 // DoIDIF() inside the block: the snapshot of EPending, the fetch at addr checked against the
 // compiled word (a different word: Pipe_IF written, x29 bit 0 set, the boundary leaves).
-static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want)
+static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want, bool intPrevent)
 {
 	struct A64* e = &x->e;
-	a64_mov_w(e, RSNAP, REP);
+	if (intPrevent) {
+		// DoID(true): the interrupt bit cleared, and nothing pending unless another exception is.
+		imm(x, 9, ~(1u << (PEX_INT + EPENDING_PEXBITS_SHIFT)));
+		a64_and_w(e, RSNAP, REP, 9);
+		imm(x, 9, 0xFFu << EPENDING_PEXBITS_SHIFT);
+		a64_tst_w(e, RSNAP, 9);
+		a64_csel_w(e, RSNAP, RSNAP, WZR, A64_NE);
+	} else {
+		a64_mov_w(e, RSNAP, REP);
+	}
 	fetchTiming(x, addr, false);
 	a64_ldrh_w(e, 15, RPAGE, addr - x->pageAddr);
 	imm(x, 9, want);
@@ -505,56 +696,49 @@ static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want)
 
 // The run loop's work after this CPU's step (s: where the state is), then the checks of the next
 // step: the timers, and for a lazy state the pipeline (x29).
-static void emitLoopWork(struct Ctx* x, const struct State* s)
+// A lazy state's writer and exit (more branches can be added to the exit's sites).
+static struct Thunk* lazyExit(struct Ctx* x, const struct State* s, struct Thunk** matOut)
+{
+	struct Thunk* mat = newThunk(x, TH_MAT);
+	mat->st = *s;
+	struct Thunk* ex = newThunk(x, TH_EXITLAZY);
+	ex->st = *s;
+	ex->mat = mat - x->thunks;
+	if (matOut) {
+		*matOut = mat;
+	}
+	return ex;
+}
+
+static void exitSite(struct Thunk* ex, uint32_t* br)
+{
+	if (ex->nsites < 6) {
+		ex->sites[ex->nsites++] = br;
+	}
+}
+
+static struct Thunk* emitLoopWork(struct Ctx* x, const struct State* s)
 {
 	struct A64* e = &x->e;
 	struct Thunk* mat = NULL;
 	struct Thunk* ex = NULL;
 	if (s->lazy) {
-		mat = newThunk(x, TH_MAT);
-		mat->st = *s;
-		ex = newThunk(x, TH_EXITLAZY);
-		ex->st = *s;
-		ex->mat = mat - x->thunks;
+		ex = lazyExit(x, s, &mat);
 	}
-	// The other CPU's turn.
-	if (x->which == 0) {
-		ld(x, 9, OFF(DMA_PenaltyKludgeAccum));
-		uint32_t* none = a64_cbz_w(e, 9);
-		a64_add_w(e, RTS, RTS, 9);
-		st(x, WZR, OFF(DMA_PenaltyKludgeAccum));
-		a64_patch(none, e->p);
-	}
-	a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
-	a64_cmp_w(e, RTS, 10);
-	uint32_t* skip = a64_bcond(e, x->which == 0 ? A64_LE : A64_LT);
-	stat(x, ST_X_OTHER);
-	if (mat) {
-		if (mat->nadrs < 4) {
-			mat->adrs[mat->nadrs++] = a64_adr(e, 9);
-		}
-	} else {
-		a64_mov_x(e, 9, XZR);
-	}
-	a64_patch(a64_bl(e), StubSwitch[x->which]);
-	a64_patch(skip, e->p);
+	// Fast path: below the limit, the master's bus time on, nothing pending in the snapshot.
+	struct Thunk* slow = newThunk(x, TH_SLOW);
+	slow->mat = mat ? (unsigned) (mat - x->thunks) : ~0u;
+	slow->back = e->p;
+	a64_cmp_w(e, RTS, RLIM);
+	slow->site = a64_bcond(e, A64_GE);
 	if (x->which == 0) {
 		a64_cmp_w(e, RMEM, RTS);
 		a64_csel_w(e, RMEM, RMEM, RTS, A64_GT);
-		a64_cmp_w(e, RMEM, REVENT);
-		if (ex) {
-			ex->sites[ex->nsites++] = a64_bcond(e, A64_GE);
-		} else {
-			memExit(x, a64_bcond(e, A64_GE));
-		}
 	}
-	a64_cmp_w(e, RTS, RFRT);
 	if (ex) {
-		ex->sites[ex->nsites++] = a64_bcond(e, A64_GE);
-		ex->sites[ex->nsites++] = a64_cbnz_w(e, RSNAP);
-	} else {
-		memExit(x, a64_bcond(e, A64_GE));
+		exitSite(ex, a64_cbnz_w(e, RSNAP));
 	}
+	return ex;
 }
 
 // After the loop work at a memory state: on into the block for PC = pc when there is one, else exit.
@@ -580,11 +764,25 @@ static void emitChainOrExit(struct Ctx* x, uint32_t pc, unsigned what)
 	a64_br(e, 17);
 }
 
+static void emitThunksCold(struct Ctx* x);
+
 static void emitThunks(struct Ctx* x)
+{
+	// Emitted through x->e like the rest, with x->e pointing at the cold part meanwhile.
+	const struct A64 hot = x->e;
+	x->e = x->cold;
+	emitThunksCold(x);
+	x->cold = x->e;
+	x->e = hot;
+	x->e.full |= x->cold.full;
+}
+
+static void emitThunksCold(struct Ctx* x)
 {
 	struct A64* e = &x->e;
 	// The block's memory-state exits.
 	uint32_t* memTramp = e->p;
+	x->memTramp = memTramp;
 	a64_patch(a64_b(e), StubExitMem[x->which]);
 	for (unsigned i = 0; i < x->nmemExits; i++) {
 		a64_patch(x->memExits[i], memTramp);
@@ -608,7 +806,21 @@ static void emitThunks(struct Ctx* x)
 			writeStateAt(x, &t->st, 0, 1);
 			a64_ret(e);
 			break;
+		case TH_SLOW:
+			// To the Boundary stub with the state writer (x9) and the compare to come back to (x30).
+			a64_patch(t->site, e->p);
+			stat(x, ST_X_OTHER);
+			if (t->mat != ~0u) {
+				// (Its state writer is already emitted: made first, emitted first.)
+				a64_patch(a64_adr(e, 9), x->thunks[t->mat].site);
+			} else {
+				a64_mov_x(e, 9, XZR);
+			}
+			a64_patch(a64_adr(e, 30), t->back);
+			a64_patch(a64_b(e), StubBoundary[x->which]);
+			break;
 		case TH_EXITLAZY:
+			t->back = e->p;
 			for (unsigned k = 0; k < t->nsites; k++) {
 				a64_patch(t->sites[k], e->p);
 			}
@@ -646,9 +858,44 @@ static bool isSimpleOp(unsigned op)
 	case OP_SHAR_REG: case OP_SHLL_REG: case OP_SHLR_REG: case OP_SHLL2_REG: case OP_SHLR2_REG:
 	case OP_SHLL8_REG: case OP_SHLR8_REG: case OP_SHLL16_REG: case OP_SHLR16_REG:
 	case OP_CLRT: case OP_NOP: case OP_SETT:
+	case OP_MOV_B_REG0_REGINDIRDISP: case OP_MOV_W_REG0_REGINDIRDISP: case OP_MOV_B_REGINDIRDISP_REG0:
+	case OP_MOV_W_REGINDIRDISP_REG0: case OP_MOV_B_REG_IDXREGINDIR: case OP_MOV_W_REG_IDXREGINDIR:
+	case OP_MOV_L_REG_IDXREGINDIR: case OP_MOV_B_IDXREGINDIR_REG: case OP_MOV_W_IDXREGINDIR_REG:
+	case OP_MOV_L_IDXREGINDIR_REG: case OP_MOV_B_REG0_GBRINDIRDISP: case OP_MOV_W_REG0_GBRINDIRDISP:
+	case OP_MOV_L_REG0_GBRINDIRDISP: case OP_MOV_B_GBRINDIRDISP_REG0: case OP_MOV_W_GBRINDIRDISP_REG0:
+	case OP_MOV_L_GBRINDIRDISP_REG0: case OP_XTRCT_REG_REG: case OP_ADDC_REG_REG: case OP_SUBC_REG_REG:
+	case OP_CLRMAC: case OP_MULS_W_REG_REG: case OP_MULU_W_REG_REG: case OP_MAC_L:
 		return true;
 	}
 	return false;
+}
+
+// Instructions whose body comes before their DoIDIF, with interrupts held off for the next one
+// (PART_OP_INTDIS), and the 32-bit multiplies (their timing before DoIDIF).
+static bool isIntDisOp(unsigned op)
+{
+	return op == OP_STS || op == OP_LDS || op == OP_STS_L || op == OP_LDS_L || op == OP_STC || op == OP_LDC;
+}
+
+static bool isMulLOp(unsigned op)
+{
+	return op == OP_MUL_L_REG_REG || op == OP_DMULS_L_REG_REG || op == OP_DMULU_L_REG_REG;
+}
+
+// MA_until = max(MA_until, MM_until, timestamp + 1); MM_until = MA_until + extra (memory kept current).
+static void emitMulTiming(struct Ctx* x, unsigned extra)
+{
+	struct A64* e = &x->e;
+	ld(x, 9, OFF(MM_until));
+	a64_cmp_w(e, RMA, 9);
+	a64_csel_w(e, 9, RMA, 9, A64_GT);
+	a64_add_w_imm(e, 10, RTS, 1);
+	a64_cmp_w(e, 9, 10);
+	a64_csel_w(e, RMA, 9, 10, A64_GT);
+	st(x, RMA, OFF(MA_until));
+	a64_add_w_imm(e, 9, RMA, extra);
+	st(x, 9, OFF(MM_until));
+	updateMAK(e);
 }
 
 // WB_READx(n, ea in w1)
@@ -915,6 +1162,115 @@ static void emitSimpleBody(struct Ctx* x, unsigned op, uint16_t w)
 		break;
 	case OP_NOP:
 		break;
+	case OP_MOV_B_REG0_REGINDIRDISP:
+	case OP_MOV_W_REG0_REGINDIRDISP: {
+		const unsigned size = op == OP_MOV_B_REG0_REGINDIRDISP ? 1 : 2;
+		ld(x, 1, OFF_R(m));
+		a64_add_w_imm(e, 1, 1, (w & 0xF) * size);
+		ld(x, 2, OFF_R(0));
+		emitWrite(x, size);
+		break;
+	}
+	case OP_MOV_B_REGINDIRDISP_REG0:
+	case OP_MOV_W_REGINDIRDISP_REG0: {
+		const unsigned size = op == OP_MOV_B_REGINDIRDISP_REG0 ? 1 : 2;
+		ld(x, 1, OFF_R(m));
+		a64_add_w_imm(e, 1, 1, (w & 0xF) * size);
+		emitWbRead(x, 0, size);
+		break;
+	}
+	case OP_MOV_B_REG_IDXREGINDIR:
+	case OP_MOV_W_REG_IDXREGINDIR:
+	case OP_MOV_L_REG_IDXREGINDIR:
+		ld(x, 1, OFF_R(0));
+		ld(x, 9, OFF_R(n));
+		a64_add_w(e, 1, 1, 9);
+		ld(x, 2, OFF_R(m));
+		emitWrite(x, op == OP_MOV_B_REG_IDXREGINDIR ? 1 : op == OP_MOV_W_REG_IDXREGINDIR ? 2 : 4);
+		break;
+	case OP_MOV_B_IDXREGINDIR_REG:
+	case OP_MOV_W_IDXREGINDIR_REG:
+	case OP_MOV_L_IDXREGINDIR_REG:
+		ld(x, 1, OFF_R(0));
+		ld(x, 9, OFF_R(m));
+		a64_add_w(e, 1, 1, 9);
+		emitWbRead(x, n, op == OP_MOV_B_IDXREGINDIR_REG ? 1 : op == OP_MOV_W_IDXREGINDIR_REG ? 2 : 4);
+		break;
+	case OP_MOV_B_REG0_GBRINDIRDISP:
+	case OP_MOV_W_REG0_GBRINDIRDISP:
+	case OP_MOV_L_REG0_GBRINDIRDISP: {
+		const unsigned size = op == OP_MOV_B_REG0_GBRINDIRDISP ? 1 : op == OP_MOV_W_REG0_GBRINDIRDISP ? 2 : 4;
+		ld(x, 1, OFF(GBR));
+		imm(x, 9, (w & 0xFF) * size);
+		a64_add_w(e, 1, 1, 9);
+		ld(x, 2, OFF_R(0));
+		emitWrite(x, size);
+		break;
+	}
+	case OP_MOV_B_GBRINDIRDISP_REG0:
+	case OP_MOV_W_GBRINDIRDISP_REG0:
+	case OP_MOV_L_GBRINDIRDISP_REG0: {
+		const unsigned size = op == OP_MOV_B_GBRINDIRDISP_REG0 ? 1 : op == OP_MOV_W_GBRINDIRDISP_REG0 ? 2 : 4;
+		ld(x, 1, OFF(GBR));
+		imm(x, 9, (w & 0xFF) * size);
+		a64_add_w(e, 1, 1, 9);
+		emitWbRead(x, 0, size);
+		break;
+	}
+	case OP_XTRCT_REG_REG:
+		wbCheck(x, n);
+		wbCheck(x, m);
+		ld(x, 10, OFF_R(n));
+		ld(x, 11, OFF_R(m));
+		a64_lsr_w_imm(e, 10, 10, 16);
+		a64_lsl_w_imm(e, 11, 11, 16);
+		a64_orr_w(e, 10, 10, 11);
+		st(x, 10, OFF_R(n));
+		break;
+	case OP_ADDC_REG_REG:
+	case OP_SUBC_REG_REG:
+		// result = R[n] +/- R[m] +/- T, 33 bits; T = bit 32.
+		ld(x, 10, OFF_R(n));
+		ld(x, 11, OFF_R(m));
+		ld(x, 13, OFF(SR));
+		a64_ubfm_w(e, 13, 13, 0, 0);
+		wbCheck(x, n);
+		wbCheck(x, m);
+		if (op == OP_ADDC_REG_REG) {
+			a64(e, 0x8B000000 | (11 << 16) | (10 << 5) | 10);   // add x10, x10, x11 (zero-extended W)
+			a64(e, 0x8B000000 | (13 << 16) | (10 << 5) | 10);   // add x10, x10, x13
+		} else {
+			a64(e, 0xCB000000 | (11 << 16) | (10 << 5) | 10);   // sub x10, x10, x11
+			a64(e, 0xCB000000 | (13 << 16) | (10 << 5) | 10);   // sub x10, x10, x13
+		}
+		st(x, 10, OFF_R(n));
+		a64_lsr_x_imm(e, 12, 10, 32);
+		a64_ubfm_w(e, 12, 12, 0, 0);
+		setT(x);
+		break;
+	case OP_CLRMAC:
+		st(x, WZR, OFF(MACH));
+		st(x, WZR, OFF(MACL));
+		break;
+	case OP_MULS_W_REG_REG:
+	case OP_MULU_W_REG_REG:
+		emitMulTiming(x, 2);
+		ld(x, 10, OFF_R(n));
+		ld(x, 11, OFF_R(m));
+		if (op == OP_MULS_W_REG_REG) {
+			a64_sxth_w(e, 10, 10);
+			a64_sxth_w(e, 11, 11);
+		} else {
+			a64_uxth_w(e, 10, 10);
+			a64_uxth_w(e, 11, 11);
+		}
+		a64_mul_w(e, 10, 10, 11);
+		st(x, 10, OFF(MACL));
+		break;
+	case OP_MAC_L:
+		imm(x, 1, (n << 4) | m);
+		callHelper(x, (const void*) sh2JitMacL);
+		break;
 	}
 }
 
@@ -939,11 +1295,83 @@ static bool inPage(const struct Ctx* x, uint32_t A)
 	return (A >> SH7095_EXT_MAP_GRAN_BITS) == (x->pageAddr >> SH7095_EXT_MAP_GRAN_BITS) && A - x->pageAddr < 4000 && compilableAddr(A);
 }
 
+// The fetch at a target known at run time (w5 = the address, even, below 0x80000000): its timing
+// (FetchIF, or FetchIF_ForceIBufferFill) and the word into w15.
+static void fetchDynamic(struct Ctx* x, int addrReg, bool forceFill)
+{
+	struct A64* e = &x->e;
+	if (!forceFill) {
+		// FetchIF(): timestamp < MA_until - ((PC & 2) << 28)
+		a64_ubfm_w(e, 9, addrReg, 1, 1);
+		a64_lsl_w_imm(e, 9, 9, 29);
+		a64_sub_w(e, 9, RMA, 9);
+		a64_cmp_w(e, RTS, 9);
+	} else {
+		a64_cmp_w(e, RTS, RMA);
+	}
+	a64_csel_w(e, RTS, RMA, RTS, A64_LT);
+	a64_add_w_imm(e, RTS, RTS, 1);
+	a64_mov_x_imm(e, 16, (uintptr_t) SH7095_FastMap);
+	a64_lsr_w_imm(e, 9, addrReg, SH7095_EXT_MAP_GRAN_BITS);
+	a64_ldr_x_reg_lsl3(e, 16, 16, 9);
+	a64_ldrh_w_reg(e, 15, 16, addrReg);
+}
+
+// After a delayed branch has set Pipe_ID (the slot, marked), Pipe_IF (the target's word) and
+// PC = target + 2 in memory: the slot instruction's step, then on to the target (constTarget, or
+// ~0 for a target known only at run time, then PC - 2).
+static void emitSlotAndOn(struct Ctx* x, uint32_t constTarget, uint16_t slotWord)
+{
+	struct A64* e = &x->e;
+	const unsigned slotOp = Decode[slotWord];
+	const struct State mem = { false, 0, 0, 0 };
+	emitLoopWork(x, &mem);
+	stat(x, ST_INSTR);
+	// DoIDIF(false) from the target's word: Pipe_ID, then the fetch at PC.
+	ld(x, 10, OFF(Pipe_IF));
+	a64_mov_x_imm(e, 16, (uintptr_t) Decode);
+	a64_ldrb_w_reg(e, 11, 16, 10);
+	a64_lsl_w_imm(e, 11, 11, 24);
+	a64_orr_w(e, 10, 10, 11);
+	a64_orr_w(e, 10, 10, REP);
+	st(x, 10, OFF(Pipe_ID));
+	if (constTarget != ~0u) {
+		fetchTiming(x, constTarget + 2, false);
+		a64_mov_x_imm(e, 16, SH7095_FastMap[(constTarget + 2) >> SH7095_EXT_MAP_GRAN_BITS] + constTarget + 2);
+		a64_ldrh_w(e, 15, 16, 0);
+	} else {
+		ld(x, 5, OFF(PC));
+		fetchDynamic(x, 5, false);
+	}
+	st(x, 15, OFF(Pipe_IF));
+	emitSimpleBody(x, slotOp, slotWord);
+	ld(x, 9, OFF(PC));
+	a64_add_w_imm(e, 9, 9, 2);
+	st(x, 9, OFF(PC));
+	emitLoopWork(x, &mem);
+	if (constTarget != ~0u) {
+		emitChainOrExit(x, constTarget + 4, ST_X_CHAIN);
+	} else {
+		// Into the block for this state if there's one (the Dispatch stub), with the registers
+		// written back first.
+		stat(x, ST_X_CHAIN);
+		writeBack(x);
+		a64_patch(a64_b(e), StubDispatch);
+		a64_mov_x(e, 17, XZR);
+		a64_br(e, 17);   // (not reached: marks the block's end for the check in compile())
+	}
+}
+
+static uint32_t braTarget(uint32_t A, uint16_t w)
+{
+	return (A + 4) + ((uint32_t) ((int32_t) ((uint32_t) w << 20) >> 20) << 1);
+}
+
 static void* compile(struct Sh2* c, unsigned which, void** fast)
 {
-	if (CodeNext + 16384 > Code + CODE_SIZE / 4) {
+	if (!chunkRoom(true)) {
 		StatFlushes++;
-		CodeNext = CodeBlocks;
+		chunkAt(CodeBlocks);
 		memset(Table, 0, sizeof(Table));
 	}
 	const uint32_t A0 = c->PC - 4;
@@ -960,7 +1388,9 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.stats = Stats[which];
 	x.pageAddr = A0;
 	x.e.p = CodeNext;
-	x.e.end = Code + CODE_SIZE / 4;
+	x.e.end = HotEnd;
+	x.cold.p = ColdNext;
+	x.cold.end = ColdEnd;
 	uint32_t* const start = CodeNext;
 	struct A64* e = &x.e;
 
@@ -976,112 +1406,209 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		const uint16_t w1 = wordAt(A + 2);
 		const uint16_t w2 = wordAt(A + 4);
 		const unsigned op = Decode[w];
-		bool ok = isSimpleOp(op) || op == OP_MOV_W_PCREL_REG || op == OP_MOV_L_PCREL_REG;
-		if (op == OP_BF || op == OP_BT) {
-			const uint32_t target = (A + 4) + ((uint32_t) (int8_t) w << 1);
-			ok = compilableAddr(target) && compilableAddr(target + 2);
-		} else if (op == OP_BRA) {
-			const uint32_t target = (A + 4) + ((uint32_t) ((int32_t) ((uint32_t) w << 20) >> 20) << 1);
-			ok = compilableAddr(target) && compilableAddr(target + 2) && isSimpleOp(Decode[w1]);
+		const unsigned n = (w >> 8) & 0xF;
+		const unsigned m = (w >> 4) & 0xF;
+		const bool slotOk = isSimpleOp(Decode[w1]);
+		bool ok = isSimpleOp(op) || isIntDisOp(op) || isMulLOp(op) || op == OP_MOV_W_PCREL_REG || op == OP_MOV_L_PCREL_REG || op == OP_MOVA_PCREL_REG0;
+		uint32_t constTarget = ~0u;
+		if (op == OP_BF || op == OP_BT || op == OP_BF_S || op == OP_BT_S) {
+			constTarget = (A + 4) + ((uint32_t) (int8_t) w << 1);
+			ok = compilableAddr(constTarget) && compilableAddr(constTarget + 2) && ((op != OP_BF_S && op != OP_BT_S) || slotOk);
+		} else if (op == OP_BRA || op == OP_BSR) {
+			constTarget = braTarget(A, w);
+			ok = compilableAddr(constTarget) && compilableAddr(constTarget + 2) && slotOk;
+		} else if (op == OP_BRAF_REG || op == OP_BSRF_REG || op == OP_JMP_REGINDIR || op == OP_JSR_REGINDIR || op == OP_RTS) {
+			ok = slotOk;
+		}
+		if (isIntDisOp(op) && ((w >> 4) & 3) == 3) {
+			ok = false;
 		}
 		// The state before this instruction (lazy).
 		const struct State before = { true, A + 4, w | ((uint32_t) op << 24), w1 };
 		if (count && (!ok || !inPage(&x, A + 4) || count >= BLOCK_MAX)) {
-			// Block end: the state written, the loop's work, then on into the next block if any.
+			// Block end: the loop's work, the state written, then on into the next block if any.
 			stat(&x, ST_X_END);
 			emitLoopWork(&x, &before);
 			writeState(&x, &before);
 			emitChainOrExit(&x, A + 4, ST__COUNT);
 			break;
 		}
+		struct Thunk* exBefore = NULL;
 		if (count) {
-			emitLoopWork(&x, &before);
+			exBefore = emitLoopWork(&x, &before);
 		}
 		if (!ok || !inPage(&x, A + 4)) {
 			break;
 		}
 		stat(&x, ST_INSTR);
-		if (op == OP_BRA) {
-			const uint32_t target = (A + 4) + ((uint32_t) ((int32_t) ((uint32_t) w << 20) >> 20) << 1);
-			const unsigned slotOp = Decode[w1];
-			// UCDelayBranch(): the slot instruction (Pipe_IF) to Pipe_ID marked as a slot, the fetch
-			// at the target. From here the state is in memory.
-			const uintptr_t host = SH7095_FastMap[target >> SH7095_EXT_MAP_GRAN_BITS] + target;
-			imm(&x, 9, w1 | ((uint32_t) (slotOp | 0x80) << 24));
+
+		if (op == OP_BRA || op == OP_BSR || op == OP_BRAF_REG || op == OP_BSRF_REG || op == OP_JMP_REGINDIR || op == OP_JSR_REGINDIR || op == OP_RTS) {
+			// BEGIN_OP_DLYIDIF; UCDelayBranch(target). A target known only at run time that's odd or
+			// at 0x80000000 and up (an address error, the cache's arrays) is left to the interpreter.
+			if (constTarget == ~0u) {
+				if (op == OP_RTS) {
+					ld(&x, 5, OFF(PR));
+				} else {
+					ld(&x, 5, OFF_R(n));
+					if (op == OP_BRAF_REG || op == OP_BSRF_REG) {
+						imm(&x, 9, A + 4);
+						a64_add_w(e, 5, 5, 9);
+					}
+				}
+				imm(&x, 9, 0x80000001);
+				a64_tst_w(e, 5, 9);
+				if (!exBefore) {
+					exBefore = lazyExit(&x, &before, NULL);
+				}
+				exitSite(exBefore, a64_bcond(e, A64_NE));
+			}
+			if (op == OP_BSR || op == OP_BSRF_REG || op == OP_JSR_REGINDIR) {
+				imm(&x, 9, A + 4);
+				st(&x, 9, OFF(PR));
+			}
+			imm(&x, 9, w1 | ((uint32_t) (Decode[w1] | 0x80) << 24));
 			st(&x, 9, OFF(Pipe_ID));
 			a64_add_w_imm(e, RTS, RTS, 1);
-			fetchTiming(&x, target, true);
-			a64_mov_x_imm(e, 16, host);
-			a64_ldrh_w(e, 15, 16, 0);
+			if (constTarget != ~0u) {
+				fetchTiming(&x, constTarget, true);
+				a64_mov_x_imm(e, 16, SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget);
+				a64_ldrh_w(e, 15, 16, 0);
+				imm(&x, 9, constTarget + 2);
+			} else {
+				fetchDynamic(&x, 5, true);
+				a64_add_w_imm(e, 9, 5, 2);
+			}
 			st(&x, 15, OFF(Pipe_IF));
-			imm(&x, 9, target + 2);
 			st(&x, 9, OFF(PC));
 			count++;
-			const struct State mem = { false, 0, 0, 0 };
-			emitLoopWork(&x, &mem);
-			// The slot instruction: DoIDIF from the target's words.
-			stat(&x, ST_INSTR);
-			ld(&x, 10, OFF(Pipe_IF));
-			a64_mov_x_imm(e, 16, (uintptr_t) Decode);
-			a64_ldrb_w_reg(e, 11, 16, 10);
-			a64_lsl_w_imm(e, 11, 11, 24);
-			a64_orr_w(e, 10, 10, 11);
-			a64_orr_w(e, 10, 10, REP);
-			st(&x, 10, OFF(Pipe_ID));
-			fetchTiming(&x, target + 2, false);
-			a64_mov_x_imm(e, 16, host);
-			a64_ldrh_w(e, 15, 16, 2);
-			st(&x, 15, OFF(Pipe_IF));
-			emitSimpleBody(&x, slotOp, w1);
-			imm(&x, 9, target + 4);
-			st(&x, 9, OFF(PC));
+			emitSlotAndOn(&x, constTarget, w1);
 			count++;
-			emitLoopWork(&x, &mem);
-			emitChainOrExit(&x, target + 4, ST_X_CHAIN);
 			break;
 		}
-		emitDoIDIF(&x, A + 4, w2);
-		if (op == OP_BF || op == OP_BT) {
-			const uint32_t target = (A + 4) + ((uint32_t) (int8_t) w << 1);
-			ld(&x, 10, OFF(SR));
-			uint32_t* notTaken = op == OP_BF ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
-			{
-				// Branch(): the fetch at the target, PC on, DoIDIF at target + 2; the state into memory.
-				const uintptr_t host = SH7095_FastMap[target >> SH7095_EXT_MAP_GRAN_BITS] + target;
-				fetchTiming(&x, target, true);
-				a64_mov_x_imm(e, 16, host);
-				a64_ldrh_w(e, 10, 16, 0);
-				a64_mov_x_imm(e, 17, (uintptr_t) Decode);
-				a64_ldrb_w_reg(e, 11, 17, 10);
-				a64_lsl_w_imm(e, 11, 11, 24);
-				a64_orr_w(e, 10, 10, 11);
-				a64_orr_w(e, 10, 10, REP);
-				st(&x, 10, OFF(Pipe_ID));
-				fetchTiming(&x, target + 2, false);
-				a64_ldrh_w(e, 15, 16, 2);
-				st(&x, 15, OFF(Pipe_IF));
-				imm(&x, 9, target + 4);
-				st(&x, 9, OFF(PC));
-				const struct State mem = { false, 0, 0, 0 };
-				emitLoopWork(&x, &mem);
-				emitChainOrExit(&x, target + 4, ST_X_CHAIN);
+
+		if (isIntDisOp(op)) {
+			// BEGIN_OP_DLYIDIF; the body; DoIDIF(true).
+			const unsigned r = (w >> 4) & 3;
+			static const uint32_t sysOff[3] = { OFF(MACH), OFF(MACL), OFF(PR) };
+			static const uint32_t ctrlOff[3] = { OFF(SR), OFF(GBR), OFF(VBR) };
+			switch (op) {
+			case OP_STS:
+				ld(&x, 10, sysOff[r]);
+				st(&x, 10, OFF_R(n));
+				break;
+			case OP_LDS:
+				ld(&x, 10, OFF_R(n));
+				st(&x, 10, sysOff[r]);
+				break;
+			case OP_STC:
+				ld(&x, 10, ctrlOff[r]);
+				st(&x, 10, OFF_R(n));
+				break;
+			case OP_LDC:
+				ld(&x, 10, OFF_R(n));
+				if (r == 0) {
+					a64_mov_w(e, 1, 10);
+					callHelper(&x, (const void*) sh2JitLdcSr);
+				} else {
+					st(&x, 10, ctrlOff[r]);
+				}
+				break;
+			case OP_STS_L:
+				ld(&x, 1, OFF_R(n));
+				a64_sub_w_imm(e, 1, 1, 4);
+				st(&x, 1, OFF_R(n));
+				ld(&x, 2, sysOff[r]);
+				emitWrite(&x, 4);
+				break;
+			case OP_LDS_L:
+				ld(&x, 1, OFF_R(n));
+				a64_add_w_imm(e, 10, 1, 4);
+				st(&x, 10, OFF_R(n));
+				callHelper(&x, (const void*) sh2JitRead32);
+				st(&x, 0, sysOff[r]);
+				break;
 			}
-			a64_patch(notTaken, e->p);
-		} else if (op == OP_MOV_W_PCREL_REG) {
-			imm(&x, 1, (A + 4) + ((w & 0xFF) << 1));
-			callHelper(&x, (const void*) sh2JitRead16I);
-			a64_sxth_w(e, 0, 0);
-			st(&x, 0, OFF_R((w >> 8) & 0xF));
-			a64_add_w_imm(e, 9, RMA, 1);
-			st(&x, 9, OFF_WB((w >> 8) & 0xF));
-		} else if (op == OP_MOV_L_PCREL_REG) {
-			imm(&x, 1, ((A + 4) & ~3u) + ((w & 0xFF) << 2));
-			callHelper(&x, (const void*) sh2JitRead32I);
-			st(&x, 0, OFF_R((w >> 8) & 0xF));
-			a64_add_w_imm(e, 9, RMA, 1);
-			st(&x, 9, OFF_WB((w >> 8) & 0xF));
+			emitDoIDIF(&x, A + 4, w2, true);
+		} else if (isMulLOp(op)) {
+			// BEGIN_OP_DLYIDIF: timestamp++, the multiplier's timing, DoIDIF(false), the product.
+			a64_add_w_imm(e, RTS, RTS, 1);
+			emitMulTiming(&x, 4);
+			emitDoIDIF(&x, A + 4, w2, false);
+			ld(&x, 10, OFF_R(n));
+			ld(&x, 11, OFF_R(m));
+			if (op == OP_MUL_L_REG_REG) {
+				a64_mul_w(e, 10, 10, 11);
+				st(&x, 10, OFF(MACL));
+			} else {
+				if (op == OP_DMULS_L_REG_REG) {
+					a64_smull(e, 10, 10, 11);
+				} else {
+					a64_umull(e, 10, 10, 11);
+				}
+				st(&x, 10, OFF(MACL));
+				a64_lsr_x_imm(e, 10, 10, 32);
+				st(&x, 10, OFF(MACH));
+			}
 		} else {
-			emitSimpleBody(&x, op, w);
+			emitDoIDIF(&x, A + 4, w2, false);
+			if (op == OP_BF || op == OP_BT || op == OP_BF_S || op == OP_BT_S) {
+				ld(&x, 10, OFF(SR));
+				const bool onFalse = op == OP_BF || op == OP_BF_S;
+				uint32_t* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
+				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
+				if (op == OP_BF || op == OP_BT) {
+					// Branch(): the fetch at the target, PC on, DoIDIF at target + 2; the state into memory.
+					fetchTiming(&x, constTarget, true);
+					a64_mov_x_imm(e, 16, host);
+					a64_ldrh_w(e, 10, 16, 0);
+					a64_mov_x_imm(e, 17, (uintptr_t) Decode);
+					a64_ldrb_w_reg(e, 11, 17, 10);
+					a64_lsl_w_imm(e, 11, 11, 24);
+					a64_orr_w(e, 10, 10, 11);
+					a64_orr_w(e, 10, 10, REP);
+					st(&x, 10, OFF(Pipe_ID));
+					fetchTiming(&x, constTarget + 2, false);
+					a64_ldrh_w(e, 15, 16, 2);
+					st(&x, 15, OFF(Pipe_IF));
+					imm(&x, 9, constTarget + 4);
+					st(&x, 9, OFF(PC));
+					const struct State mem = { false, 0, 0, 0 };
+					emitLoopWork(&x, &mem);
+					emitChainOrExit(&x, constTarget + 4, ST_X_CHAIN);
+				} else {
+					// DelayBranch(): the slot (Pipe_ID's word, its exception bits dropped), the fetch at
+					// the target, then the slot's step.
+					imm(&x, 9, w1 | ((uint32_t) (Decode[w1] | 0x80) << 24));
+					st(&x, 9, OFF(Pipe_ID));
+					fetchTiming(&x, constTarget, true);
+					a64_mov_x_imm(e, 16, host);
+					a64_ldrh_w(e, 15, 16, 0);
+					st(&x, 15, OFF(Pipe_IF));
+					imm(&x, 9, constTarget + 2);
+					st(&x, 9, OFF(PC));
+					emitSlotAndOn(&x, constTarget, w1);
+				}
+				a64_patch(notTaken, e->p);
+			} else if (op == OP_MOV_W_PCREL_REG) {
+				imm(&x, 1, (A + 4) + ((w & 0xFF) << 1));
+				callHelper(&x, (const void*) sh2JitRead16I);
+				a64_sxth_w(e, 0, 0);
+				st(&x, 0, OFF_R(n));
+				a64_add_w_imm(e, 9, RMA, 1);
+				st(&x, 9, OFF_WB(n));
+			} else if (op == OP_MOV_L_PCREL_REG) {
+				imm(&x, 1, ((A + 4) & ~3u) + ((w & 0xFF) << 2));
+				callHelper(&x, (const void*) sh2JitRead32I);
+				st(&x, 0, OFF_R(n));
+				a64_add_w_imm(e, 9, RMA, 1);
+				st(&x, 9, OFF_WB(n));
+			} else if (op == OP_MOVA_PCREL_REG0) {
+				wbCheck(&x, 0);
+				imm(&x, 10, ((A + 4) & ~3u) + ((w & 0xFF) << 2));
+				st(&x, 10, OFF_R(0));
+			} else {
+				emitSimpleBody(&x, op, w);
+			}
 		}
 		count++;
 		A += 2;
@@ -1099,7 +1626,8 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		return NULL;
 	}
 	__builtin___clear_cache((char*) start, (char*) e->p);
-	StatBytes += (uintptr_t) e->p - (uintptr_t) start;
+	__builtin___clear_cache((char*) ColdNext, (char*) x.cold.p);
+	StatBytes += (uintptr_t) e->p - (uintptr_t) start + (uintptr_t) x.cold.p - (uintptr_t) ColdNext;
 	// ARMSAT_JITDUMP=file: the 200th block compiled, raw, with its SH-2 address in a comment line.
 	if (StatBlocks == 200 && getenv("ARMSAT_JITDUMP")) {
 		FILE* f = fopen(getenv("ARMSAT_JITDUMP"), "wb");
@@ -1110,25 +1638,30 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		}
 	}
 	CodeNext = e->p;
+	ColdNext = x.cold.p;
 	StatBlocks++;
 	StatInstrs += count;
 	*fast = x.fastEntry;
 	return start;
 }
 
-bool sh2JitRun(struct Sh2* c, unsigned which)
+static void noteInterp(const struct Sh2* c)
 {
+	if (WantStats) {
+		InterpOps[c->Pipe_ID >> 24]++;
+	}
+}
+
+// The entry for this CPU's state with native code, compiling it the second time the state comes
+// up (mayFlush: the code buffer may be started over, never while native code is running).
+static struct Entry* lookupOrCompile(struct Sh2* c, unsigned which, bool mayFlush)
+{
+	if ((c->Pipe_ID & 0x80FF0000) != 0) {
+		return NULL;
+	}
 	struct Entry* en = &Table[which][TABLE_INDEX(c->PC)];
 	if (LIKELY(en->code && en->pc == c->PC && en->pipe_id == c->Pipe_ID && en->pipe_if == c->Pipe_IF)) {
-		if (UNLIKELY(c->timestamp >= c->FRT_WDT_NextTS)) {
-			return false;
-		}
-		StatRuns++;
-		EnterStub(c, en->code);
-		return true;
-	}
-	if ((c->Pipe_ID & 0x80FF0000) != 0) {
-		return false;
+		return en;
 	}
 	if (en->pc != c->PC || en->pipe_id != c->Pipe_ID || en->pipe_if != c->Pipe_IF) {
 		en->pc = c->PC;
@@ -1139,13 +1672,49 @@ bool sh2JitRun(struct Sh2* c, unsigned which)
 		en->code = NULL;
 		en->fast = NULL;
 	}
-	if (!en->tried && ++en->seen >= 2) {
+	if (!en->tried && ++en->seen >= Threshold) {
+		if (!mayFlush && !chunkRoom(false)) {
+			return NULL;
+		}
 		en->tried = true;
 		void* fast = NULL;
 		en->code = compile(c, which, &fast);
 		en->fast = en->code ? fast : NULL;
+		return en->code ? en : NULL;
 	}
-	return false;
+	return NULL;
+}
+
+bool sh2JitRun(struct Sh2* c, unsigned which)
+{
+	if (UNLIKELY(c->timestamp >= c->FRT_WDT_NextTS)) {
+		noteInterp(c);
+		return false;
+	}
+	struct Entry* en = lookupOrCompile(c, which, true);
+	if (!en) {
+		noteInterp(c);
+		return false;
+	}
+	StatRuns++;
+	if (WantStats) {
+		// A native run that leaves the state as it was: no progress (a bug).
+		const uint32_t pc0 = c->PC, id0 = c->Pipe_ID;
+		const int32_t ts0 = c->timestamp;
+		EnterStub(c, en->code);
+		static unsigned same;
+		if (c->PC == pc0 && c->Pipe_ID == id0 && c->timestamp == ts0) {
+			if (++same > 1000) {
+				fprintf(stderr, "no progress: cpu%u PC %08x Pipe_ID %08x Pipe_IF %08x ts %d other ts %d code %p\n", which, c->PC, c->Pipe_ID, c->Pipe_IF, c->timestamp, CPU[which ^ 1].timestamp, en->code);
+				abort();
+			}
+		} else {
+			same = 0;
+		}
+		return true;
+	}
+	EnterStub(c, en->code);
+	return true;
 }
 
 #else

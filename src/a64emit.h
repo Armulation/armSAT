@@ -64,6 +64,7 @@ static inline void a64_add_x_lsl(struct A64* e, int rd, int rn, int rm, int sh) 
 
 // ---- Arithmetic and logic (W)
 static inline void a64_add_w_imm(struct A64* e, int rd, int rn, uint32_t imm12) { a64(e, 0x11000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd); }
+static inline void a64_adds_w_imm(struct A64* e, int rd, int rn, uint32_t imm12) { a64(e, 0x31000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd); }
 static inline void a64_sub_w_imm(struct A64* e, int rd, int rn, uint32_t imm12) { a64(e, 0x51000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd); }
 static inline void a64_add_x_imm(struct A64* e, int rd, int rn, uint32_t imm12) { a64(e, 0x91000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd); }
 static inline void a64_sub_x_imm(struct A64* e, int rd, int rn, uint32_t imm12) { a64(e, 0xD1000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd); }
@@ -79,6 +80,9 @@ static inline void a64_tst_w(struct A64* e, int rn, int rm) { a64(e, 0x6A00001F 
 static inline void a64_mvn_w(struct A64* e, int rd, int rm) { a64(e, 0x2A2003E0 | (rm << 16) | rd); }
 static inline void a64_neg_w(struct A64* e, int rd, int rm) { a64(e, 0x4B0003E0 | (rm << 16) | rd); }
 static inline void a64_mul_w(struct A64* e, int rd, int rn, int rm) { a64(e, 0x1B007C00 | (rm << 16) | (rn << 5) | rd); }
+static inline void a64_smull(struct A64* e, int rd, int rn, int rm) { a64(e, 0x9B207C00 | (rm << 16) | (rn << 5) | rd); }
+static inline void a64_umull(struct A64* e, int rd, int rn, int rm) { a64(e, 0x9BA07C00 | (rm << 16) | (rn << 5) | rd); }
+static inline void a64_lsr_x_imm(struct A64* e, int rd, int rn, int s) { a64(e, 0xD340FC00 | (s << 16) | (rn << 5) | rd); }
 static inline void a64_csel_w(struct A64* e, int rd, int rn, int rm, int cond) { a64(e, 0x1A800000 | (rm << 16) | (cond << 12) | (rn << 5) | rd); }
 static inline void a64_cset_w(struct A64* e, int rd, int cond) { a64(e, 0x1A9F07E0 | ((cond ^ 1) << 12) | rd); }
 // Bitfield moves

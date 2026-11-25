@@ -1992,6 +1992,13 @@ void sh2StepSlave(void)
 	sh2Step(&CPU[1]);
 }
 
+// One interpreter step of either CPU: with the recompiler on, the only copy of the interpreter in
+// use (several inlined copies don't fit the instruction cache together).
+NO_INLINE void sh2StepCpu(struct Sh2* c)
+{
+	sh2Step(c);
+}
+
 
 #undef R
 #undef PC
@@ -2053,13 +2060,13 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 	if (sh2JitOn) {
 		do {
 			if (!sh2JitRun(&CPU[0], 0)) {
-				sh2Step(&CPU[0]);
+				sh2StepCpu(&CPU[0]);
 			}
 			CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
 			CPU[0].DMA_PenaltyKludgeAccum = 0;
 			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
 				if (!sh2JitRun(&CPU[1], 1)) {
-					sh2Step(&CPU[1]);
+					sh2StepCpu(&CPU[1]);
 				}
 			}
 			eff_ts = CPU[0].timestamp;
@@ -2086,4 +2093,36 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 		}
 	} while (LIKELY(eff_ts < *next_event_ts));
 	return eff_ts;
+}
+
+// MAC.L @Rm+,@Rn+ after its DoIDIF (the recompiler's), as sh2_ops.inc does it.
+void sh2JitMacL(struct Sh2* c, uint32_t nm)
+{
+	const unsigned n = (nm >> 4) & 0xF, m = nm & 0xF;
+	int32_t m0, m1;
+	m0 = MemRead(c, c->R[m], 4, 0);
+	c->R[m] += 4;
+	m1 = MemRead(c, c->R[n], 4, 0);
+	c->R[n] += 4;
+	uint64_t a, b, sum;
+	a = c->MACL | ((uint64_t) c->MACH << 32);
+	b = (int64_t) m0 * m1;
+	sum = a + b;
+	if ((c->SR & 0x002) && sum > 0x00007FFFFFFFFFFFULL && sum < 0xFFFF800000000000ULL) {
+		if ((int32_t) (m0 ^ m1) < 0) {
+			sum = 0xFFFF800000000000ULL;
+		} else {
+			sum = 0x00007FFFFFFFFFFFULL;
+		}
+	}
+	c->MACL = sum;
+	c->MACH = sum >> 32;
+	c->timestamp++;
+}
+
+// LDC Rm,SR's body (the recompiler's).
+void sh2JitLdcSr(struct Sh2* c, uint32_t v)
+{
+	c->SR = v & 0x3F3;
+	(RecalcPendingIntPEX)(c);
 }
