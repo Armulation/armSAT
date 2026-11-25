@@ -16,6 +16,7 @@
  * unemulated. armSAT runs without Mednafen's slave instruction-cache emulation (its resumable
  * slave loop), which Mednafen turns on only for a few games; the data cache is emulated. */
 #include "sh2.h"
+#include "sh2jit.h"
 
 #include <assert.h>
 
@@ -2028,11 +2029,48 @@ void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load)
 	}
 }
 
+// ---- For the recompiler (sh2jit.c): the interpreter's decode table, memory access and one step.
+
+const uint8_t* sh2DecodeTab(void)
+{
+	return InstrDecodeTab;
+}
+
+uint32_t sh2JitRead8(struct Sh2* c, uint32_t A) { return MemRead(c, A, 1, 0); }
+uint32_t sh2JitRead16(struct Sh2* c, uint32_t A) { return MemRead(c, A, 2, 0); }
+uint32_t sh2JitRead32(struct Sh2* c, uint32_t A) { return MemRead(c, A, 4, 0); }
+uint32_t sh2JitRead16I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 2, (c->CCR & CCR_CE) ? -1 : 0); }
+uint32_t sh2JitRead32I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 4, (c->CCR & CCR_CE) ? -1 : 0); }
+void sh2JitWrite8(struct Sh2* c, uint32_t A, uint32_t V) { MemWrite(c, A, V, 1); }
+void sh2JitWrite16(struct Sh2* c, uint32_t A, uint32_t V) { MemWrite(c, A, V, 2); }
+void sh2JitWrite32(struct Sh2* c, uint32_t A, uint32_t V) { MemWrite(c, A, V, 4); }
+
 // The run loop's inner part (sat.c RunLoop, after Mednafen's) with both CPUs' steps inlined: the
 // master a step, the slave until it catches up, until the bus time reaches the next event.
 int32_t sh2RunSlice(const int32_t* next_event_ts)
 {
 	int32_t eff_ts;
+	if (sh2JitOn) {
+		do {
+			if (!sh2JitRun(&CPU[0], 0)) {
+				sh2Step(&CPU[0]);
+			}
+			CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
+			CPU[0].DMA_PenaltyKludgeAccum = 0;
+			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
+				if (!sh2JitRun(&CPU[1], 1)) {
+					sh2Step(&CPU[1]);
+				}
+			}
+			eff_ts = CPU[0].timestamp;
+			if (SH7095_mem_timestamp > eff_ts) {
+				eff_ts = SH7095_mem_timestamp;
+			} else {
+				SH7095_mem_timestamp = eff_ts;
+			}
+		} while (LIKELY(eff_ts < *next_event_ts));
+		return eff_ts;
+	}
 	do {
 		sh2Step(&CPU[0]);
 		CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;

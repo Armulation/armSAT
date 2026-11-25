@@ -187,6 +187,10 @@ struct Sh2 {
 	unsigned which;
 	unsigned event_id_dma;
 	uint8_t (*ExIVecFetch)(void);
+	// The recompiler's: where this CPU's native code goes on when the other CPU hands back (NULL
+	// outside native code), and its block table.
+	void* jit_resume;
+	void* jit_table;
 };
 
 extern struct Sh2 CPU[2];

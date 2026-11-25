@@ -1,0 +1,30 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef SH2JIT_H
+#define SH2JIT_H
+
+#include "sh2.h"
+
+// The SH-2 recompiler (AArch64): native blocks that do exactly what the interpreter does, step for
+// step, including the run loop's work between steps. sh2JitOn is false where there's no recompiler.
+extern bool sh2JitOn;
+void sh2JitInit(const int32_t* next_event_ts);
+void sh2JitEnable(bool on);
+// Runs a block for this CPU's state when there is one (true), else leaves the step to the interpreter.
+bool sh2JitRun(struct Sh2* c, unsigned which);
+void sh2JitPrintStats(void);
+void sh2JitStats(uint64_t* blocks, uint64_t* runs, uint64_t* instrs);
+
+// From sh2.c
+const uint8_t* sh2DecodeTab(void);
+uint32_t sh2JitRead8(struct Sh2* c, uint32_t A);
+uint32_t sh2JitRead16(struct Sh2* c, uint32_t A);
+uint32_t sh2JitRead32(struct Sh2* c, uint32_t A);
+uint32_t sh2JitRead16I(struct Sh2* c, uint32_t A);
+uint32_t sh2JitRead32I(struct Sh2* c, uint32_t A);
+void sh2JitWrite8(struct Sh2* c, uint32_t A, uint32_t V);
+void sh2JitWrite16(struct Sh2* c, uint32_t A, uint32_t V);
+void sh2JitWrite32(struct Sh2* c, uint32_t A, uint32_t V);
+
+#endif

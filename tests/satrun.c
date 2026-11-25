@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * satrun bios frames [disc]: runs headless. SATRUN_SHOTS=prefix saves pictures (PPM) at
- * SATRUN_AT=frame,frame...; SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
+ * SATRUN_AT=frame,frame...; ARMSAT_JIT=1 turns the SH-2 recompiler on (AArch64); SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
  * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
  * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
@@ -17,6 +17,7 @@
 #include "game.h"
 #include "parts.h"
 #include "sh2.h"
+#include "sh2jit.h"
 #include "vdp2_render.h"
 
 static uint32_t pixels[704 * 576];
@@ -197,6 +198,14 @@ int main(int argc, char** argv)
 		printf("after loading the state: %d of %d frames the same\n", same, frames - stateAt);
 	}
 	double s = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+	if (sh2JitOn) {
+		uint64_t blocks, runs, instrs;
+		sh2JitStats(&blocks, &runs, &instrs);
+		if (getenv("ARMSAT_JITSTATS")) {
+			sh2JitPrintStats();
+		}
+		printf("recompiler: %llu blocks (%llu instructions), %llu block runs\n", (unsigned long long) blocks, (unsigned long long) instrs, (unsigned long long) runs);
+	}
 	printf("%d frames in %.2f s (%.0f fps), pc %08x\n", frames, s, frames / s, CPU[0].PC);
 	return 0;
 }

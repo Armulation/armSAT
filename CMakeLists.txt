@@ -33,6 +33,7 @@ add_library(armsat STATIC
 	src/scsp.c
 	src/scu.c
 	src/sh2.c
+	src/sh2jit.c
 	src/smpc.c
 	src/state.c
 	src/vdp1.c

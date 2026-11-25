@@ -13,6 +13,7 @@
 
 #include "parts.h"
 #include "sh2.h"
+#include "sh2jit.h"
 
 uint32_t ss_dbg_mask;
 uint32_t ss_horrible_hacks;
@@ -479,6 +480,7 @@ bool satInit(const uint8_t* bios, size_t biosSize, unsigned smpcArea, int cartTy
 	CDB_Init();
 	SOUND_Init();
 	InitEvents();
+	sh2JitInit(&next_event_ts);
 	SS_Reset(true);
 	return true;
 }
