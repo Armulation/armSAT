@@ -187,8 +187,9 @@ struct Sh2 {
 	unsigned which;
 	unsigned event_id_dma;
 	uint8_t (*ExIVecFetch)(void);
-	// Counts what a parked wait loop mustn't do: bus accesses, on-chip register writes, cache changes
-	// other than the LRU bits, reads of the free-running timer's or watchdog's counter.
+	// Counts what a wait loop skipped through mustn't do (sh2.c "Wait loops"): bus accesses, on-chip
+	// register writes, cache changes other than the LRU bits, reads of the free-running timer's or
+	// watchdog's counter, interrupt rechecks.
 	uint32_t park_ops;
 	// The recompiler's: where this CPU's native code goes on when the other CPU hands back (NULL
 	// outside native code), and its block table.
@@ -230,12 +231,13 @@ void sh2StepMaster(void);
 void sh2StepSlave(void);
 void sh2StepCpu(struct Sh2* c);
 int32_t sh2RunSlice(const int32_t* next_event_ts);
-// Parking the slave in wait loops (on by default; exact either way), and how much it did.
-extern bool sh2ParkOn;
-// Brings a parked slave up to date (at the end of the frame's run; whatever else reaches the slave does this
-// themselves).
+// Parking the slave and skipping the master in wait loops (on by default; exact either way), and how
+// much it did: loops found and turns skipped per CPU, slave steps run to bring it up to date.
+extern bool sh2IdleOn;
+// Brings a parked slave up to date (at the end of the frame's run; whatever else reaches the slave
+// does this itself).
 void sh2ParkSync(void);
-void sh2ParkStats(uint64_t* parks, uint64_t* turns, uint64_t* steps);
+void sh2IdleStats(uint64_t found[2], uint64_t turns[2], uint64_t* steps);
 void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load);
 
 #endif

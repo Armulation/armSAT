@@ -29,17 +29,20 @@ static void RecalcPendingIntPEX(struct Sh2* c);
 static void FRT_WDT_Recalc_NET(struct Sh2* c);
 static void SetCCR(struct Sh2* c, uint8_t V);
 
-// Parking the slave in a wait loop (see "Parking the slave" further down). Anything from outside that
-// reads or changes the slave first brings it up to date: PARK_HOOK at the top of each such function.
-enum { PARK_OFF, PARK_DETECT, PARK_ON };
-static unsigned ParkMode;
-static void parkHook(void);
-static void parkReset(void);
-static bool parkQuietIRL(unsigned level);
-#define PARK_HOOK(c) \
+// Wait loops (see "Wait loops" further down). Anything from outside that reads or changes a CPU first
+// tells that code: IDLE_HOOK at the top of each such function.
+enum { IDLE_OFF, IDLE_DETECT, IDLE_ON };
+static unsigned IdleMode[2];
+// A loop's code may have changed (bit 0 the master's, 1 the slave's): set by bus accesses (the SH-2s'
+// and their DMA's) and at the start of each slice (after events).
+static uint8_t IdleDirty;
+static void idleHook(struct Sh2* c);
+static void idleReset(void);
+static bool idleQuietIRL(struct Sh2* c, unsigned level);
+#define IDLE_HOOK(c) \
 	do { \
-		if (UNLIKELY(ParkMode) && (c) == &CPU[1]) \
-			parkHook(); \
+		if (UNLIKELY(IdleMode[0] | IdleMode[1])) \
+			idleHook(c); \
 	} while (0)
 
 static INLINE void SetPEX(struct Sh2* c, unsigned which)
@@ -58,7 +61,7 @@ static INLINE void ClearPEX(struct Sh2* c, unsigned which)
 
 void sh2SetExtHalt(struct Sh2* c, bool state)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	c->ExtHalt = state;
 	if (c->ExtHalt) {
 		// Only SetPEX() here; ClearPEX() is called in the pseudo exception handling as necessary.
@@ -69,7 +72,7 @@ void sh2SetExtHalt(struct Sh2* c, bool state)
 
 void sh2SetExtHaltDMAKludgeFromVDP2(struct Sh2* c, bool state)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	c->ExtHaltDMA = (c->ExtHaltDMA & ~2) | (state << 1);
 }
 
@@ -87,7 +90,7 @@ void sh2Init(struct Sh2* c, unsigned which, unsigned dmaEvent, uint8_t (*exIVecF
 	c->BSC.BCR1 &= 0x7FFF;
 	c->ExtHalt = false;
 	c->ExtHaltDMA = 0;
-	parkReset();
+	idleReset();
 	sh2TruePowerOn(c);
 }
 
@@ -97,7 +100,7 @@ static void DMA_RecalcRunning(struct Sh2* c);
 // handling.
 void sh2TruePowerOn(struct Sh2* c)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	for (unsigned i = 0; i < 16; i++) {
 		c->R[i] = 0;
 		c->WB_until[i] = c->timestamp;
@@ -166,7 +169,7 @@ void sh2TruePowerOn(struct Sh2* c)
 
 void sh2SetActive(struct Sh2* c, bool active)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	if (active && c->timestamp == SS_EVENT_DISABLED_TS) {
 		c->timestamp = SH7095_mem_timestamp;
 		c->FRT.lastts = c->timestamp;
@@ -183,7 +186,7 @@ void sh2SetActive(struct Sh2* c, bool active)
 
 void sh2AdjustTS(struct Sh2* c, int32_t delta)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	if (UNLIKELY(c->timestamp == SS_EVENT_DISABLED_TS)) {
 		return;
 	}
@@ -249,6 +252,7 @@ static INLINE void busCs(uint32_t A, uint32_t* DB, unsigned size, bool write, bo
 
 static INLINE void BSC_BusWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned size, bool BurstHax, int32_t* SH2DMAHax)
 {
+	IdleDirty = 3;
 	uint32_t DB = SH7095_DB;
 	if (!BurstHax) {
 		SH7095_mem_timestamp += (SH7095_mem_timestamp == c->BSC.last_mem_time) & c->BSC.last_mem_type;
@@ -345,6 +349,7 @@ static INLINE uint32_t BSC_BusRead(struct Sh2* c, uint32_t A, unsigned size, boo
 static NO_INLINE uint32_t ExtBusRead(struct Sh2* c, uint32_t A, unsigned size, bool BurstHax)
 {
 	c->park_ops++;
+	IdleDirty = 3;  // (in case a read has side effects)
 	A &= (1u << 27) - 1;
 	if (c->timestamp > SH7095_mem_timestamp) {
 		SH7095_mem_timestamp = c->timestamp;
@@ -459,13 +464,15 @@ static int32_t DMA_Update(struct Sh2* c, int32_t et);
 
 int32_t sh2DmaUpdate(struct Sh2* c, int32_t et)
 {
-	if (UNLIKELY(ParkMode == PARK_ON) && c == &CPU[1]) {
+	if (UNLIKELY(IdleMode[c->which] == IDLE_ON)) {
 		// With no DMA running, an update that leaves EPending as it was only moves DMA_Timestamp,
-		// which a parked loop doesn't look at: no need to unpark.
+		// which a wait loop doesn't look at: the loop goes on.
 		if (!DMA_RunCond(c, 0) && !DMA_RunCond(c, 1)) {
 			const uint32_t ep = c->EPending;
 			const int32_t dts = c->DMA_Timestamp;
+			const uint32_t ops = c->park_ops;
 			const int32_t r = DMA_Update(c, et);
+			c->park_ops = ops;
 			if (c->EPending == ep) {
 				return r;
 			}
@@ -473,7 +480,7 @@ int32_t sh2DmaUpdate(struct Sh2* c, int32_t et)
 			c->DMA_Timestamp = dts;
 		}
 	}
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	return DMA_Update(c, et);
 }
 
@@ -547,7 +554,7 @@ static NO_INLINE void DMA_RecalcRunning(struct Sh2* c)
 
 void sh2DmaBusTimingKludge(struct Sh2* c)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	c->timestamp += c->DMA_PenaltyKludgeAccum;
 	c->DMA_PenaltyKludgeAccum = 0;
 }
@@ -680,7 +687,7 @@ static void FRT_WDT_Update(struct Sh2* c)
 
 void sh2SetFTI(struct Sh2* c, bool state)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	if (UNLIKELY(c->timestamp == SS_EVENT_DISABLED_TS)) {
 		c->FRT.FTI = state;
 		return;
@@ -700,7 +707,7 @@ void sh2SetFTI(struct Sh2* c, bool state)
 
 void sh2SetFTCI(struct Sh2* c, bool state)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	bool prev = c->FRT.FTCI;
 	c->FRT.FTCI = state;
 	if ((c->FRT.TCR & 0x3) == 0x3) {
@@ -1490,7 +1497,7 @@ static INLINE void Cache_WriteUpdate(struct Sh2* c, uint32_t A, uint32_t V, unsi
 
 void sh2CacheWriteUpdate8(struct Sh2* c, uint32_t A, uint8_t V)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	Cache_WriteUpdate(c, A, V, 1);
 }
 
@@ -1667,7 +1674,7 @@ static NO_INLINE void INTC_Reset(struct Sh2* c)
 
 void sh2Reset(struct Sh2* c, bool power_on_reset, bool from_internal_wdt)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	if (c->timestamp == SS_EVENT_DISABLED_TS) {
 		return;
 	}
@@ -1724,7 +1731,7 @@ void sh2Reset(struct Sh2* c, bool power_on_reset, bool from_internal_wdt)
 
 void sh2SetNMI(struct Sh2* c, bool level)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	if (c->NMILevel != level && level == (bool) (c->ICR & 0x100)) {
 		SetPEX(c, PEX_NMI);
 		if (c->Standby) {
@@ -1740,16 +1747,16 @@ void sh2SetNMI(struct Sh2* c, bool level)
 
 void sh2SetMD5(struct Sh2* c, bool level)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	c->BSC.BCR1 = (c->BSC.BCR1 & 0x7FFF) | (level << 15);
 }
 
 void sh2SetIRL(struct Sh2* c, unsigned level)
 {
-	if (UNLIKELY(ParkMode == PARK_ON) && c == &CPU[1] && parkQuietIRL(level)) {
+	if (UNLIKELY(IdleMode[c->which] == IDLE_ON) && idleQuietIRL(c, level)) {
 		return;
 	}
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	assert(level < 16);
 	c->IRL = level;
 	RecalcPendingIntPEX(c);
@@ -1757,7 +1764,7 @@ void sh2SetIRL(struct Sh2* c, unsigned level)
 
 void sh2ForceInternalEventUpdates(struct Sh2* c)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	if (UNLIKELY(c->timestamp == SS_EVENT_DISABLED_TS)) {
 		return;
 	}
@@ -2103,7 +2110,7 @@ NO_INLINE void sh2StepCpu(struct Sh2* c)
 
 void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load)
 {
-	PARK_HOOK(c);
+	IDLE_HOOK(c);
 	// The CPU's state up to its fixed identity (which, event, vector function).
 	stateBytes(sm, load, c, offsetof(struct Sh2, which));
 	if (load) {
@@ -2165,25 +2172,34 @@ void sh2PcProfReport(void)
 }
 #endif
 
-// ---- Parking the slave
+// ---- Wait loops
 //
-// The slave spends much of its time in wait loops that look only at itself, like polling its own
-// free-running timer's status flags for the master's signal. Each time round such a loop leaves it as
-// it was, its times aside, so stepping through it is wasted work. Parking: after the slave comes back
-// to the same PC three times (A, B, C) with nothing but its times changed (C is B moved on as B was
-// from A, checked byte for byte), it stops being stepped; the master runs on alone, noting the time
-// the slave would have caught up to. Before anything could tell the difference (the end of the
-// frame's run, anything from outside reading or changing the slave, its timer or watchdog getting near
-// an event, the loop's code changing) it's brought up to date: whole turns of the loop by arithmetic,
-// the rest by real steps. Exact: the same state and the same order of everything as when it isn't
-// parked. Registers that count the turns (and nothing in the loop reads) go up by arithmetic too, and
-// what reaches the slave from outside without changing what it does (its DMA controller's idle updates,
-// a new interrupt level that leaves EPending as it was) leaves it parked.
+// Much of the SH-2s' time goes to wait loops that look only at their own CPU: the slave polling its
+// free-running timer's flags for the master's signal, the master polling a flag in its cache for an
+// interrupt handler to set. Each time round such a loop leaves the CPU as it was, its times aside (and
+// registers that only count the turns), so stepping through it is wasted work. A loop is found when a
+// CPU comes back to the same PC three times (A, B, C) and C is B moved on as B was from A, checked
+// byte for byte, with no bus access, register write or timer read in the turn (park_ops).
+//
+// The slave then parks: it stops being stepped while the master runs on, noting the time the slave
+// would have caught up to. Before anything could tell the difference (the end of the frame's run,
+// anything from outside reading or changing it, its timer or watchdog nearing an event, its loop's
+// code changing) it's brought up to date: whole turns by arithmetic, the rest by real steps.
+//
+// The master, which drives the time, skips instead: at its loop's head, whole turns go by arithmetic
+// up to just before the next event (or the parked slave's or its own timer's limit), and it steps on
+// from there as usual, reaching the event at the same step as without skipping. Only while the slave
+// is parked or off, so nothing else touches the bus meanwhile. Anything from outside that changes the
+// master ends it.
+//
+// Exact: the same state and the same order of everything as without. What reaches a CPU from outside
+// without changing what it does (its DMA controller's idle updates, a new interrupt level that leaves
+// EPending as it was) doesn't end either.
 
-enum { PARK_WINDOW = 64 };
+enum { IDLE_WINDOW = 64 };
 
-// The slave's times (int32_t fields) that move on with it; FRT.lastts and the counters go separately.
-static const uint16_t ParkTimeOffs[] = {
+// The times (int32_t fields) that move on with the CPU; FRT.lastts and the counters go separately.
+static const uint16_t IdleTimeOffs[] = {
 	offsetof(struct Sh2, timestamp),
 	offsetof(struct Sh2, MA_until),
 	offsetof(struct Sh2, MM_until),
@@ -2205,75 +2221,84 @@ static const uint16_t ParkTimeOffs[] = {
 	offsetof(struct Sh2, WB_until[14]),
 	offsetof(struct Sh2, WB_until[15]),
 	offsetof(struct Sh2, divide_finish_timestamp),
-	// Only bus accesses and the DMA controller use these, and neither happens while parked.
+	// Only bus accesses and the DMA controller use these, and neither happens in the loop.
 	offsetof(struct Sh2, BSC.sdram_finish_time),
 	offsetof(struct Sh2, BSC.last_mem_time),
 	offsetof(struct Sh2, DMA_Timestamp),
 	offsetof(struct Sh2, DMA_SGEndTimestamp),
 };
-enum { PARK_NTIMES = sizeof(ParkTimeOffs) / sizeof(ParkTimeOffs[0]), PARK_NCORE = 21 };
+enum { IDLE_NTIMES = sizeof(IdleTimeOffs) / sizeof(IdleTimeOffs[0]), IDLE_NCORE = 21 };
 
-static struct {
+static struct IdleLoop {
 	uint32_t countdown;  // master steps to the next try
 	uint32_t backoff;
 	uint32_t head;       // the PC it comes back to
 	unsigned arrivals;
-	unsigned budget;     // slave steps left to come back in
+	unsigned budget;     // steps left to come back in
 	uint32_t ops;        // park_ops at A
 	int32_t D;           // the time once round
-	int32_t dt[PARK_NTIMES];
+	int32_t dt[IDLE_NTIMES];
 	int32_t dlast;       // FRT.lastts's
 	uint32_t dR[16];     // the registers' (counters that nothing in the loop looks at)
 	uint32_t minPC, maxPC;
-	int32_t target;      // the master's time the slave would have caught up to
-	int32_t evts;        // the timer's or watchdog's next event, or the next FRT_WDT_NextTS
-	int32_t limit;       // parked while the target stays under this
-	const uint8_t* code; // its loop's code, and a copy
+	const uint8_t* code; // the loop's code, and a copy
 	unsigned codeLen;
-	uint8_t codeCopy[PARK_WINDOW];
+	uint8_t codeCopy[IDLE_WINDOW];
 	struct Sh2 a, b;
-	uint64_t parks, turns, steps;
+	uint64_t found, turns;
+} Idle[2];
+
+static bool MasterTried;
+
+// The parked slave's.
+static struct {
+	int32_t target;  // the master's time the slave would have caught up to
+	int32_t evts;    // its timer's or watchdog's next event, or the next FRT_WDT_NextTS
+	int32_t limit;   // parked while the target stays under this
+	uint64_t steps;
 } Park;
 
-bool sh2ParkOn = true;
+bool sh2IdleOn = true;
 
-static void parkReset(void)
+static void idleReset(void)
 {
-	ParkMode = PARK_OFF;
-	Park.countdown = Park.backoff = 16;
-}
-
-// From B: the memory around the head, where its code is.
-static void parkWatch(void)
-{
-	const uint32_t lo = Park.head - PARK_WINDOW / 2;
-	Park.code = NULL;
-	if ((int32_t) lo >= 0 && (lo >> SH7095_EXT_MAP_GRAN_BITS) == ((lo + PARK_WINDOW - 1) >> SH7095_EXT_MAP_GRAN_BITS)) {
-		Park.code = (const uint8_t*) (SH7095_FastMap[lo >> SH7095_EXT_MAP_GRAN_BITS] + lo);
-		memcpy(Park.codeCopy, Park.code, PARK_WINDOW);
+	for (unsigned w = 0; w < 2; w++) {
+		IdleMode[w] = IDLE_OFF;
+		Idle[w].countdown = Idle[w].backoff = 16;
 	}
 }
 
-static INLINE int32_t* parkTime(struct Sh2* c, unsigned i)
+// From B: the memory around the head, where its code is.
+static void idleWatch(struct IdleLoop* I)
 {
-	return (int32_t*) ((uint8_t*) c + ParkTimeOffs[i]);
+	const uint32_t lo = I->head - IDLE_WINDOW / 2;
+	I->code = NULL;
+	if ((int32_t) lo >= 0 && (lo >> SH7095_EXT_MAP_GRAN_BITS) == ((lo + IDLE_WINDOW - 1) >> SH7095_EXT_MAP_GRAN_BITS)) {
+		I->code = (const uint8_t*) (SH7095_FastMap[lo >> SH7095_EXT_MAP_GRAN_BITS] + lo);
+		memcpy(I->codeCopy, I->code, IDLE_WINDOW);
+	}
+}
+
+static INLINE int32_t* idleTime(struct Sh2* c, unsigned i)
+{
+	return (int32_t*) ((uint8_t*) c + IdleTimeOffs[i]);
 }
 
 // The parts compared: everything saved but the cache lines (changed only by counted operations).
-static void parkCopy(struct Sh2* d, const struct Sh2* c)
+static void idleCopy(struct Sh2* d, const struct Sh2* c)
 {
 	memcpy(d, c, offsetof(struct Sh2, Cache));
 	memcpy(&d->Cache_LRU, &c->Cache_LRU, offsetof(struct Sh2, which) - offsetof(struct Sh2, Cache_LRU));
 }
 
-static bool parkSame(const struct Sh2* d, const struct Sh2* c)
+static bool idleSame(const struct Sh2* d, const struct Sh2* c)
 {
 	return !memcmp(d, c, offsetof(struct Sh2, Cache)) &&
 	       !memcmp(&d->Cache_LRU, &c->Cache_LRU, offsetof(struct Sh2, which) - offsetof(struct Sh2, Cache_LRU));
 }
 
 // FRT_WDT_Update() over clocks with no event on the way: the counters move on by what they count.
-static void parkClocks(struct Sh2* c, uint32_t clocks)
+static void idleClocks(struct Sh2* c, uint32_t clocks)
 {
 	const uint32_t pre = c->FRT_WDT_ClockDivider;
 	c->FRT_WDT_ClockDivider += clocks;
@@ -2289,22 +2314,22 @@ static void parkClocks(struct Sh2* c, uint32_t clocks)
 }
 
 // n more turns of the loop.
-static void parkTurns(struct Sh2* c, int32_t n)
+static void idleTurns(const struct IdleLoop* I, struct Sh2* c, int32_t n)
 {
 	for (unsigned i = 0; i < 16; i++) {
-		c->R[i] += (uint32_t) n * Park.dR[i];
+		c->R[i] += (uint32_t) n * I->dR[i];
 	}
-	for (unsigned i = 0; i < PARK_NTIMES; i++) {
-		*parkTime(c, i) += n * Park.dt[i];
+	for (unsigned i = 0; i < IDLE_NTIMES; i++) {
+		*idleTime(c, i) += n * I->dt[i];
 	}
-	if (Park.dlast) {
-		parkClocks(c, (uint32_t) n * Park.D);
+	if (I->dlast) {
+		idleClocks(c, (uint32_t) n * I->D);
 	}
 }
 
 // When the free-running timer next matches a compare register or overflows, or the watchdog
 // overflows (FRT_ClockFRC(), FRT_WDT_Update()), or the step's own check comes due.
-static int32_t parkEventTS(const struct Sh2* c)
+static int32_t idleEventTS(const struct Sh2* c)
 {
 	int64_t ev = c->FRT_WDT_NextTS;
 	if ((c->FRT.TCR & 0x3) != 0x3) {
@@ -2323,9 +2348,16 @@ static int32_t parkEventTS(const struct Sh2* c)
 	return (int32_t) MAX(ev, INT32_MIN + 1);
 }
 
+// Whole turns from c's time while staying under bound and two turns clear of its timer's next event.
+static int64_t idleTurnsUnder(const struct IdleLoop* I, const struct Sh2* c, int64_t bound, int32_t evts)
+{
+	const int64_t n = (bound - 1 - c->timestamp) / I->D;
+	return MIN(n, ((int64_t) evts - c->timestamp) / I->D - 2);
+}
+
 // The general registers an instruction reads (bit 16: it's add #imm,Rn, which reads only its own Rn),
 // for the few kinds a wait loop is made of; -1 for anything else.
-static int32_t parkReads(uint16_t w)
+static int32_t idleReads(uint16_t w)
 {
 	const unsigned n = (w >> 8) & 0xF, m = (w >> 4) & 0xF;
 	switch (w >> 12) {
@@ -2385,11 +2417,11 @@ static int32_t parkReads(uint16_t w)
 
 // Registers that change by the same amount every turn are counters the loop may skip ahead in only
 // when nothing in the loop reads them but their own add #imm.
-static bool parkCountersOk(const uint8_t* code, uint32_t lo, uint32_t first, uint32_t last)
+static bool idleCountersOk(const struct IdleLoop* I, const uint8_t* code, uint32_t lo, uint32_t first, uint32_t last)
 {
 	uint32_t counters = 0;
 	for (unsigned i = 0; i < 16; i++) {
-		counters |= (uint32_t) (Park.dR[i] != 0) << i;
+		counters |= (uint32_t) (I->dR[i] != 0) << i;
 	}
 	if (!counters) {
 		return true;
@@ -2397,7 +2429,7 @@ static bool parkCountersOk(const uint8_t* code, uint32_t lo, uint32_t first, uin
 	for (uint32_t A = first; A <= last; A += 2) {
 		uint16_t w;
 		memcpy(&w, code + (A - lo), 2);
-		const int32_t r = parkReads(w);
+		const int32_t r = idleReads(w);
 		if (r < 0) {
 			return false;
 		}
@@ -2408,133 +2440,137 @@ static bool parkCountersOk(const uint8_t* code, uint32_t lo, uint32_t first, uin
 	return true;
 }
 
-static void parkFail(void)
+static void idleFail(unsigned w)
 {
-	ParkMode = PARK_OFF;
-	Park.backoff = MIN(Park.backoff * 2, 4096u);
-	Park.countdown = Park.backoff;
+	IdleMode[w] = IDLE_OFF;
+	Idle[w].backoff = MIN(Idle[w].backoff * 2, 4096u);
+	Idle[w].countdown = Idle[w].backoff;
 }
 
-static void parkTry(void)
+static void idleTry(unsigned w)
 {
-	const struct Sh2* c = &CPU[1];
-	if (!sh2ParkOn || c->timestamp == SS_EVENT_DISABLED_TS || (int32_t) c->PC < 0) {
-		Park.countdown = 4096;
+	const struct Sh2* c = &CPU[w];
+	struct IdleLoop* I = &Idle[w];
+	if (!sh2IdleOn || c->timestamp == SS_EVENT_DISABLED_TS || (int32_t) c->PC < 0) {
+		I->countdown = 4096;
 		return;
 	}
-	ParkMode = PARK_DETECT;
-	Park.head = c->PC;
-	Park.arrivals = 1;
-	Park.budget = 256;
-	Park.ops = c->park_ops;
-	parkCopy(&Park.a, c);
+	IdleMode[w] = IDLE_DETECT;
+	I->head = c->PC;
+	I->arrivals = 1;
+	I->budget = 256;
+	I->ops = c->park_ops;
+	idleCopy(&I->a, c);
 }
 
-// The slave is back at the head: B, C, or not a loop to park in.
-static void parkArrive(void)
+// The CPU is back at the head: B, C, or not a loop.
+static void idleArrive(unsigned w)
 {
-	struct Sh2* c = &CPU[1];
-	if (c->park_ops != Park.ops) {
-		parkFail();
+	struct Sh2* c = &CPU[w];
+	struct IdleLoop* I = &Idle[w];
+	if (c->park_ops != I->ops) {
+		idleFail(w);
 		return;
 	}
-	if (Park.arrivals == 1) {
-		parkCopy(&Park.b, c);
-		parkWatch();
-		Park.arrivals = 2;
-		Park.budget = 256;
-		Park.minPC = Park.maxPC = c->PC;
+	if (I->arrivals == 1) {
+		idleCopy(&I->b, c);
+		idleWatch(I);
+		I->arrivals = 2;
+		I->budget = 256;
+		I->minPC = I->maxPC = c->PC;
 		return;
 	}
 	// C: is it B moved on by one turn as B was from A?
-	const struct Sh2* a = &Park.a;
-	struct Sh2* b = &Park.b;
+	const struct Sh2* a = &I->a;
+	struct Sh2* b = &I->b;
 	const int32_t D = b->timestamp - a->timestamp;
 	bool ok = D > 0 && D < 0x10000;
-	for (unsigned i = 0; ok && i < PARK_NTIMES; i++) {
-		const int32_t d = *parkTime(b, i) - *parkTime((struct Sh2*) a, i);
-		ok = d == D || (d == 0 && (i >= PARK_NCORE || *parkTime(b, i) <= b->timestamp));
-		Park.dt[i] = d;
+	for (unsigned i = 0; ok && i < IDLE_NTIMES; i++) {
+		const int32_t d = *idleTime(b, i) - *idleTime((struct Sh2*) a, i);
+		ok = d == D || (d == 0 && (i >= IDLE_NCORE || *idleTime(b, i) <= b->timestamp));
+		I->dt[i] = d;
 	}
-	Park.dlast = b->FRT.lastts - a->FRT.lastts;
-	ok = ok && (Park.dlast == 0 || Park.dlast == D);
+	I->dlast = b->FRT.lastts - a->FRT.lastts;
+	ok = ok && (I->dlast == 0 || I->dlast == D);
 	for (unsigned i = 0; i < 16; i++) {
-		Park.dR[i] = b->R[i] - a->R[i];
+		I->dR[i] = b->R[i] - a->R[i];
 	}
-	// Its code (what it fetched, from memory, not the cache's data array) in the window watched since B,
-	// unchanged.
-	const uint32_t lo = Park.minPC - 4, hi = Park.maxPC + 6;
-	ok = ok && Park.code && lo >= Park.head - PARK_WINDOW / 2 && hi <= Park.head + PARK_WINDOW / 2 &&
-	     !memcmp(Park.code, Park.codeCopy, PARK_WINDOW) &&
-	     parkCountersOk(Park.codeCopy, Park.head - PARK_WINDOW / 2, Park.minPC - 4, Park.maxPC - 2);
+	// Its code (what it fetched, from memory, not the cache's data array) in the window watched since
+	// B, unchanged.
+	const uint32_t wlo = I->head - IDLE_WINDOW / 2;
+	const uint32_t lo = I->minPC - 4, hi = I->maxPC + 6;
+	ok = ok && I->code && lo >= wlo && hi <= wlo + IDLE_WINDOW && !memcmp(I->code, I->codeCopy, IDLE_WINDOW) &&
+	     idleCountersOk(I, I->codeCopy, wlo, I->minPC - 4, I->maxPC - 2);
 	if (ok) {
-		Park.D = D;
-		parkTurns(b, 1);
-		ok = parkSame(b, c);
+		I->D = D;
+		idleTurns(I, b, 1);
+		ok = idleSame(b, c);
 	}
 	if (!ok) {
 		// Maybe the first turn was different: try again from B and C, a few times.
-		if (++Park.arrivals > 5) {
-			parkFail();
+		if (++I->arrivals > 5) {
+			idleFail(w);
 			return;
 		}
-		parkCopy(&Park.a, &Park.b);
-		parkCopy(&Park.b, c);
-		parkWatch();
-		Park.budget = 256;
-		Park.minPC = Park.maxPC = c->PC;
+		idleCopy(&I->a, &I->b);
+		idleCopy(&I->b, c);
+		idleWatch(I);
+		I->budget = 256;
+		I->minPC = I->maxPC = c->PC;
 		return;
 	}
-	Park.code += lo - (Park.head - PARK_WINDOW / 2);
-	Park.codeLen = hi - lo;
-	memmove(Park.codeCopy, Park.codeCopy + (lo - (Park.head - PARK_WINDOW / 2)), Park.codeLen);
-	Park.evts = parkEventTS(c);
-	Park.limit = (int32_t) MAX((int64_t) Park.evts - 2 * D, INT32_MIN + 1);
-	Park.backoff = 16;
-	Park.parks++;
-	ParkMode = PARK_ON;
+	I->code += lo - wlo;
+	I->codeLen = hi - lo;
+	memmove(I->codeCopy, I->codeCopy + (lo - wlo), I->codeLen);
+	I->backoff = 16;
+	I->found++;
+	IdleMode[w] = IDLE_ON;
+	if (w) {
+		Park.evts = idleEventTS(c);
+		Park.limit = (int32_t) MAX((int64_t) Park.evts - 2 * D, INT32_MIN + 1);
+	}
 }
 
 // Brings the parked slave up to Park.target and unparks it.
 static NO_INLINE void parkSync(void)
 {
 	struct Sh2* c = &CPU[1];
+	struct IdleLoop* I = &Idle[1];
 	const int32_t target = Park.target;
-	ParkMode = PARK_OFF;
-	Park.countdown = 1;
+	IdleMode[1] = IDLE_OFF;
+	I->countdown = 1;
 	// Its code changed since the last check (by the master's last step or the events before it; it
 	// was caught up to the target before both): the old code for the catching up.
-	uint8_t now[sizeof(Park.codeCopy)];
-	const bool changed = memcmp(Park.code, Park.codeCopy, Park.codeLen);
+	uint8_t now[IDLE_WINDOW];
+	const bool changed = memcmp(I->code, I->codeCopy, I->codeLen);
 	if (changed) {
-		memcpy(now, Park.code, Park.codeLen);
-		memcpy((uint8_t*) Park.code, Park.codeCopy, Park.codeLen);
+		memcpy(now, I->code, I->codeLen);
+		memcpy((uint8_t*) I->code, I->codeCopy, I->codeLen);
 	}
-	// Whole turns up to before the target, staying two turns clear of the next timer event.
-	int64_t n = ((int64_t) target - 1 - c->timestamp) / Park.D;
-	n = MIN(n, ((int64_t) Park.evts - c->timestamp) / Park.D - 2);
+	const int64_t n = idleTurnsUnder(I, c, target, Park.evts);
 	if (n > 0) {
-		parkTurns(c, (int32_t) n);
-		Park.turns += n;
+		idleTurns(I, c, (int32_t) n);
+		I->turns += n;
 	}
 	while (target > c->timestamp) {
 		sh2StepCpu(c);
 		Park.steps++;
 	}
 	if (changed) {
-		memcpy((uint8_t*) Park.code, now, Park.codeLen);
+		memcpy((uint8_t*) I->code, now, I->codeLen);
 	}
 }
 
-// A new interrupt level that doesn't change whether an interrupt is pending (the loop doesn't look at
-// it otherwise: RecalcPendingIntPEX() counts in park_ops) goes in without unparking.
-static bool parkQuietIRL(unsigned level)
+// A new interrupt level that leaves EPending as it was goes in without ending a loop (which looks at
+// the level only through EPending: RecalcPendingIntPEX() counts in park_ops).
+static bool idleQuietIRL(struct Sh2* c, unsigned level)
 {
-	struct Sh2* c = &CPU[1];
 	const uint8_t irl = c->IRL;
 	const uint32_t ep = c->EPending;
+	const uint32_t ops = c->park_ops;
 	c->IRL = level;
 	(RecalcPendingIntPEX)(c);
+	c->park_ops = ops;
 	if (c->EPending == ep) {
 		return true;
 	}
@@ -2543,22 +2579,30 @@ static bool parkQuietIRL(unsigned level)
 	return false;
 }
 
-static void parkHook(void)
+static void idleHook(struct Sh2* c)
 {
-	if (ParkMode == PARK_ON) {
-		parkSync();
-	} else {
-		parkFail();
+	const unsigned w = c->which;
+	if (IdleMode[w] == IDLE_ON) {
+		if (w) {
+			parkSync();
+		} else {
+			IdleMode[0] = IDLE_OFF;
+			Idle[0].countdown = 1;
+		}
+	} else if (IdleMode[w] == IDLE_DETECT) {
+		idleFail(w);
 	}
 }
 
-// After a master step, with ParkMode on: detect (stepping the slave as usual meanwhile), or stay
+// After a master step, with the slave's IdleMode on: detect (stepping it as usual meanwhile), or stay
 // parked.
 static NO_INLINE void parkAfterMaster(void)
 {
 	struct Sh2* c = &CPU[1];
-	if (ParkMode == PARK_ON) {
-		if (UNLIKELY(memcmp(Park.code, Park.codeCopy, Park.codeLen))) {
+	struct IdleLoop* I = &Idle[1];
+	if (IdleMode[1] == IDLE_ON) {
+		IdleDirty &= ~2;
+		if (UNLIKELY(memcmp(I->code, I->codeCopy, I->codeLen))) {
 			parkSync();
 		} else {
 			Park.target = CPU[0].timestamp;
@@ -2570,12 +2614,12 @@ static NO_INLINE void parkAfterMaster(void)
 	}
 	while (CPU[0].timestamp > c->timestamp) {
 		sh2StepCpu(c);
-		if (ParkMode == PARK_DETECT) {
-			Park.minPC = MIN(Park.minPC, c->PC);
-			Park.maxPC = MAX(Park.maxPC, c->PC);
-			if (c->PC == Park.head) {
-				parkArrive();
-				if (ParkMode == PARK_ON) {
+		if (IdleMode[1] == IDLE_DETECT) {
+			I->minPC = MIN(I->minPC, c->PC);
+			I->maxPC = MAX(I->maxPC, c->PC);
+			if (c->PC == I->head) {
+				idleArrive(1);
+				if (IdleMode[1] == IDLE_ON) {
 					Park.target = CPU[0].timestamp;
 					if (Park.target >= Park.limit) {
 						parkSync();
@@ -2583,23 +2627,77 @@ static NO_INLINE void parkAfterMaster(void)
 					}
 					return;
 				}
-			} else if (!--Park.budget) {
-				parkFail();
+			} else if (!--I->budget) {
+				idleFail(1);
 			}
 		}
 	}
 }
 
-void sh2ParkStats(uint64_t* parks, uint64_t* turns, uint64_t* steps)
+// After a master step, with the master's IdleMode on: detect, or at the loop's head skip whole turns.
+static NO_INLINE void masterIdle(const int32_t next_event_ts)
 {
-	*parks = Park.parks;
-	*turns = Park.turns;
+	struct Sh2* c = &CPU[0];
+	struct IdleLoop* I = &Idle[0];
+	if (c->PC != I->head) {
+		if (IdleMode[0] == IDLE_DETECT) {
+			I->minPC = MIN(I->minPC, c->PC);
+			I->maxPC = MAX(I->maxPC, c->PC);
+			if (!--I->budget) {
+				idleFail(0);
+			}
+		}
+		return;
+	}
+	if (IdleMode[0] == IDLE_DETECT) {
+		idleArrive(0);
+		if (IdleMode[0] != IDLE_ON) {
+			return;
+		}
+	}
+	// Nothing from outside has changed it since C (that ends this), so it's C some turns on, unless it
+	// did something else meanwhile (an event of its timer) or its code changed.
+	if (c->park_ops != I->ops || ((IdleDirty & 1) && memcmp(I->code, I->codeCopy, I->codeLen))) {
+		IdleMode[0] = IDLE_OFF;
+		I->countdown = 1;
+		return;
+	}
+	IdleDirty &= ~1;
+	// Skipped steps must all end before the next event (the slice ends at the first that doesn't), and
+	// nothing else may use the bus: the slave parked (its target stays under its limit) or off.
+	int64_t bound = next_event_ts;
+	if (IdleMode[1] == IDLE_ON) {
+		bound = MIN(bound, Park.limit);
+	} else if (CPU[1].timestamp != SS_EVENT_DISABLED_TS) {
+		return;
+	}
+	if (SH7095_mem_timestamp > c->timestamp) {
+		return;
+	}
+	// (Once a slice: the bound stays where it is till the next.)
+	MasterTried = true;
+	const int64_t n = idleTurnsUnder(I, c, bound, idleEventTS(c));
+	if (n > 0) {
+		idleTurns(I, c, (int32_t) n);
+		I->turns += n;
+		if (IdleMode[1] == IDLE_ON) {
+			Park.target = c->timestamp;
+		}
+	}
+}
+
+void sh2IdleStats(uint64_t found[2], uint64_t turns[2], uint64_t* steps)
+{
+	for (unsigned w = 0; w < 2; w++) {
+		found[w] = Idle[w].found;
+		turns[w] = Idle[w].turns;
+	}
 	*steps = Park.steps;
 }
 
 void sh2ParkSync(void)
 {
-	if (ParkMode == PARK_ON) {
+	if (IdleMode[1] == IDLE_ON) {
 		parkSync();
 	}
 }
@@ -2630,6 +2728,8 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 		} while (LIKELY(eff_ts < *next_event_ts));
 		return eff_ts;
 	}
+	IdleDirty = 3;
+	MasterTried = false;
 	do {
 #ifdef SH2_PCPROF
 		sh2PcProf(0, CPU[0].PC);
@@ -2637,18 +2737,27 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 		sh2Step(&CPU[0]);
 		CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
 		CPU[0].DMA_PenaltyKludgeAccum = 0;
-		if (LIKELY(!ParkMode)) {
+		if (LIKELY(!IdleMode[1])) {
 			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
 #ifdef SH2_PCPROF
 				sh2PcProf(1, CPU[1].PC);
 #endif
 				sh2Step(&CPU[1]);
 			}
-			if (UNLIKELY(!--Park.countdown)) {
-				parkTry();
+			if (UNLIKELY(!--Idle[1].countdown)) {
+				idleTry(1);
 			}
+		} else if (LIKELY(IdleMode[1] == IDLE_ON && !(IdleDirty & 2) && CPU[0].timestamp < Park.limit)) {
+			Park.target = CPU[0].timestamp;
 		} else {
 			parkAfterMaster();
+		}
+		if (UNLIKELY(IdleMode[0])) {
+			if (IdleMode[0] == IDLE_DETECT || (CPU[0].PC == Idle[0].head && !MasterTried)) {
+				masterIdle(*next_event_ts);
+			}
+		} else if (UNLIKELY(!--Idle[0].countdown)) {
+			idleTry(0);
 		}
 		eff_ts = CPU[0].timestamp;
 		if (SH7095_mem_timestamp > eff_ts) {
