@@ -1991,17 +1991,7 @@ static INLINE void sh2Step(struct Sh2* const c)
 	sh2StepSel(c, 0x100);
 }
 
-// The recompiler's handlers: one step of each op (Pipe_ID's op byte, slot ops sharing theirs).
-#define H(k) static NO_INLINE void sh2h_##k(struct Sh2* c) { sh2StepSel(c, k); }
-#define H16(k) H(k##0) H(k##1) H(k##2) H(k##3) H(k##4) H(k##5) H(k##6) H(k##7) H(k##8) H(k##9) H(k##a) H(k##b) H(k##c) H(k##d) H(k##e) H(k##f)
-H16(0x0) H16(0x1) H16(0x2) H16(0x3) H16(0x4) H16(0x5) H16(0x6) H16(0x7)
-#undef H16
-#undef H
-#define H(k) sh2h_##k,
-#define H16(k) H(k##0) H(k##1) H(k##2) H(k##3) H(k##4) H(k##5) H(k##6) H(k##7) H(k##8) H(k##9) H(k##a) H(k##b) H(k##c) H(k##d) H(k##e) H(k##f)
-void (*const sh2Handlers[128])(struct Sh2* c) = { H16(0x0) H16(0x1) H16(0x2) H16(0x3) H16(0x4) H16(0x5) H16(0x6) H16(0x7) };
-#undef H16
-#undef H
+
 
 void sh2StepMaster(void)
 {

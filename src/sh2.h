@@ -226,7 +226,6 @@ void sh2CacheWriteUpdate8(struct Sh2* c, uint32_t A, uint8_t V);
 void sh2StepMaster(void);
 void sh2StepSlave(void);
 void sh2StepCpu(struct Sh2* c);
-extern void (*const sh2Handlers[128])(struct Sh2* c);
 int32_t sh2RunSlice(const int32_t* next_event_ts);
 void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load);
 
