@@ -6,7 +6,7 @@
  * SATRUN_AT=frame,frame...; ARMSAT_JIT=1 turns the SH-2 recompiler on (AArch64); SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
  * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
  * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
- * picture every n frames; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
+ * picture every n frames; SATRUN_PARK=0 doesn't park the slave in wait loops; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
@@ -196,6 +196,9 @@ int main(int argc, char** argv)
 	if (disc) {
 		printf("disc %s, area %x, cartridge %x, workarounds %x\n", game.sgid, area, cart, game.hacks);
 	}
+	if (getenv("SATRUN_PARK")) {
+		sh2ParkOn = atoi(getenv("SATRUN_PARK"));
+	}
 	if (!satInit(bios, biosSize, area, cart, NULL, 0, game.hacks)) {
 		fprintf(stderr, "the BIOS isn't 512 KiB\n");
 		return 1;
@@ -306,6 +309,19 @@ int main(int argc, char** argv)
 	if (getenv("SATRUN_PMU")) {
 		pmuReport();
 	}
+#ifdef SH2_PCPROF
+	for (int c = 0; c < 2; c++) {
+		printf("cpu%d PC %08x:", c, CPU[c].PC);
+		for (int r = 0; r < 16; r++) {
+			printf(" R%d=%08x", r, CPU[c].R[r]);
+		}
+		printf(" CCR %02x\n", CPU[c].CCR);
+	}
+	{
+		void sh2PcProfReport(void);
+		sh2PcProfReport();
+	}
+#endif
 	if (getenv("SATRUN_PROF")) {
 		struct itimerval off = { { 0, 0 }, { 0, 0 } };
 		setitimer(ITIMER_PROF, &off, NULL);
@@ -327,6 +343,11 @@ int main(int argc, char** argv)
 			sh2JitPrintStats();
 		}
 		printf("recompiler: %llu blocks (%llu instructions), %llu block runs\n", (unsigned long long) blocks, (unsigned long long) instrs, (unsigned long long) runs);
+	}
+	{
+		uint64_t parks, turns, steps;
+		sh2ParkStats(&parks, &turns, &steps);
+		printf("slave parked %llu times, %llu turns skipped, %llu steps to catch up\n", (unsigned long long) parks, (unsigned long long) turns, (unsigned long long) steps);
 	}
 	printf("%d frames in %.2f s (%.0f fps), pc %08x\n", frames, s, frames / s, CPU[0].PC);
 	return 0;

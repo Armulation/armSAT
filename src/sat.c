@@ -494,6 +494,7 @@ int32_t satEmulateFrame(struct SatFrame* frame)
 	SOUND_StartFrame();
 
 	int32_t end_ts = RunLoop();
+	sh2ParkSync();
 	ForceEventUpdates(end_ts);
 	SMPC_EndFrame(frame, end_ts);
 
