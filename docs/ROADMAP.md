@@ -1,0 +1,36 @@
+# armSAT roadmap
+
+armSAT is a Sega Saturn emulator for ARM and x86 handhelds and desktops, built the way armPSX is:
+Mednafen's accuracy as the reference, our own CPU core and scheduler, and modes that trade accuracy
+for speed on low-end ARM devices.
+
+## Approach
+
+- **Reference:** Mednafen 1.32.1's Saturn module (`src/ss`, GPL-2.0-or-later). Its parts are ported to
+  C with their notices kept, as armPSX does with Mednafen's PS1 module.
+- **SH-2 (SH7095) x2:** a C port of Mednafen's SH7095 (instructions, cache, bus state controller,
+  interrupt controller, DMA controller, divider, free-running and watchdog timers). Later, a
+  recompiler for x86-64 and AArch64 that gives the same results as the interpreter in Exact mode.
+- **Scheduler and bus:** armSAT's own, following Mednafen's timing model (event list, CPU timestamps,
+  the memory map in `ss.cpp`).
+- **SCU** (interrupts, DMA, DSP), **SMPC** (reset, INTBACK, RTC, pads), **VDP1**, **VDP2**, **SCSP**
+  with its 68000, **CD block**: C ports of Mednafen's.
+- **Discs:** armPSX's reader (`.cue/.bin`, `.chd`, `.m3u`).
+- **Modes**, as in armPSX: Exact (Mednafen's results), then Balanced and Fast, which relax timing and
+  skip the SH-2 cache where games don't need it. Fast is the one for handhelds.
+- **Renderers:** software first (VDP1 into its framebuffers, VDP2 by line, as Mednafen does), then GL
+  and Vulkan from armPSX/armN64 for higher resolutions.
+
+## Milestones
+
+1. Repo, build, `satrun` runner (headless: BIOS + disc, frames, screenshots, RAM dumps).
+2. Both SH-2s, bus, SMPC, SCU and VDP2 enough for the BIOS to draw its screen with no disc.
+3. VDP1, SCSP + 68000 (the BIOS start-up sound), CD block: the BIOS boots a disc.
+4. Libretro core; compare with Beetle Saturn (Mednafen) frame by frame over the library.
+5. Speed: recompiler, Fast/Balanced modes, renderer threads; measure on the RG353M, Pi 5 and RP5.
+
+## Test kit
+
+- BIOS: `sega_101.bin` (JP), `mpr-17933.bin` (US/EU) in `~/Emulation/bios`.
+- Games: a library of Saturn discs (132, as CHDs), North American and Japanese.
+- Reference core: Beetle Saturn from the ROCKNIX build tree (`beetle-saturn-lr-fcb42b6`).
