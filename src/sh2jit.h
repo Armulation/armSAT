@@ -14,6 +14,7 @@ void sh2JitEnable(bool on);
 // Runs a block for this CPU's state when there is one (true), else leaves the step to the interpreter.
 bool sh2JitRun(struct Sh2* c, unsigned which);
 void sh2JitPrintStats(void);
+void sh2JitCodeRange(uintptr_t* start, uintptr_t* blocks, uintptr_t* end);
 void sh2JitStats(uint64_t* blocks, uint64_t* runs, uint64_t* instrs);
 
 // From sh2.c

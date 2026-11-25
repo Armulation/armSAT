@@ -191,6 +191,12 @@ struct Sh2 {
 	// outside native code), and its block table.
 	void* jit_resume;
 	void* jit_table;
+	int32_t* jit_mem_ts;
+	const int32_t* jit_next_event;
+	void* jit_page;   // x21 while switched out
+	void* jit_mat;    // writes its pipeline state if both go back to C while it's switched out
+	void* jit_back;   // where its code goes on after the other CPU's turn
+	uint32_t jit_snap;
 };
 
 extern struct Sh2 CPU[2];

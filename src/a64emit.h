@@ -117,9 +117,11 @@ static inline void a64_ldp_x(struct A64* e, int rt, int rt2, int rn, int off) { 
 // ---- Branches. Forward branches are emitted with offset 0 and patched with a64_patch().
 static inline uint32_t* a64_bcond(struct A64* e, int cond) { uint32_t* at = e->p; a64(e, 0x54000000 | cond); return at; }
 static inline uint32_t* a64_b(struct A64* e) { uint32_t* at = e->p; a64(e, 0x14000000); return at; }
+static inline uint32_t* a64_adr(struct A64* e, int rd) { uint32_t* at = e->p; a64(e, 0x10000000 | rd); return at; }
 static inline uint32_t* a64_bl(struct A64* e) { uint32_t* at = e->p; a64(e, 0x94000000); return at; }
 static inline uint32_t* a64_cbz_w(struct A64* e, int rt) { uint32_t* at = e->p; a64(e, 0x34000000 | rt); return at; }
 static inline uint32_t* a64_cbz_x(struct A64* e, int rt) { uint32_t* at = e->p; a64(e, 0xB4000000 | rt); return at; }
+static inline uint32_t* a64_cbnz_x(struct A64* e, int rt) { uint32_t* at = e->p; a64(e, 0xB5000000 | rt); return at; }
 static inline uint32_t* a64_cbnz_w(struct A64* e, int rt) { uint32_t* at = e->p; a64(e, 0x35000000 | rt); return at; }
 static inline uint32_t* a64_tbz(struct A64* e, int rt, int bit) { uint32_t* at = e->p; a64(e, 0x36000000 | ((bit & 0x1F) << 19) | rt); return at; }
 static inline uint32_t* a64_tbnz(struct A64* e, int rt, int bit) { uint32_t* at = e->p; a64(e, 0x37000000 | ((bit & 0x1F) << 19) | rt); return at; }
@@ -142,6 +144,9 @@ static inline void a64_patch(uint32_t* at, const uint32_t* target)
 		ins = (ins & 0xFF00001F) | ((off & 0x7FFFF) << 5);
 	} else if ((ins & 0x7E000000) == 0x36000000) {
 		ins = (ins & 0xFFF8001F) | ((off & 0x3FFF) << 5);
+	} else if ((ins & 0x9F000000) == 0x10000000) {
+		const int32_t b = off * 4;
+		ins = (ins & 0x9F00001F) | ((b & 3) << 29) | (((b >> 2) & 0x7FFFF) << 5);
 	}
 	*at = ins;
 }

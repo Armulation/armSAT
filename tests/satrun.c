@@ -8,7 +8,10 @@
  * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
+#include <sys/time.h>
+#include <ucontext.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -19,6 +22,41 @@
 #include "sh2.h"
 #include "sh2jit.h"
 #include "vdp2_render.h"
+
+// SATRUN_PROF=file: the program counter every 100 us of CPU time, for a profile without perf.
+static uintptr_t profPC[1 << 22];
+static unsigned profN;
+
+static void profSample(int sig, siginfo_t* si, void* uc)
+{
+	(void) sig, (void) si;
+	if (profN < sizeof(profPC) / sizeof(profPC[0])) {
+#if defined(__aarch64__)
+		profPC[profN++] = ((ucontext_t*) uc)->uc_mcontext.pc;
+#elif defined(__x86_64__)
+		profPC[profN++] = ((ucontext_t*) uc)->uc_mcontext.gregs[REG_RIP];
+#endif
+	}
+}
+
+// A crash: where, for debugging native code.
+static void crashReport(int sig, siginfo_t* si, void* ucv)
+{
+	ucontext_t* uc = ucv;
+	(void) uc;
+	uintptr_t cs, cb, ce;
+	sh2JitCodeRange(&cs, &cb, &ce);
+	fprintf(stderr, "signal %d at fault address %p; code %lx stubs-end %lx\n", sig, si->si_addr, (unsigned long) cs, (unsigned long) cb);
+#if defined(__aarch64__)
+	fprintf(stderr, "pc %llx (code+%llx) lr %llx (code+%llx)\n", (unsigned long long) uc->uc_mcontext.pc, (unsigned long long) (uc->uc_mcontext.pc - cs),
+		(unsigned long long) uc->uc_mcontext.regs[30], (unsigned long long) (uc->uc_mcontext.regs[30] - cs));
+	for (int r = 0; r < 31; r++) {
+		fprintf(stderr, "x%d=%llx%s", r, (unsigned long long) uc->uc_mcontext.regs[r], r % 4 == 3 ? "\n" : " ");
+	}
+	fprintf(stderr, "\n");
+#endif
+	_exit(3);
+}
 
 static uint32_t pixels[704 * 576];
 static int32_t lineWidths[576];
@@ -138,6 +176,24 @@ int main(int argc, char** argv)
 	const char* at = getenv("SATRUN_AT");
 	const int every = getenv("SATRUN_EVERY") ? atoi(getenv("SATRUN_EVERY")) : 0;
 	struct SatFrame f = { pixels, 704, lineWidths, 0, 0, 0, 0, sound, 2048, 0, false, false };
+	{
+		struct sigaction cr;
+		memset(&cr, 0, sizeof(cr));
+		cr.sa_sigaction = crashReport;
+		cr.sa_flags = SA_SIGINFO;
+		sigaction(SIGSEGV, &cr, NULL);
+		sigaction(SIGBUS, &cr, NULL);
+		sigaction(SIGILL, &cr, NULL);
+	}
+	if (getenv("SATRUN_PROF")) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = profSample;
+		sa.sa_flags = SA_SIGINFO | SA_RESTART;
+		sigaction(SIGPROF, &sa, NULL);
+		struct itimerval it = { { 0, 100 }, { 0, 100 } };
+		setitimer(ITIMER_PROF, &it, NULL);
+	}
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	extern int satTraceBus;
@@ -198,6 +254,20 @@ int main(int argc, char** argv)
 		printf("after loading the state: %d of %d frames the same\n", same, frames - stateAt);
 	}
 	double s = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+	if (getenv("SATRUN_PROF")) {
+		struct itimerval off = { { 0, 0 }, { 0, 0 } };
+		setitimer(ITIMER_PROF, &off, NULL);
+		FILE* pf = fopen(getenv("SATRUN_PROF"), "w");
+		if (pf) {
+			uintptr_t cs, cb, ce;
+			sh2JitCodeRange(&cs, &cb, &ce);
+			fprintf(pf, "jit %lx %lx %lx\n", (unsigned long) cs, (unsigned long) cb, (unsigned long) ce);
+			for (unsigned i = 0; i < profN; i++) {
+				fprintf(pf, "%lx\n", (unsigned long) profPC[i]);
+			}
+			fclose(pf);
+		}
+	}
 	if (sh2JitOn) {
 		uint64_t blocks, runs, instrs;
 		sh2JitStats(&blocks, &runs, &instrs);
