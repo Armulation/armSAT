@@ -261,6 +261,7 @@ static void SCSP_Reset(bool powering_up)
 	SCSP.RBP = 0;
 	SCSP.RBL = 0;
 	memset(&SCSP.DSP, 0, sizeof(SCSP.DSP));
+	SCSP.DSP.MPROG_Dirty = true;  // (for DspOps)
 	SCSP.DSP.MDEC_CT = 0;
 	SCSP.SCIEB = 0;
 	SCSP.SCIPD = 0;
@@ -959,36 +960,62 @@ static INLINE uint32_t int_to_dspfloat(const uint32_t inv)
 // ZERO=1); 19 YRL; 20 SHFT0; 21 SHFT1; 22 FRCL; 23 ADRL; 24-27 EWA; 28 EWT; 29 MRT; 30 MWT; 31 TABLE;
 // 32-36 IWA; 37 IWT; 38-43 IRA (0x00-0x1F MEMS, 0x20-0x2F MIXS); 45-46 YSEL; 47 XSEL; 48-54 TWA; 55
 // TWT (all 128 steps can freeze a CPU accessing TEMP); 56-62 TRA.
+// The program's steps decoded (from MPROG when MPROG_Dirty; not saved, rebuilt after a state load).
+static struct DspOp {
+	uint8_t IRA, CRA, YSEL, XSEL, BSEL;
+	uint8_t SHIFT;  // SHFT0 ^ SHFT1
+	uint8_t SAT;    // !SHFT1
+	uint8_t FSEL;   // SHFT0 & SHFT1, F_SEL's and A_SEL's input
+	uint8_t YRL, FRCL, EWT, TWT, IWT, MRT, MWT, ADRL, NOFL, TABLE, ADRGB, NXADDR;
+	uint8_t EWA, IWA, TWA, TRA, MASA;
+	uint32_t NEG;    // SGA's output: ((x ^ NEG) - NEG) & ZMASK (NEGB, then ZERO)
+	uint32_t ZMASK;
+} DspOps[0x80];
+
+static void DSPDecode(void)
+{
+	for (unsigned step = 0; step < 0x80; step++) {
+		const uint64_t instr = SCSP.DSP.MPROG[step];
+		struct DspOp* o = &DspOps[step];
+		const bool SHFT0 = (instr >> 20) & 1;
+		const bool SHFT1 = (instr >> 21) & 1;
+		o->NXADDR = (instr >> 0) & 1;
+		o->ADRGB = (instr >> 1) & 1;
+		o->MASA = (instr >> 2) & 0x1F;
+		o->NOFL = (instr >> 8) & 1;
+		o->CRA = (instr >> 9) & 0x3F;
+		o->BSEL = (instr >> 16) & 1;
+		o->ZMASK = ((instr >> 17) & 1) ? 0 : ~0u;
+		o->NEG = ((instr >> 18) & 1) ? ~0u : 0;
+		o->YRL = (instr >> 19) & 1;
+		o->SHIFT = SHFT0 ^ SHFT1;
+		o->SAT = !SHFT1;
+		o->FSEL = SHFT0 & SHFT1;
+		o->FRCL = (instr >> 22) & 1;
+		o->ADRL = (instr >> 23) & 1;
+		o->EWA = (instr >> 24) & 0x0F;
+		o->EWT = (instr >> 28) & 1;
+		o->MRT = (instr >> 29) & 1;
+		o->MWT = (instr >> 30) & 1;
+		o->TABLE = (instr >> 31) & 1;
+		o->IWA = (instr >> 32) & 0x1F;
+		o->IWT = (instr >> 37) & 1;
+		o->IRA = (instr >> 38) & 0x3F;
+		o->YSEL = (instr >> 45) & 0x03;
+		o->XSEL = (instr >> 47) & 1;
+		o->TWA = (instr >> 48) & 0x7F;
+		o->TWT = (instr >> 55) & 1;
+		o->TRA = (instr >> 56) & 0x7F;
+	}
+}
+
 static INLINE void DSPStep(const unsigned step)
 {
 	{
-		const uint64_t instr = SCSP.DSP.MPROG[step];
-		const bool NXADDR = (instr >> 0) & 1;
-		const bool ADRGB = (instr >> 1) & 1;
-		const unsigned MASA = (instr >> 2) & 0x1F;
-		const bool NOFL = (instr >> 8) & 1;
-		const unsigned CRA = (instr >> 9) & 0x3F;
-		const bool BSEL = (instr >> 16) & 1;
-		const bool ZERO = (instr >> 17) & 1;
-		const bool NEGB = (instr >> 18) & 1;
-		const bool YRL = (instr >> 19) & 1;
-		const bool SHFT0 = (instr >> 20) & 1;
-		const bool SHFT1 = (instr >> 21) & 1;
-		const bool FRCL = (instr >> 22) & 1;
-		const bool ADRL = (instr >> 23) & 1;
-		const unsigned EWA = (instr >> 24) & 0x0F;
-		const bool EWT = (instr >> 28) & 1;
-		const bool MRT = (instr >> 29) & 1;
-		const bool MWT = (instr >> 30) & 1;
-		const bool TABLE = (instr >> 31) & 1;
-		const unsigned IWA = (instr >> 32) & 0x1F;
-		const bool IWT = (instr >> 37) & 1;
-		const unsigned IRA = (instr >> 38) & 0x3F;
-		const unsigned YSEL = (instr >> 45) & 0x03;
-		const bool XSEL = (instr >> 47) & 1;
-		const unsigned TEMPWriteAddr = ((instr >> 48) + SCSP.DSP.MDEC_CT) & 0x7F;
-		const bool TWT = (instr >> 55) & 1;
-		const unsigned TEMPReadAddr = ((instr >> 56) + SCSP.DSP.MDEC_CT) & 0x7F;
+		const struct DspOp* const o = &DspOps[step];
+		const unsigned IRA = o->IRA;
+		const unsigned TEMPWriteAddr = (o->TWA + SCSP.DSP.MDEC_CT) & 0x7F;
+		const unsigned TEMPReadAddr = (o->TRA + SCSP.DSP.MDEC_CT) & 0x7F;
 
 		if (IRA & 0x20) {
 			if (IRA & 0x10) {
@@ -1003,12 +1030,27 @@ static INLINE void DSPStep(const unsigned step)
 		}
 
 		const int32_t INPUTS = sign_x_to_s32(24, SCSP.DSP.INPUTS);
-		const uint16_t Y_SEL_Inputs[4] = { SCSP.DSP.FRC_REG, SCSP.DSP.COEF[CRA], (uint16_t) ((SCSP.DSP.Y_REG >> 11) & 0x1FFF), (uint16_t) ((SCSP.DSP.Y_REG >> 4) & 0x0FFF) };
-		if (YRL) {
+		// Y_SEL's input, from before YRL latches INPUTS.
+		uint16_t Y_SEL_Input;
+		switch (o->YSEL) {
+		case 0:
+			Y_SEL_Input = SCSP.DSP.FRC_REG;
+			break;
+		case 1:
+			Y_SEL_Input = SCSP.DSP.COEF[o->CRA];
+			break;
+		case 2:
+			Y_SEL_Input = (SCSP.DSP.Y_REG >> 11) & 0x1FFF;
+			break;
+		default:
+			Y_SEL_Input = (SCSP.DSP.Y_REG >> 4) & 0x0FFF;
+			break;
+		}
+		if (o->YRL) {
 			SCSP.DSP.Y_REG = INPUTS & 0xFFFFFF;
 		}
-		int32_t ShifterOutput = (uint32_t) sign_x_to_s32(26, SCSP.DSP.SFT_REG) << (SHFT0 ^ SHFT1);
-		if (!SHFT1) {
+		int32_t ShifterOutput = (uint32_t) sign_x_to_s32(26, SCSP.DSP.SFT_REG) << o->SHIFT;
+		if (o->SAT) {
 			if (ShifterOutput > 0x7FFFFF) {
 				ShifterOutput = 0x7FFFFF;
 			} else if (ShifterOutput < -0x800000) {
@@ -1016,32 +1058,26 @@ static INLINE void DSPStep(const unsigned step)
 			}
 		}
 		ShifterOutput &= 0xFFFFFF;
-		if (FRCL) {
+		if (o->FRCL) {
 			const unsigned F_SEL_Inputs[2] = { (unsigned) (ShifterOutput >> 11), (unsigned) (ShifterOutput & 0xFFF) };
-			SCSP.DSP.FRC_REG = F_SEL_Inputs[SHFT0 & SHFT1];
+			SCSP.DSP.FRC_REG = F_SEL_Inputs[o->FSEL];
 		}
 		{
 			const int32_t TEMP = sign_x_to_s32(24, SCSP.DSP.TEMP[TEMPReadAddr]);
 			const uint32_t SGA_Inputs[2] = { (uint32_t) TEMP, SCSP.DSP.SFT_REG };
 			const int32_t X_SEL_Inputs[2] = { TEMP, INPUTS };
-			const uint32_t Product = ((int64_t) sign_x_to_s32(13, Y_SEL_Inputs[YSEL]) * X_SEL_Inputs[XSEL]) >> 12;
-			uint32_t SGAOutput = SGA_Inputs[BSEL];
-			if (NEGB) {
-				SGAOutput = -SGAOutput;
-			}
-			if (ZERO) {
-				SGAOutput = 0;
-			}
+			const uint32_t Product = ((int64_t) sign_x_to_s32(13, Y_SEL_Input) * X_SEL_Inputs[o->XSEL]) >> 12;
+			const uint32_t SGAOutput = ((SGA_Inputs[o->BSEL] ^ o->NEG) - o->NEG) & o->ZMASK;
 			SCSP.DSP.SFT_REG = (Product + SGAOutput) & 0x3FFFFFF;
 		}
-		if (EWT) {
-			SCSP.DSP.EFREG[EWA] = (ShifterOutput >> 8);
+		if (o->EWT) {
+			SCSP.DSP.EFREG[o->EWA] = (ShifterOutput >> 8);
 		}
-		if (TWT) {
+		if (o->TWT) {
 			SCSP.DSP.TEMP[TEMPWriteAddr] = ShifterOutput;
 		}
-		if (IWT) {
-			SCSP.DSP.MEMS[IWA] = SCSP.DSP.ReadValue;
+		if (o->IWT) {
+			SCSP.DSP.MEMS[o->IWA] = SCSP.DSP.ReadValue;
 		}
 		if (SCSP.DSP.ReadPending) {
 			uint16_t tmp = SCSP.RAM[SCSP.DSP.RWAddr];
@@ -1055,28 +1091,28 @@ static INLINE void DSPStep(const unsigned step)
 		}
 		{
 			uint16_t addr;
-			addr = SCSP.DSP.MADRS[MASA];
-			addr += NXADDR;
-			if (ADRGB) {
+			addr = SCSP.DSP.MADRS[o->MASA];
+			addr += o->NXADDR;
+			if (o->ADRGB) {
 				addr += sign_x_to_s32(12, SCSP.DSP.ADRS_REG);
 			}
-			if (!TABLE) {
+			if (!o->TABLE) {
 				addr += SCSP.DSP.MDEC_CT;
 				addr &= (0x2000 << SCSP.RBL) - 1;
 			}
 			SCSP.DSP.RWAddr = (addr + (SCSP.RBP << 12)) & 0x7FFFF;
-			if (MRT) {
-				SCSP.DSP.ReadPending = 1 + NOFL;
+			if (o->MRT) {
+				SCSP.DSP.ReadPending = 1 + o->NOFL;
 			}
-			if (MWT) {
+			if (o->MWT) {
 				SCSP.DSP.WritePending = true;
-				SCSP.DSP.WriteValue = NOFL ? (uint32_t) (ShifterOutput >> 8) : int_to_dspfloat(ShifterOutput);
+				SCSP.DSP.WriteValue = o->NOFL ? (uint32_t) (ShifterOutput >> 8) : int_to_dspfloat(ShifterOutput);
 			}
 		}
-		if (ADRL) {
+		if (o->ADRL) {
 			// INPUTS is sign-extended above.
 			const uint16_t A_SEL_Inputs[2] = { (uint16_t) ((INPUTS >> 16) & 0xFFF), (uint16_t) (ShifterOutput >> 12) };
-			SCSP.DSP.ADRS_REG = A_SEL_Inputs[SHFT0 & SHFT1];
+			SCSP.DSP.ADRS_REG = A_SEL_Inputs[o->FSEL];
 		}
 	}
 }
@@ -1093,6 +1129,7 @@ static INLINE void RunDSP(void)
 		}
 		SCSP.DSP.Len = len;
 		SCSP.DSP.MPROG_Dirty = false;
+		DSPDecode();
 	}
 	const unsigned len = SCSP.DSP.Len;
 	for (unsigned step = 0; step < len; step++) {
