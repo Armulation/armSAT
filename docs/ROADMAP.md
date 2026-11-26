@@ -46,7 +46,9 @@ for speed on low-end ARM devices.
      in Balanced, 256 in Fast) on its own bus time, and Fast reads the work RAMs and BIOS without
      the data cache. Pi 5, three discs: Exact 135/173/148 fps, Balanced 165/206/182, Fast 175/217/194.
      On those discs Balanced gives Exact's pictures and Fast the same scenes a frame or two apart;
-     sound and save states hold up in both.
+     sound and save states hold up in both. Over the first 20 seconds of all 125 discs, Balanced
+     gives Exact's pictures on 116 and the same scenes on the other 9; Fast gives the same scenes on
+     all, a fade or a frame apart, none broken.
    - Not done: VDP1 drawn on a thread. Its commands' timing comes out of the pixel loop (clipping,
      end codes, texture fetches), so a thread needs its own timing for each command and a copy of
      VRAM, for at most 6-8% of the time on the three discs. The sound chip (12-20%) is the bigger
