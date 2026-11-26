@@ -2230,7 +2230,7 @@ static const uint16_t IdleTimeOffs[] = {
 enum { IDLE_NTIMES = sizeof(IdleTimeOffs) / sizeof(IdleTimeOffs[0]), IDLE_NCORE = 21 };
 
 static struct IdleLoop {
-	uint32_t countdown;  // master steps to the next try
+	uint32_t countdown;  // ticks (idleTick()) to the next try
 	uint32_t backoff;
 	uint32_t head;       // the PC it comes back to
 	unsigned arrivals;
@@ -2240,6 +2240,11 @@ static struct IdleLoop {
 	int32_t dt[IDLE_NTIMES];
 	int32_t dlast;       // FRT.lastts's
 	uint32_t dR[16];     // the registers' (counters that nothing in the loop looks at)
+	// The fields that move (times and counters, all 32-bit): offsets and amounts once round.
+	unsigned nmove;
+	uint16_t moveOff[IDLE_NTIMES + 16];
+	uint32_t moveBy[IDLE_NTIMES + 16];
+	int32_t evts, evNextTS;  // idleEventTS() for FRT_WDT_NextTS == evNextTS
 	uint32_t minPC, maxPC;
 	const uint8_t* code; // the loop's code, and a copy
 	unsigned codeLen;
@@ -2264,7 +2269,7 @@ static void idleReset(void)
 {
 	for (unsigned w = 0; w < 2; w++) {
 		IdleMode[w] = IDLE_OFF;
-		Idle[w].countdown = Idle[w].backoff = 16;
+		Idle[w].countdown = Idle[w].backoff = 1;
 	}
 }
 
@@ -2316,14 +2321,29 @@ static void idleClocks(struct Sh2* c, uint32_t clocks)
 // n more turns of the loop.
 static void idleTurns(const struct IdleLoop* I, struct Sh2* c, int32_t n)
 {
-	for (unsigned i = 0; i < 16; i++) {
-		c->R[i] += (uint32_t) n * I->dR[i];
-	}
-	for (unsigned i = 0; i < IDLE_NTIMES; i++) {
-		*idleTime(c, i) += n * I->dt[i];
+	for (unsigned i = 0; i < I->nmove; i++) {
+		uint32_t* const f = (uint32_t*) ((uint8_t*) c + I->moveOff[i]);
+		*f += (uint32_t) n * I->moveBy[i];
 	}
 	if (I->dlast) {
 		idleClocks(c, (uint32_t) n * I->D);
+	}
+}
+
+static void idleMoves(struct IdleLoop* I)
+{
+	I->nmove = 0;
+	for (unsigned i = 0; i < 16; i++) {
+		if (I->dR[i]) {
+			I->moveOff[I->nmove] = offsetof(struct Sh2, R[0]) + i * 4;
+			I->moveBy[I->nmove++] = I->dR[i];
+		}
+	}
+	for (unsigned i = 0; i < IDLE_NTIMES; i++) {
+		if (I->dt[i]) {
+			I->moveOff[I->nmove] = IdleTimeOffs[i];
+			I->moveBy[I->nmove++] = I->dt[i];
+		}
 	}
 }
 
@@ -2443,8 +2463,24 @@ static bool idleCountersOk(const struct IdleLoop* I, const uint8_t* code, uint32
 static void idleFail(unsigned w)
 {
 	IdleMode[w] = IDLE_OFF;
-	Idle[w].backoff = MIN(Idle[w].backoff * 2, 4096u);
+	Idle[w].backoff = MIN(Idle[w].backoff * 2, 256u);
 	Idle[w].countdown = Idle[w].backoff;
+}
+
+static void idleTry(unsigned w);
+
+// Every IDLE_TICK master steps: each CPU not in a loop counts down (in ticks) to its next try.
+static uint32_t IdleTick = 1;
+enum { IDLE_TICK = 16 };
+
+static NO_INLINE void idleTick(void)
+{
+	IdleTick = IDLE_TICK;
+	for (unsigned w = 0; w < 2; w++) {
+		if (!IdleMode[w] && !--Idle[w].countdown) {
+			idleTry(w);
+		}
+	}
 }
 
 static void idleTry(unsigned w)
@@ -2452,7 +2488,7 @@ static void idleTry(unsigned w)
 	const struct Sh2* c = &CPU[w];
 	struct IdleLoop* I = &Idle[w];
 	if (!sh2IdleOn || c->timestamp == SS_EVENT_DISABLED_TS || (int32_t) c->PC < 0) {
-		I->countdown = 4096;
+		I->countdown = 256;
 		return;
 	}
 	IdleMode[w] = IDLE_DETECT;
@@ -2503,6 +2539,7 @@ static void idleArrive(unsigned w)
 	     idleCountersOk(I, I->codeCopy, wlo, I->minPC - 4, I->maxPC - 2);
 	if (ok) {
 		I->D = D;
+		idleMoves(I);
 		idleTurns(I, b, 1);
 		ok = idleSame(b, c);
 	}
@@ -2522,8 +2559,10 @@ static void idleArrive(unsigned w)
 	I->code += lo - wlo;
 	I->codeLen = hi - lo;
 	memmove(I->codeCopy, I->codeCopy + (lo - wlo), I->codeLen);
-	I->backoff = 16;
+	I->backoff = 1;
 	I->found++;
+	I->evNextTS = c->FRT_WDT_NextTS;
+	I->evts = idleEventTS(c);
 	IdleMode[w] = IDLE_ON;
 	if (w) {
 		Park.evts = idleEventTS(c);
@@ -2676,7 +2715,11 @@ static NO_INLINE void masterIdle(const int32_t next_event_ts)
 	}
 	// (Once a slice: the bound stays where it is till the next.)
 	MasterTried = true;
-	const int64_t n = idleTurnsUnder(I, c, bound, idleEventTS(c));
+	if (c->FRT_WDT_NextTS != I->evNextTS) {
+		I->evNextTS = c->FRT_WDT_NextTS;
+		I->evts = idleEventTS(c);
+	}
+	const int64_t n = idleTurnsUnder(I, c, bound, I->evts);
 	if (n > 0) {
 		idleTurns(I, c, (int32_t) n);
 		I->turns += n;
@@ -2712,8 +2755,10 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 			if (!sh2JitRun(&CPU[0], 0)) {
 				sh2StepCpu(&CPU[0]);
 			}
-			CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
-			CPU[0].DMA_PenaltyKludgeAccum = 0;
+			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
+				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
+				CPU[0].DMA_PenaltyKludgeAccum = 0;
+			}
 			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
 				if (!sh2JitRun(&CPU[1], 1)) {
 					sh2StepCpu(&CPU[1]);
@@ -2735,17 +2780,18 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 		sh2PcProf(0, CPU[0].PC);
 #endif
 		sh2Step(&CPU[0]);
-		CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
-		CPU[0].DMA_PenaltyKludgeAccum = 0;
+		if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
+			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
+				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
+				CPU[0].DMA_PenaltyKludgeAccum = 0;
+			}
+		}
 		if (LIKELY(!IdleMode[1])) {
 			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
 #ifdef SH2_PCPROF
 				sh2PcProf(1, CPU[1].PC);
 #endif
 				sh2Step(&CPU[1]);
-			}
-			if (UNLIKELY(!--Idle[1].countdown)) {
-				idleTry(1);
 			}
 		} else if (LIKELY(IdleMode[1] == IDLE_ON && !(IdleDirty & 2) && CPU[0].timestamp < Park.limit)) {
 			Park.target = CPU[0].timestamp;
@@ -2756,8 +2802,9 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 			if (IdleMode[0] == IDLE_DETECT || (CPU[0].PC == Idle[0].head && !MasterTried)) {
 				masterIdle(*next_event_ts);
 			}
-		} else if (UNLIKELY(!--Idle[0].countdown)) {
-			idleTry(0);
+		}
+		if (UNLIKELY(!--IdleTick)) {
+			idleTick();
 		}
 		eff_ts = CPU[0].timestamp;
 		if (SH7095_mem_timestamp > eff_ts) {
