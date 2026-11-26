@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 
 #include "parts.h"
 #include "sh2.h"
@@ -228,6 +229,20 @@ void SS_SetPhysMemMap(uint32_t Astart, uint32_t Aend, uint16_t* ptr, uint32_t le
 	for (uint32_t Abase = 0; Abase < 0x40000000; Abase += 0x20000000) {
 		SetFastMemMap(Astart + Abase, Aend + Abase, ptr, length);
 	}
+}
+
+// ---- Modes
+
+int satMode = SAT_MODE_EXACT;
+
+int satModeNamed(const char* name)
+{
+	if (name && !strcasecmp(name, "fast")) {
+		return SAT_MODE_FAST;
+	} else if (name && !strcasecmp(name, "balanced")) {
+		return SAT_MODE_BALANCED;
+	}
+	return SAT_MODE_EXACT;
 }
 
 // ---- Events

@@ -490,6 +490,9 @@ static int32_t DMA_Update(struct Sh2* c, int32_t et)
 		return c->DMA_Timestamp + 32;
 	} else if (UNLIKELY(c->ExtHaltDMA)) {
 		c->DMA_Timestamp = et;
+		if (satMode != SAT_MODE_EXACT && !DMA_RunCond(c, 0) && !DMA_RunCond(c, 1)) {
+			return SS_EVENT_DISABLED_TS;
+		}
 		return c->DMA_Timestamp + 128;
 	} else {
 		bool rr = c->DMA_RoundRobinRockinBoppin;
@@ -524,6 +527,10 @@ static int32_t DMA_Update(struct Sh2* c, int32_t et)
 		c->DMA_Timestamp = MAX(c->DMA_Timestamp, et - 128);
 		DMA_CheckEnterBurstHack(c);
 		RecalcPendingIntPEX(c);
+	}
+	// Balanced and Fast: with no channel running, no ticks until a CHCR or DMAOR write starts one.
+	if (satMode != SAT_MODE_EXACT && !DMA_RunCond(c, 0) && !DMA_RunCond(c, 1)) {
+		return SS_EVENT_DISABLED_TS;
 	}
 	return et + ((et < c->DMA_SGEndTimestamp) ? 32 : 128);
 }
@@ -874,6 +881,10 @@ static NO_INLINE void OnChipRegWrite(struct Sh2* c, uint32_t A, uint32_t V, unsi
 		case 0x28:
 		case 0x08:
 			c->DVCR = V & 0x3;
+			if (satMode != SAT_MODE_EXACT) {
+				// (Exact leaves this to the DMA controller's next tick, as Mednafen does.)
+				RecalcPendingIntPEX(c);
+			}
 			break;
 		case 0x2C:
 		case 0x0C:
@@ -1538,6 +1549,13 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 	switch (region) {
 	case 0:
 		if (LIKELY(c->CCR & CCR_CE)) {
+			if (satMode == SAT_MODE_FAST && (((A >> 21) & 0x3F) == 1 || (A & 0x06000000) == 0x06000000 || !(A & 0x07F00000))) {
+				// Fast: no data cache. A read of the work RAMs or the BIOS is a hit, from memory.
+				const uint32_t A27 = A & 0x07FFFFFF;
+				const uintptr_t m = SH7095_FastMap[A27 >> SH7095_EXT_MAP_GRAN_BITS];
+				retval = size == 1 ? ne16_rbo_be8((const void*) m, A27) : size == 2 ? ne16_rbo_be16((const void*) m, A27) : ne16_rbo_be32((const void*) m, A27);
+				break;
+			}
 			const uint32_t ATM = A & (0x7FFFFu << 10);
 			struct Sh2CacheEntry* cent = &c->Cache[(A >> 4) & 0x3F];
 			int way_match = Cache_FindWay(cent, ATM);
@@ -2745,6 +2763,54 @@ void sh2ParkSync(void)
 	}
 }
 
+// Balanced and Fast: the master runs a turn of some cycles, then the slave catches up to it (or stays
+// parked), with its own bus time: the bus is the master's again after (no waiting on each other).
+static NO_INLINE int32_t runTurns(const int32_t* next_event_ts, const int32_t turn)
+{
+	int32_t eff_ts;
+	IdleDirty = 3;
+	MasterTried = false;
+	do {
+		const int32_t until = MIN(*next_event_ts, CPU[0].timestamp + turn);
+		do {
+			sh2Step(&CPU[0]);
+			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
+				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
+				CPU[0].DMA_PenaltyKludgeAccum = 0;
+			}
+			if (UNLIKELY(IdleMode[0])) {
+				if (IdleMode[0] == IDLE_DETECT || (CPU[0].PC == Idle[0].head && !MasterTried)) {
+					masterIdle(*next_event_ts);
+				}
+			}
+			if (UNLIKELY(!--IdleTick)) {
+				idleTick();
+			}
+		} while (CPU[0].timestamp < until && SH7095_mem_timestamp < *next_event_ts);
+		if (LIKELY(IdleMode[1] == IDLE_ON && !(IdleDirty & 2) && CPU[0].timestamp < Park.limit)) {
+			Park.target = CPU[0].timestamp;
+		} else if (CPU[0].timestamp > CPU[1].timestamp) {
+			const int32_t bus = SH7095_mem_timestamp;
+			SH7095_mem_timestamp = CPU[1].timestamp;
+			if (LIKELY(!IdleMode[1])) {
+				while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
+					sh2Step(&CPU[1]);
+				}
+			} else {
+				parkAfterMaster();
+			}
+			SH7095_mem_timestamp = MAX(bus, SH7095_mem_timestamp);
+		}
+		eff_ts = CPU[0].timestamp;
+		if (SH7095_mem_timestamp > eff_ts) {
+			eff_ts = SH7095_mem_timestamp;
+		} else {
+			SH7095_mem_timestamp = eff_ts;
+		}
+	} while (LIKELY(eff_ts < *next_event_ts));
+	return eff_ts;
+}
+
 // The run loop's inner part (sat.c RunLoop, after Mednafen's) with both CPUs' steps inlined: the
 // master a step, the slave until it catches up, until the bus time reaches the next event.
 int32_t sh2RunSlice(const int32_t* next_event_ts)
@@ -2772,6 +2838,9 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 			}
 		} while (LIKELY(eff_ts < *next_event_ts));
 		return eff_ts;
+	}
+	if (satMode != SAT_MODE_EXACT) {
+		return runTurns(next_event_ts, satMode == SAT_MODE_FAST ? 256 : 64);
 	}
 	IdleDirty = 3;
 	MasterTried = false;

@@ -1,8 +1,8 @@
 # armSAT
 
 A Sega Saturn emulator for ARM and x86 handhelds and desktops, in progress. It follows Mednafen's
-Saturn emulation for accuracy, ported to C, with faster modes for low-end ARM devices planned the way
-armPSX has them. See `docs/ROADMAP.md`.
+Saturn emulation for accuracy, ported to C, with Balanced and Fast modes that loosen its timing for
+speed, as armPSX has. See `docs/ROADMAP.md`.
 
 ## What comes from where
 
@@ -27,6 +27,18 @@ The core wants the BIOS for the disc's region in the frontend's system folder: `
 (Japan) or `mpr-17933.bin` (North America and Europe). The console's backup memory is the frontend's
 save file; a backup memory cartridge is kept as `<game>.bcr` in the save folder. Discs that came with
 a ROM cartridge need its dump (`mpr-18811-mx.ic1` or `mpr-19367-mx.ic1`) in the system folder.
+
+## Modes
+
+The core's Mode option (it takes effect on the next start; `SATRUN_MODE` for `satrun`):
+
+- **Exact:** Mednafen's results.
+- **Balanced:** DMA that isn't running doesn't tick, the sound CPU and chip catch up every 512 cycles
+  instead of 128, and the slave SH-2 runs in turns of 64 cycles behind the master, on its own bus
+  time. About a fifth faster than Exact on a Raspberry Pi 5.
+- **Fast:** Balanced with turns of 256 cycles, and without the SH-2s' data cache for the work RAMs
+  and the BIOS (reads come straight from memory). About a quarter to a third faster than Exact on a
+  Raspberry Pi 5.
 
 ## License
 

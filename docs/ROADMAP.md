@@ -17,7 +17,7 @@ for speed on low-end ARM devices.
   with its 68000, **CD block**: C ports of Mednafen's.
 - **Discs:** armPSX's reader (`.cue/.bin`, `.chd`, `.m3u`).
 - **Modes**, as in armPSX: Exact (Mednafen's results), then Balanced and Fast, which relax timing and
-  skip the SH-2 cache where games don't need it. Fast is the one for handhelds.
+  skip the SH-2 data cache (Fast). Fast is the one for handhelds. What each does is in the README.
 - **Renderers:** software first (VDP1 into its framebuffers, VDP2 by line, as Mednafen does), then GL
   and Vulkan from armPSX/armN64 for higher resolutions.
 
@@ -41,9 +41,16 @@ for speed on low-end ARM devices.
      folded, chained per block, the interpreter's pipeline and bus timing kept), first in portable C,
      then emitted natively for AArch64 and x86-64. Results must stay the same (picture and sound
      hashes against the interpreter).
-   - Balanced/Fast: the slave SH-2 run in longer turns against the master instead of one instruction
-     at a time, the data cache not emulated where the per-disc table doesn't need it, and VDP1
-     drawn on a thread. These change timing, so they're options, checked against Exact.
+   - Balanced/Fast (done, the core's Mode option): DMA that isn't running doesn't tick, the sound CPU
+     and chip catch up every 512 cycles, the slave SH-2 runs in turns behind the master (64 cycles
+     in Balanced, 256 in Fast) on its own bus time, and Fast reads the work RAMs and BIOS without
+     the data cache. Pi 5, three discs: Exact 135/173/148 fps, Balanced 165/206/182, Fast 175/217/194.
+     On those discs Balanced gives Exact's pictures and Fast the same scenes a frame or two apart;
+     sound and save states hold up in both.
+   - Not done: VDP1 drawn on a thread. Its commands' timing comes out of the pixel loop (clipping,
+     end codes, texture fetches), so a thread needs its own timing for each command and a copy of
+     VRAM, for at most 6-8% of the time on the three discs. The sound chip (12-20%) is the bigger
+     part now.
 
 ## Test kit
 

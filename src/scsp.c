@@ -1574,7 +1574,8 @@ sscpu_timestamp_t SOUND_Update(sscpu_timestamp_t timestamp)
 			RunSCSP();
 		}
 	}
-	return timestamp + 128;  // Mednafen FIXME
+	// Balanced and Fast: the sound CPU and chip catch up less often (the SH-2s don't wait on them).
+	return timestamp + (satMode == SAT_MODE_EXACT ? 128 : 512);  // (Mednafen FIXME: 128)
 }
 
 void SOUND_StartFrame(void)

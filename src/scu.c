@@ -320,6 +320,11 @@ void SCU_AdjustTS(int32_t delta)
 {
 	SCU_DMA_TimeCounter += delta;
 	SCU_DMA_RunUntil += delta;
+	if (events[SS_EVENT_SCU_DMA].event_time == SS_EVENT_DISABLED_TS) {
+		// (Balanced and Fast, with the ticks off: kept from going round.)
+		SCU_DMA_TimeCounter = MAX(SCU_DMA_TimeCounter, -1000000);
+		SCU_DMA_RunUntil = MAX(SCU_DMA_RunUntil, -1000000);
+	}
 	for (unsigned i = 0; i < 3; i++) {
 		if (DMALevel[i].Active < 0) {
 			DMALevel[i].FinishTime += delta;
@@ -1071,6 +1076,16 @@ static void RecalcDMAHalt(void)
 	sh2SetExtHalt(&CPU[1], Halted);
 }
 
+// A level started with the DMA's ticks off (Balanced and Fast, or a state from them) turns them on,
+// from now.
+static void scuDmaWake(void)
+{
+	if (events[SS_EVENT_SCU_DMA].event_time == SS_EVENT_DISABLED_TS) {
+		SCU_DMA_RunUntil = MAX(SCU_DMA_RunUntil, SH7095_mem_timestamp);
+		SS_SetEventNT(&events[SS_EVENT_SCU_DMA], SH7095_mem_timestamp);
+	}
+}
+
 static void CheckDMAStart(struct DMALevelS* d)
 {
 	if (!d->Active && d->GoGoGadget) {
@@ -1089,6 +1104,7 @@ static void CheckDMAStart(struct DMALevelS* d)
 				if (NextIndirect(d)) {
 					d->Active = true;
 					RecalcDMAHalt();
+					scuDmaWake();
 				}
 			}
 		} else {
@@ -1098,6 +1114,7 @@ static void CheckDMAStart(struct DMALevelS* d)
 			} else {
 				d->Active = true;
 				RecalcDMAHalt();
+				scuDmaWake();
 			}
 		}
 	}
@@ -1230,6 +1247,11 @@ sscpu_timestamp_t SCU_UpdateDMA(sscpu_timestamp_t timestamp)
 	if (timestamp < SH7095_mem_timestamp) {
 		return SH7095_mem_timestamp;
 	}
+	if (events[SS_EVENT_SCU_DMA].event_time == SS_EVENT_DISABLED_TS && SCU_DMA_RunUntil < timestamp) {
+		// Back from no ticks (a register write starting a level): the DMA's time is now (Exact's
+		// ticks have it at most a tick behind).
+		SCU_DMA_RunUntil = timestamp;
+	}
 	SCU_DMA_TimeCounter = MAX(MIN(SCU_DMA_RunUntil, timestamp), SCU_DMA_TimeCounter);
 	SCU_DMA_RunUntil = timestamp + DMA_UpdateTimingGran;
 	for (int level = 2; level >= 0; level--) {
@@ -1244,6 +1266,10 @@ sscpu_timestamp_t SCU_UpdateDMA(sscpu_timestamp_t timestamp)
 				}
 			}
 		}
+	}
+	if (satMode != SAT_MODE_EXACT && !DMALevel[0].Active && !DMALevel[1].Active && !DMALevel[2].Active) {
+		// Balanced and Fast: no ticks until a level starts (scuDmaWake).
+		return SS_EVENT_DISABLED_TS;
 	}
 	return SCU_DMA_RunUntil;
 }

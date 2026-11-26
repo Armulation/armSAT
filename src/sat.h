@@ -98,6 +98,16 @@ struct StateMem {
 void stateBytes(struct StateMem* sm, bool load, void* p, size_t n);
 #define STATE_VAR(sm, load, v) stateBytes((sm), (load), &(v), sizeof(v))
 
+// How closely the emulation follows the hardware. Exact gives Mednafen's results. Balanced runs the
+// chips in longer steps: DMA that isn't running doesn't tick, the sound CPU and chip catch up every 512
+// cycles instead of 128, and the slave SH-2 runs in turns of 64 cycles behind the master, on its own
+// bus time. Fast takes turns of 256 and leaves out the SH-2s' data cache for the work RAMs and the BIOS
+// (reads come from memory, at a hit's time). Set before satInit(); satModeNamed() takes "fast",
+// "balanced" or "exact" (any case), else Exact.
+enum { SAT_MODE_FAST, SAT_MODE_BALANCED, SAT_MODE_EXACT };
+extern int satMode;
+int satModeNamed(const char* name);
+
 // Debug output (SATDBG=mask).
 extern uint32_t ss_dbg_mask;
 void SS_DBG(uint32_t which, const char* format, ...) __attribute__((format(printf, 2, 3)));
