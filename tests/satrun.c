@@ -6,7 +6,8 @@
  * SATRUN_AT=frame,frame...; ARMSAT_JIT=1 turns the SH-2 recompiler on (AArch64); SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
  * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
  * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
- * picture every n frames; SATRUN_PARK=0 doesn't skip through the SH-2s' wait loops; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
+ * picture every n frames; SATRUN_PARK=0 doesn't skip through the SH-2s' wait loops;
+ * SATRUN_MODE=fast|balanced|exact picks the mode (sat.h, Exact by default); SATRUN_WAV=path saves the sound; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
@@ -196,6 +197,9 @@ int main(int argc, char** argv)
 	if (disc) {
 		printf("disc %s, area %x, cartridge %x, workarounds %x\n", game.sgid, area, cart, game.hacks);
 	}
+	if (getenv("SATRUN_MODE")) {
+		satMode = satModeNamed(getenv("SATRUN_MODE"));
+	}
 	if (getenv("SATRUN_PARK")) {
 		sh2IdleOn = atoi(getenv("SATRUN_PARK"));
 	}
@@ -254,6 +258,12 @@ int main(int argc, char** argv)
 	struct StateMem state = { NULL, 0, 0, false };
 	uint64_t* hashes = calloc(frames + 1, sizeof(uint64_t));
 	uint64_t soundHash = 1469598103934665603ULL;
+	// SATRUN_WAV=path: the sound as a WAV file (16-bit stereo, 44100 Hz).
+	FILE* wav = getenv("SATRUN_WAV") ? fopen(getenv("SATRUN_WAV"), "wb") : NULL;
+	uint32_t wavBytes = 0;
+	if (wav) {
+		fwrite("RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xAC\0\0\x10\xB1\x02\0\x04\0\x10\0data\0\0\0\0", 1, 44, wav);
+	}
 	for (int i = 1; i <= frames; i++) {
 		if (i == stateAt + 1 && stateAt) {
 			struct StateMem count = { NULL, 0, 0, false };
@@ -280,6 +290,9 @@ int main(int argc, char** argv)
 		for (int k = 0; k < f.soundFrames * 2; k++) {
 			soundHash = (soundHash ^ (uint16_t) sound[k]) * 1099511628211ULL;
 		}
+		if (wav) {
+			wavBytes += fwrite(sound, 4, f.soundFrames, wav) * 4;
+		}
 		if (shots && atFrame(at, i)) {
 			char path[1024];
 			snprintf(path, sizeof(path), "%s-%05d.ppm", shots, i);
@@ -291,6 +304,14 @@ int main(int argc, char** argv)
 		}
 	}
 	clock_gettime(CLOCK_MONOTONIC, &t1);
+	if (wav) {
+		const uint32_t sizes[2] = { wavBytes + 36, wavBytes };
+		fseek(wav, 4, SEEK_SET);
+		fwrite(&sizes[0], 4, 1, wav);
+		fseek(wav, 40, SEEK_SET);
+		fwrite(&sizes[1], 4, 1, wav);
+		fclose(wav);
+	}
 	if (state.data) {
 		state.pos = 0;
 		if (!satStateAction(&state, true)) {
