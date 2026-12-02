@@ -168,6 +168,11 @@ static INLINE int32_t sign_x_to_s32(unsigned bits, uint32_t v)
 	return (int32_t) (v << (32 - bits)) >> (32 - bits);
 }
 
+// Slots a sample leaves as they are (a bit each): released and fully attenuated, with no waveform
+// access, the volume controls in use, and the loop logic found to change nothing. Such a slot stays so
+// until its registers are written or it's keyed on, and its sample is 0 or -1 by its sign bit alone.
+static uint32_t QuietSlots;
+
 static void RecalcSoundInt(void)
 {
 	unsigned mask_test;
@@ -224,6 +229,7 @@ static void SCSP_Reset(bool powering_up)
 	// (Mednafen: may need a DecodeSlotReg() with more aggressive slot register optimizations.)
 	memset(SCSP.SlotRegs, 0, sizeof(SCSP.SlotRegs));
 	memset(SCSP.Slots, 0, sizeof(SCSP.Slots));
+	QuietSlots = 0;
 	for (unsigned i = 0; i < 32; i++) {
 		// Some SSFs need this (Mednafen TODO: correct for a reset?)
 		SCSP.Slots[i].EnvLevel = 0x3FF;
@@ -412,6 +418,7 @@ static void SCSP_RW(uint32_t A, uint32_t* DBVp, unsigned size, bool IsWrite)
 		if (IsWrite) {
 			struct Slot* s = &SCSP.Slots[slotnum];
 			uint16_t* SRV = &SCSP.SlotRegs[slotnum][(A >> 1) & 0xF];
+			QuietSlots &= ~(1u << slotnum);
 			switch ((A >> 1) & 0xF) {
 			case 0x00:
 				SCSP.KeyExecute |= (bool) (*SRV & 0x1000);
@@ -1180,9 +1187,17 @@ static INLINE void RunSample(int16_t* outlr)
 		SCSP.DSP.MIXS[i] = 0;
 	}
 
+	if (UNLIKELY(SCSP.KeyExecute)) {
+		QuietSlots = 0;
+	}
 	for (unsigned slot = 0; slot < 32; slot++) {
 		struct Slot* s = &SCSP.Slots[slot];
 		unsigned key_eg_scale;
+		if (LIKELY(QuietSlots >> slot & 1)) {
+			continue;
+		}
+		const uint16_t wasAddr = s->CurrentAddr;
+		const bool wasInLoop = s->InLoop, wasLoopSub = s->LoopSub;
 		s->WFAllowAccess &= (s->EnvLevel < 0x3C0 || s->EGBypass);
 		if (s->KRS == 0xF) {
 			key_eg_scale = 0x00;
@@ -1238,6 +1253,10 @@ static INLINE void RunSample(int16_t* outlr)
 				}
 			}
 		}
+		if (s->EnvPhase == ENV_PHASE_RELEASE && s->EnvLevel == 0x3FF && !s->WFAllowAccess && !s->SoundDirect && !s->EGBypass
+			&& s->CurrentAddr == wasAddr && s->InLoop == wasInLoop && s->LoopSub == wasLoopSub) {
+			QuietSlots |= 1u << slot;
+		}
 	}
 
 	for (unsigned slot = 0; slot < 32; slot++) {
@@ -1249,6 +1268,14 @@ static INLINE void RunSample(int16_t* outlr)
 		}
 		// For the zero and noise cases only; waveforms need it before interpolation.
 		sample ^= s->SBXOR;
+		if (LIKELY(QuietSlots >> slot & 1)) {
+			// (What the volume's shift by 22 leaves of it.)
+			sample = (int16_t) sample >> 15;
+			RunLFO(s);
+			SCSP.LFSR = (SCSP.LFSR >> 1) | (((SCSP.LFSR >> 5) ^ SCSP.LFSR) & 1) << 16;
+			mdata = (ENV_PHASE_RELEASE << 5) | (0x3FF >> 5);
+			goto mixed;
+		}
 		if (s->WFAllowAccess) {
 			uint32_t modalizer_int[2];
 			uint32_t tmppw = s->PhaseWhacker;
@@ -1311,6 +1338,7 @@ static INLINE void RunSample(int16_t* outlr)
 				sample = ((int16_t) sample * ((vlevel & 0x3F) ^ 0x7F)) >> ((vlevel >> 6) + 7);
 			}
 		}
+	mixed:
 		if (!SCSP.Slots[(SCSP.GlobalCounter - 4) & 0x1F].StackWriteInhibit) {
 			SCSP.SoundStack[(SCSP.GlobalCounter - 4) & 0x3F] = SCSP.SoundStackDelayer[3];
 		}
@@ -1603,6 +1631,7 @@ void SOUND_StateAction(struct StateMem* sm, bool load)
 	stateBytes(sm, load, &SoundCPU, offsetof(struct M68K, Revision_E));
 	stateBytes(sm, load, &SCSP, offsetof(__typeof__(SCSP), RAM) + 262144 * sizeof(uint16_t));
 	if (load) {
+		QuietSlots = 0;
 		SoundCPU.XPending &= XPENDING_MASK__VALID;
 		for (unsigned i = 0; i < 32; i++) {
 			SCSP.Slots[i].EnvLevel &= 0x3FF;
