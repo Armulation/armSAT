@@ -1549,7 +1549,7 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 	switch (region) {
 	case 0:
 		if (LIKELY(c->CCR & CCR_CE)) {
-			if (satMode == SAT_MODE_FAST && (((A >> 21) & 0x3F) == 1 || (A & 0x06000000) == 0x06000000 || !(A & 0x07F00000))) {
+			if (satMode <= SAT_MODE_FAST && (((A >> 21) & 0x3F) == 1 || (A & 0x06000000) == 0x06000000 || !(A & 0x07F00000))) {
 				// Fast: no data cache. A read of the work RAMs or the BIOS is a hit, from memory.
 				const uint32_t A27 = A & 0x07FFFFFF;
 				const uintptr_t m = SH7095_FastMap[A27 >> SH7095_EXT_MAP_GRAN_BITS];
@@ -2910,7 +2910,7 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 {
 	int32_t eff_ts;
 	if (sh2JitOn && satMode != SAT_MODE_EXACT) {
-		return jitTurns(next_event_ts, satMode == SAT_MODE_FAST ? 256 : 64);
+		return jitTurns(next_event_ts, satTurn());
 	}
 	if (sh2JitOn) {
 		do {
@@ -2936,7 +2936,7 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 		return eff_ts;
 	}
 	if (satMode != SAT_MODE_EXACT) {
-		return runTurns(next_event_ts, satMode == SAT_MODE_FAST ? 256 : 64);
+		return runTurns(next_event_ts, satTurn());
 	}
 	IdleDirty = 3;
 	MasterTried = false;

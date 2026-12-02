@@ -162,7 +162,7 @@ void retro_set_environment(retro_environment_t cb)
 	};
 	cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) desc);
 	static const struct retro_variable options[] = {
-		{ "armsat_mode", "Mode (restart; Balanced and Fast loosen timing for speed); Exact|Balanced|Fast" },
+		{ "armsat_mode", "Mode (restart; Balanced and Fast loosen timing for speed, Fastest is inaccurate); Exact|Balanced|Fast|Fastest" },
 		{ "armsat_region", "System region (restart); Auto|Japan|North America|Europe" },
 		{ "armsat_cart", "Cartridge (restart); Auto|None|Backup Memory|1 MB RAM|4 MB RAM" },
 		{ "armsat_language", "BIOS language (restart; with the clock set from the host); English|German|French|Spanish|Italian|Japanese" },

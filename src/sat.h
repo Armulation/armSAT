@@ -102,9 +102,14 @@ void stateBytes(struct StateMem* sm, bool load, void* p, size_t n);
 // chips in longer steps: DMA that isn't running doesn't tick, the sound CPU and chip catch up every 512
 // cycles instead of 128, and the slave SH-2 runs in turns of 64 cycles behind the master, on its own
 // bus time. Fast takes turns of 256 and leaves out the SH-2s' data cache for the work RAMs and the BIOS
-// (reads come from memory, at a hit's time). Set before satInit(); satModeNamed() takes "fast",
-// "balanced" or "exact" (any case), else Exact.
-enum { SAT_MODE_FAST, SAT_MODE_BALANCED, SAT_MODE_EXACT };
+// (reads come from memory, at a hit's time). Fastest is Fast without the timing the others share: with
+// the recompiler, an instruction takes one cycle whatever it waits on in the others, the work RAM is
+// read and written in line, and a turn ends only where a block of code does. It trades accuracy for
+// speed and is not checked against the others. Set before satInit(); satModeNamed() takes "fastest",
+// "fast", "balanced" or "exact" (any case), else Exact.
+enum { SAT_MODE_FASTEST = -1, SAT_MODE_FAST, SAT_MODE_BALANCED, SAT_MODE_EXACT };
+// The SH-2s' turn in cycles (0 in Exact).
+int satTurn(void);
 extern int satMode;
 int satModeNamed(const char* name);
 

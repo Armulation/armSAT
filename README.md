@@ -39,6 +39,10 @@ The core's Mode option (it takes effect on the next start; `SATRUN_MODE` for `sa
 - **Fast:** Balanced with turns of 256 cycles, and without the SH-2s' data cache for the work RAMs
   and the BIOS (reads come straight from memory). About a quarter to a third faster than Exact on a
   Raspberry Pi 5.
+- **Fastest:** Fast without the timing the other modes share. With the recompiler, an instruction
+  takes one cycle whatever it would wait on, the work RAM is read and written in line, and an SH-2's
+  turn ends only where a block of code does. It trades accuracy for speed: its results are not
+  checked against the other modes, and it is still being built.
 
 ## License
 

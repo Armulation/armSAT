@@ -115,6 +115,9 @@ static uint32_t* StubHelper[2][NHELPERS];
 static uint32_t* CodeBlocks;
 // Balanced and Fast: the master's turn in cycles before the slave catches up (sh2.c runTurns); 0 in Exact
 static int32_t Turn;
+// Fastest: compiled code without the write-back, fetch and multiplier timing, and with the turn's
+// limit looked at only where a block ends.
+static bool Lean;
 
 static uint32_t* Code;
 static uint32_t* CodeNext;   // the current chunk's hot (main path) part
@@ -525,7 +528,8 @@ void sh2JitInit(const int32_t* next_event_ts)
 		}
 		Code = p;
 	}
-	Turn = satMode == SAT_MODE_FAST ? 256 : satMode == SAT_MODE_BALANCED ? 64 : 0;
+	Turn = satTurn();
+	Lean = satMode == SAT_MODE_FASTEST;
 	makeStubs();
 	chunkAt(CodeBlocks);
 	memset(Table, 0, sizeof(Table));
@@ -733,6 +737,9 @@ static void callHelper(struct Ctx* x, const void* fn)
 // timestamp = max(timestamp, WB_until[r])
 static void wbCheck(struct Ctx* x, unsigned r)
 {
+	if (Lean) {
+		return;
+	}
 	if (x->wbDone & (1u << r)) {
 		return;
 	}
@@ -760,8 +767,10 @@ static void setTCond(struct Ctx* x, int cond)
 static void fetchTiming(struct Ctx* x, uint32_t addr, bool forceFill)
 {
 	struct A64* e = &x->e;
-	a64_cmp_w(e, RTS, (!forceFill && (addr & 2)) ? RMAK : RMA);
-	a64_csel_w(e, RTS, RMA, RTS, A64_LT);
+	if (!Lean) {
+		a64_cmp_w(e, RTS, (!forceFill && (addr & 2)) ? RMAK : RMA);
+		a64_csel_w(e, RTS, RMA, RTS, A64_LT);
+	}
 	a64_add_w_imm(e, RTS, RTS, 1);
 }
 
@@ -812,13 +821,20 @@ static void exitSite(struct Thunk* ex, uint32_t* br)
 	}
 }
 
-static struct Thunk* emitLoopWork(struct Ctx* x, const struct State* s)
+static struct Thunk* emitLoopWork(struct Ctx* x, const struct State* s, bool inner)
 {
 	struct A64* e = &x->e;
 	struct Thunk* mat = NULL;
 	struct Thunk* ex = NULL;
 	if (s->lazy) {
 		ex = lazyExit(x, s, &mat);
+	}
+	if (Lean && inner) {
+		// Inside a block only the pipeline's snapshot is looked at.
+		if (ex) {
+			exitSite(ex, a64_cbnz_w(e, RSNAP));
+		}
+		return ex;
 	}
 	// Fast path: below the limit, the master's bus time on, nothing pending in the snapshot.
 	struct Thunk* slow = newThunk(x, TH_SLOW);
@@ -982,6 +998,9 @@ static bool isMulLOp(unsigned op)
 static void emitMulTiming(struct Ctx* x, unsigned extra)
 {
 	struct A64* e = &x->e;
+	if (Lean) {
+		return;
+	}
 	ld(x, 9, OFF(MM_until));
 	a64_cmp_w(e, RMA, 9);
 	a64_csel_w(e, 9, RMA, 9, A64_GT);
@@ -994,25 +1013,83 @@ static void emitMulTiming(struct Ctx* x, unsigned extra)
 	updateMAK(e);
 }
 
+// Fastest: a read or write of the high work RAM in line (ea in w1; a read's value into w0 unextended
+// past its size's load, a write's from w2), anything else through the helper. A write still counts
+// against a wait loop.
+extern uint16_t WorkRAMH[];
+
+static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* fn)
+{
+	struct A64* e = &x->e;
+	// ea's bits 31-25 == 3 (0x06000000-0x07FFFFFF) and aligned.
+	if (size == 1) {
+		a64_lsr_w_imm(e, 9, 1, 25);
+	} else {
+		a64(e, 0x13800000 | 1u << 16 | 25u << 10 | 1u << 5 | 9);  // ror w9, w1, #25
+		a64_ubfm_w(e, 9, 9, 0, size == 4 ? 8 : 7);
+	}
+	a64_cmp_w_imm(e, 9, 3);
+	uint32_t* slow = a64_bcond(e, A64_NE);
+	a64_mov_x_imm(e, 16, (uintptr_t) WorkRAMH);
+	a64_ubfm_w(e, 9, 1, 0, 19);
+	if (size == 1) {
+		a64(e, 0x52000000 | 9u << 5 | 9);  // eor w9, w9, #1
+	}
+	if (write) {
+		ld(x, 10, OFF(park_ops));
+		a64_add_w_imm(e, 10, 10, 1);
+		st(x, 10, OFF(park_ops));
+		if (size == 4) {
+			a64(e, 0x13800000 | 2u << 16 | 16u << 10 | 2u << 5 | 10);  // ror w10, w2, #16
+			a64(e, 0xB8296A0A);  // str w10, [x16, x9]
+		} else {
+			a64(e, (size == 2 ? 0x78296A00u : 0x38296A00u) | 2);  // strh/strb w2, [x16, x9]
+		}
+	} else if (size == 4) {
+		a64(e, 0xB8696A00);  // ldr w0, [x16, x9]
+		a64(e, 0x13800000 | 0u << 16 | 16u << 10 | 0u << 5 | 0);  // ror w0, w0, #16
+	} else if (size == 2) {
+		a64_ldrh_w_reg(e, 0, 16, 9);
+	} else {
+		a64_ldrb_w_reg(e, 0, 16, 9);
+	}
+	uint32_t* done = a64_b(e);
+	a64_patch(slow, e->p);
+	callHelper(x, fn);
+	a64_patch(done, e->p);
+}
+
 // WB_READx(n, ea in w1)
 static void emitWbRead(struct Ctx* x, unsigned n, unsigned size)
 {
-	callHelper(x, size == 1 ? (const void*) sh2JitRead8 : size == 2 ? (const void*) sh2JitRead16 : (const void*) sh2JitRead32);
+	const void* const fn = size == 1 ? (const void*) sh2JitRead8 : size == 2 ? (const void*) sh2JitRead16 : (const void*) sh2JitRead32;
+	if (Lean) {
+		emitRamAccess(x, size, false, fn);
+	} else {
+		callHelper(x, fn);
+	}
 	if (size == 1) {
 		a64_sxtb_w(&x->e, 0, 0);
 	} else if (size == 2) {
 		a64_sxth_w(&x->e, 0, 0);
 	}
 	st(x, 0, OFF_R(n));
-	a64_add_w_imm(&x->e, 9, RMA, 1);
-	st(x, 9, OFF_WB(n));
+	if (!Lean) {
+		a64_add_w_imm(&x->e, 9, RMA, 1);
+		st(x, 9, OFF_WB(n));
+	}
 	x->wbDone &= ~(1u << n);
 }
 
 // MemWriteN(ea in w1, value in w2)
 static void emitWrite(struct Ctx* x, unsigned size)
 {
-	callHelper(x, size == 1 ? (const void*) sh2JitWrite8 : size == 2 ? (const void*) sh2JitWrite16 : (const void*) sh2JitWrite32);
+	const void* const fn = size == 1 ? (const void*) sh2JitWrite8 : size == 2 ? (const void*) sh2JitWrite16 : (const void*) sh2JitWrite32;
+	if (Lean) {
+		emitRamAccess(x, size, true, fn);
+	} else {
+		callHelper(x, fn);
+	}
 }
 
 static void emitSimpleBody(struct Ctx* x, unsigned op, uint16_t w)
@@ -1397,16 +1474,18 @@ static bool inPage(const struct Ctx* x, uint32_t A)
 static void fetchDynamic(struct Ctx* x, int addrReg, bool forceFill)
 {
 	struct A64* e = &x->e;
-	if (!forceFill) {
+	if (Lean) {
+	} else if (!forceFill) {
 		// FetchIF(): timestamp < MA_until - ((PC & 2) << 28)
 		a64_ubfm_w(e, 9, addrReg, 1, 1);
 		a64_lsl_w_imm(e, 9, 9, 29);
 		a64_sub_w(e, 9, RMA, 9);
 		a64_cmp_w(e, RTS, 9);
+		a64_csel_w(e, RTS, RMA, RTS, A64_LT);
 	} else {
 		a64_cmp_w(e, RTS, RMA);
+		a64_csel_w(e, RTS, RMA, RTS, A64_LT);
 	}
-	a64_csel_w(e, RTS, RMA, RTS, A64_LT);
 	a64_add_w_imm(e, RTS, RTS, 1);
 	a64_mov_x_imm(e, 16, (uintptr_t) SH7095_FastMap);
 	a64_lsr_w_imm(e, 9, addrReg, SH7095_EXT_MAP_GRAN_BITS);
@@ -1422,7 +1501,7 @@ static void emitSlotAndOn(struct Ctx* x, uint32_t constTarget, uint16_t slotWord
 	struct A64* e = &x->e;
 	const unsigned slotOp = Decode[slotWord];
 	const struct State mem = { false, 0, 0, 0 };
-	emitLoopWork(x, &mem);
+	emitLoopWork(x, &mem, true);
 	stat(x, ST_INSTR);
 	// DoIDIF(false) from the target's word: Pipe_ID, then the fetch at PC.
 	ld(x, 10, OFF(Pipe_IF));
@@ -1445,7 +1524,7 @@ static void emitSlotAndOn(struct Ctx* x, uint32_t constTarget, uint16_t slotWord
 	ld(x, 9, OFF(PC));
 	a64_add_w_imm(e, 9, 9, 2);
 	st(x, 9, OFF(PC));
-	emitLoopWork(x, &mem);
+	emitLoopWork(x, &mem, false);
 	if (constTarget != ~0u) {
 		emitChainOrExit(x, constTarget + 4, ST_X_CHAIN);
 	} else {
@@ -1525,14 +1604,14 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		if (count && (!ok || !inPage(&x, A + 4) || count >= BLOCK_MAX)) {
 			// Block end: the loop's work, the state written, then on into the next block if any.
 			stat(&x, ST_X_END);
-			emitLoopWork(&x, &before);
+			emitLoopWork(&x, &before, false);
 			writeState(&x, &before);
 			emitChainOrExit(&x, A + 4, ST__COUNT);
 			break;
 		}
 		struct Thunk* exBefore = NULL;
 		if (count) {
-			exBefore = emitLoopWork(&x, &before);
+			exBefore = emitLoopWork(&x, &before, true);
 		}
 		if (!ok || !inPage(&x, A + 4)) {
 			break;
@@ -1671,7 +1750,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 					imm(&x, 9, constTarget + 4);
 					st(&x, 9, OFF(PC));
 					const struct State mem = { false, 0, 0, 0 };
-					emitLoopWork(&x, &mem);
+					emitLoopWork(&x, &mem, false);
 					emitChainOrExit(&x, constTarget + 4, ST_X_CHAIN);
 				} else {
 					// DelayBranch(): the slot (Pipe_ID's word, its exception bits dropped), the fetch at
@@ -1690,18 +1769,30 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				x.wbDone = wbDone;
 			} else if (op == OP_MOV_W_PCREL_REG) {
 				imm(&x, 1, (A + 4) + ((w & 0xFF) << 1));
-				callHelper(&x, (const void*) sh2JitRead16I);
+				if (Lean) {
+					emitRamAccess(&x, 2, false, (const void*) sh2JitRead16I);
+				} else {
+					callHelper(&x, (const void*) sh2JitRead16I);
+				}
 				a64_sxth_w(e, 0, 0);
 				st(&x, 0, OFF_R(n));
-				a64_add_w_imm(e, 9, RMA, 1);
-				st(&x, 9, OFF_WB(n));
+				if (!Lean) {
+					a64_add_w_imm(e, 9, RMA, 1);
+					st(&x, 9, OFF_WB(n));
+				}
 				x.wbDone &= ~(1u << n);
 			} else if (op == OP_MOV_L_PCREL_REG) {
 				imm(&x, 1, ((A + 4) & ~3u) + ((w & 0xFF) << 2));
-				callHelper(&x, (const void*) sh2JitRead32I);
+				if (Lean) {
+					emitRamAccess(&x, 4, false, (const void*) sh2JitRead32I);
+				} else {
+					callHelper(&x, (const void*) sh2JitRead32I);
+				}
 				st(&x, 0, OFF_R(n));
-				a64_add_w_imm(e, 9, RMA, 1);
-				st(&x, 9, OFF_WB(n));
+				if (!Lean) {
+					a64_add_w_imm(e, 9, RMA, 1);
+					st(&x, 9, OFF_WB(n));
+				}
 				x.wbDone &= ~(1u << n);
 			} else if (op == OP_MOVA_PCREL_REG0) {
 				wbCheck(&x, 0);

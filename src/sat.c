@@ -237,12 +237,19 @@ int satMode = SAT_MODE_EXACT;
 
 int satModeNamed(const char* name)
 {
-	if (name && !strcasecmp(name, "fast")) {
+	if (name && (!strcasecmp(name, "fastest") || !strcasecmp(name, "inaccurate"))) {
+		return SAT_MODE_FASTEST;
+	} else if (name && !strcasecmp(name, "fast")) {
 		return SAT_MODE_FAST;
 	} else if (name && !strcasecmp(name, "balanced")) {
 		return SAT_MODE_BALANCED;
 	}
 	return SAT_MODE_EXACT;
+}
+
+int satTurn(void)
+{
+	return satMode <= SAT_MODE_FAST ? 256 : satMode == SAT_MODE_BALANCED ? 64 : 0;
 }
 
 // ---- Events
