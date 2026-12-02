@@ -31,6 +31,7 @@
 
 // SATRUN_GPU=scale: the VDP1 drawn on the GPU too (a context of its own, no window).
 static struct Gles* gles;
+static int gpuMixed;
 static void* glProc(const char* name) { return glesProc(gles, name); }
 
 static void ppmWord(uint8_t* rgb, uint16_t w)
@@ -320,6 +321,8 @@ int main(int argc, char** argv)
 	}
 	if (getenv("SATRUN_GPU")) {
 		char error[256] = "";
+		// (SATRUN_VK=1: its GL done with Vulkan.)
+		glesUseVulkan(getenv("SATRUN_VK") && atoi(getenv("SATRUN_VK")));
 		gles = glesCreateContext(error, sizeof(error));
 		if (!gles || !vdp1GlInit(glProc, atoi(getenv("SATRUN_GPU")), error, sizeof(error))) {
 			fprintf(stderr, "no GPU drawing: %s\n", error);
@@ -331,6 +334,8 @@ int main(int argc, char** argv)
 			f.pitch = 704 * f.scale;
 			f.pixels = pixels = calloc((size_t) f.pitch * 576 * f.scale, sizeof(uint32_t));
 			f.lineWidths = lineWidths = calloc((size_t) 576 * f.scale, sizeof(int32_t));
+			// SATRUN_GPUMIX=1: the VDP2's mixing left to the GPU, read back into the picture.
+			VDP2REND_SetCompose(getenv("SATRUN_GPUMIX") && atoi(getenv("SATRUN_GPUMIX")));
 		}
 	}
 	if (getenv("SATRUN_PROF")) {
@@ -381,6 +386,19 @@ int main(int argc, char** argv)
 		}
 		SMPC_SetPad(0, pad);
 		satEmulateFrame(&f);
+		{
+			const struct Vdp2Compose* const comp = vdp1GlOn() ? VDP2REND_Compose() : NULL;
+			const int scale = f.scale > 1 ? f.scale : 1;
+			bool all = comp != NULL;
+			for (int line = f.y / scale; comp && line < (f.y + f.h) / scale; line++) {
+				all = all && line < COMPOSE_LINES && comp->kind[line] == 1;
+			}
+			const int w = lineWidths[f.y];
+			if (all && w > 4 && vdp2GlCompose(comp, w, f.h, vdp1GlTarget(w, f.h), false, false)) {
+				vdp1GlReadTarget(w, f.h, pixels + f.y * f.pitch + f.x, f.pitch);
+				gpuMixed++;
+			}
+		}
 		hashes[i] = hashPicture(&f);
 		for (int k = 0; k < f.soundFrames * 2; k++) {
 			soundHash = (soundHash ^ (uint16_t) sound[k]) * 1099511628211ULL;
@@ -465,6 +483,9 @@ int main(int argc, char** argv)
 		sh2IdleStats(found, turns, &steps);
 		printf("wait loops: master %llu found, %llu turns skipped; slave %llu parked, %llu turns skipped, %llu steps to catch up\n", (unsigned long long) found[0], (unsigned long long) turns[0],
 		       (unsigned long long) found[1], (unsigned long long) turns[1], (unsigned long long) steps);
+	}
+	if (vdp1GlOn() && VDP2REND_Compose()) {
+		printf("GPU mixed %d of %d frames\n", gpuMixed, frames);
 	}
 	if (vdp1GlOn()) {
 		gpuCompare(getenv("SATRUN_GPUSHOT") ? getenv("SATRUN_GPUSHOT") : "gpu");

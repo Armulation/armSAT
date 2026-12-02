@@ -62,4 +62,9 @@ struct Vdp2Compose;
 // mixed on the CPU were drawn there first (vdp1GlShow) and are kept.
 bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuffer, bool bottomLeft, bool over);
 
+// For tests: a frame buffer of its own, w x h, to mix into (kept until the size changes), and its
+// pixels read back as 0xRRGGBB words, the top row first (when it was drawn into with bottomLeft false).
+unsigned vdp1GlTarget(int w, int h);
+void vdp1GlReadTarget(int w, int h, uint32_t* pixels, int pitch);
+
 #endif

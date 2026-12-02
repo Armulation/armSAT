@@ -66,7 +66,6 @@ static struct {
 	GLint (*GetUniformLocation)(GLuint, const char*);
 	void (*Uniform1i)(GLint, GLint);
 	void (*Uniform1f)(GLint, float);
-	void (*Uniform4i)(GLint, GLint, GLint, GLint, GLint);
 	void (*Uniform2f)(GLint, float, float);
 	void (*GenVertexArrays)(GLsizei, GLuint*);
 	void (*DeleteVertexArrays)(GLsizei, const GLuint*);
@@ -234,6 +233,7 @@ static struct {
 	GLuint program, vao, vbo, texA, texB, texPal, texMix;
 	GLint uA, uB, uPal, uSpr, uMix, uScale, uSize, uFlip;
 	float* verts;
+	bool failed;  // its shader didn't compile: not tried again
 } C;
 
 // The finished picture into a frame buffer (the frontend's): its own texture and program.
@@ -330,7 +330,7 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 	      LOAD(CreateShader) && LOAD(ShaderSource) && LOAD(CompileShader) && LOAD(GetShaderiv) && LOAD(GetShaderInfoLog) &&
 	      LOAD(DeleteShader) && LOAD(CreateProgram) && LOAD(AttachShader) && LOAD(LinkProgram) && LOAD(GetProgramiv) &&
 	      LOAD(GetProgramInfoLog) && LOAD(UseProgram) && LOAD(DeleteProgram) && LOAD(GetUniformLocation) && LOAD(Uniform1i) &&
-	      LOAD(Uniform1f) && LOAD(Uniform4i) && LOAD(Uniform2f) && LOAD(GenVertexArrays) && LOAD(DeleteVertexArrays) && LOAD(BindVertexArray) &&
+	      LOAD(Uniform1f) && LOAD(Uniform2f) && LOAD(GenVertexArrays) && LOAD(DeleteVertexArrays) && LOAD(BindVertexArray) &&
 	      LOAD(GenBuffers) && LOAD(DeleteBuffers) && LOAD(BindBuffer) && LOAD(BufferData) && LOAD(VertexAttribPointer) &&
 	      LOAD(EnableVertexAttribArray) && LOAD(DrawArrays) && LOAD(PixelStorei) && LOAD(ReadPixels))) {
 		snprintf(error, errorSize, "a GL function is missing");
@@ -569,15 +569,14 @@ bool vdp1GlLine(int line, int width, uint16_t* rows)
 		// (Only as wide as the picture shows.)
 		flush();
 		gl.BindFramebuffer(GL_FRAMEBUFFER, G.fbo[G.shown]);
+		// (Its rows one after another, as wide as was read.)
 		gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
-		gl.PixelStorei(GL_PACK_ROW_LENGTH, w);
 		gl.ReadPixels(0, 0, width * s, FB_H * s, GL_RGBA, GL_UNSIGNED_BYTE, G.read);
-		gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
 		G.readStale = false;
 		G.readWidth = width;
 	}
 	for (int r = 0; r < s; r++) {
-		const uint8_t* p = G.read + ((size_t) (line & 0xFF) * s + r) * w * 4;
+		const uint8_t* p = G.read + ((size_t) (line & 0xFF) * s + r) * G.readWidth * s * 4;
 		uint16_t* to = rows + (size_t) r * w;
 		int i = 0;
 #if defined(__aarch64__)
@@ -802,7 +801,14 @@ static const char* const composeVertexText =
 	"uniform vec2 uSize;\n"
 	"uniform float uFlip;\n"
 	"out vec2 vPix;\n"
-	"flat out vec4 p0, p1, p2, p3, p4, p5, p6, p7;\n"
+	"flat out vec4 p0;\n"
+	"flat out vec4 p1;\n"
+	"flat out vec4 p2;\n"
+	"flat out vec4 p3;\n"
+	"flat out vec4 p4;\n"
+	"flat out vec4 p5;\n"
+	"flat out vec4 p6;\n"
+	"flat out vec4 p7;\n"
 	"void main() {\n"
 	"	vPix = aPos;\n"
 	"	p0 = a0; p1 = a1; p2 = a2; p3 = a3; p4 = a4; p5 = a5; p6 = a6; p7 = a7;\n"
@@ -821,7 +827,14 @@ static const char* const composeFragmentText =
 	"uniform sampler2D uMix;\n"
 	"uniform int uScale;\n"
 	"in vec2 vPix;\n"
-	"flat in vec4 p0, p1, p2, p3, p4, p5, p6, p7;\n"
+	"flat in vec4 p0;\n"
+	"flat in vec4 p1;\n"
+	"flat in vec4 p2;\n"
+	"flat in vec4 p3;\n"
+	"flat in vec4 p4;\n"
+	"flat in vec4 p5;\n"
+	"flat in vec4 p6;\n"
+	"flat in vec4 p7;\n"
 	"out vec4 o;\n"
 	// The pixels as the mixer has them: flags (the 64-bit pixel's low word) and color.
 	"int fl[8];\n"
@@ -980,11 +993,12 @@ static const char* const composeFragmentText =
 
 bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuffer, bool bottomLeft, bool over)
 {
-	if (!G.on || !c) {
+	if (!G.on || !c || C.failed) {
 		return false;
 	}
 	flush();
 	if (!C.program) {
+		C.failed = true;
 		char error[512] = "";
 		GLuint vs = shader(GL_VERTEX_SHADER, composeVertexText, error, sizeof error);
 		GLuint fs = vs ? shader(GL_FRAGMENT_SHADER, composeFragmentText, error, sizeof error) : 0;
@@ -1007,6 +1021,7 @@ bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuff
 			C.program = 0;
 			return false;
 		}
+		C.failed = false;
 		C.uA = gl.GetUniformLocation(C.program, "uA");
 		C.uB = gl.GetUniformLocation(C.program, "uB");
 		C.uPal = gl.GetUniformLocation(C.program, "uPal");
@@ -1106,4 +1121,41 @@ bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuff
 		gl.BindTexture(GL_TEXTURE_2D, 0);
 	}
 	return true;
+}
+
+static struct {
+	GLuint tex, fbo;
+	int w, h;
+	uint8_t* rgba;
+} T;
+
+unsigned vdp1GlTarget(int w, int h)
+{
+	if (w != T.w || h != T.h) {
+		if (T.tex) {
+			gl.DeleteFramebuffers(1, &T.fbo);
+			gl.DeleteTextures(1, &T.tex);
+		}
+		T.tex = texture(w, h);
+		T.fbo = framebuffer(T.tex);
+		T.w = w;
+		T.h = h;
+		free(T.rgba);
+		T.rgba = malloc((size_t) w * h * 4);
+	}
+	return T.fbo;
+}
+
+void vdp1GlReadTarget(int w, int h, uint32_t* pixels, int pitch)
+{
+	gl.BindFramebuffer(GL_FRAMEBUFFER, T.fbo);
+	gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+	gl.ReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, T.rgba);
+	for (int y = 0; y < h; y++) {
+		const uint8_t* p = T.rgba + (size_t) y * w * 4;
+		uint32_t* to = pixels + (size_t) y * pitch;
+		for (int x = 0; x < w; x++) {
+			to[x] = (uint32_t) p[x * 4] << 16 | (uint32_t) p[x * 4 + 1] << 8 | p[x * 4 + 2];
+		}
+	}
 }

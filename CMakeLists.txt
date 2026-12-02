@@ -53,20 +53,43 @@ set_target_properties(armsat PROPERTIES C_VISIBILITY_PRESET hidden)
 set_source_files_properties(src/cdb.c PROPERTIES COMPILE_OPTIONS "-Wno-implicit-fallthrough;-Wno-type-limits;-Wno-sign-compare")
 set_source_files_properties(src/smpc.c src/vdp1.c PROPERTIES COMPILE_OPTIONS -Wno-implicit-fallthrough)
 
+# Vulkan: the GL renderer's GL done with Vulkan (Armulators' vkgl), its shaders compiled by glslang,
+# built in from deps/glslang. Needs the armulators submodule.
+option(ARMSAT_VULKAN "Build the Vulkan renderer" ON)
+if(ARMSAT_VULKAN AND EXISTS ${CMAKE_SOURCE_DIR}/armulators/vkgl/vkgl.c AND EXISTS ${CMAKE_SOURCE_DIR}/deps/glslang/glslang/MachineIndependent/ShaderLang.cpp)
+	enable_language(CXX)
+	set(GLSLANG_DIR ${CMAKE_SOURCE_DIR}/deps/glslang)
+	include(armulators/vkgl/glslang.cmake)
+	target_sources(armsat PRIVATE armulators/vkgl/vkgl.c)
+	set_source_files_properties(armulators/vkgl/vkgl.c PROPERTIES COMPILE_DEFINITIONS VKGL_NAME="armSAT")
+	target_include_directories(armsat PUBLIC armulators/vkgl deps/vulkan/include)
+	target_compile_definitions(armsat PUBLIC ARMSAT_VULKAN)
+	target_link_libraries(armsat PUBLIC glslang)
+	set(ARMSAT_LINKER_LANGUAGE CXX)
+else()
+	set(ARMSAT_LINKER_LANGUAGE C)
+endif()
+
 add_executable(satrun tests/satrun.c)
+set_target_properties(satrun PROPERTIES LINKER_LANGUAGE ${ARMSAT_LINKER_LANGUAGE})
 target_link_libraries(satrun armsat)
 
 add_library(armsat_libretro SHARED libretro/libretro.c libretro/options.c)
 target_include_directories(armsat_libretro PRIVATE libretro)
 target_link_libraries(armsat_libretro armsat)
-set_target_properties(armsat_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+set_target_properties(armsat_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE ${ARMSAT_LINKER_LANGUAGE})
 
 # armsat, the standalone app: Armulators' (armulators/app, the only part that needs the submodule)
 # with the core linked in, named by app.cmake
 option(ARMSAT_APP "Build armsat, the standalone SDL2 app" OFF)
 if(ARMSAT_APP)
 	add_subdirectory(armulators)
+	set(APP_VULKAN_ARGS)
+	if(ARMSAT_LINKER_LANGUAGE STREQUAL "CXX")
+		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/vulkan/include)
+	endif()
 	armulators_app(armsat-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
-		LIBS armsat armulators-libretro)
+		LIBS armsat armulators-libretro ${APP_VULKAN_ARGS})
+	set_target_properties(armsat-app PROPERTIES LINKER_LANGUAGE ${ARMSAT_LINKER_LANGUAGE})
 endif()

@@ -10,7 +10,7 @@ set(APP_JAVA_CLASS Armsat)
 set(APP_VERSION 0.1)
 set(APP_BUILD_OPTION ARMSAT_APP)
 set(APP_BUILD_TARGET armsat-app)
-set(APP_BUILD_ARGS)
+set(APP_BUILD_ARGS -DARMSAT_VULKAN=ON)
 # For the desktop: what it is, and the files it opens.
 set(APP_COMMENT "Sega Saturn emulator")
 set(APP_MIME application/x-cue application/x-chd application/zip)
