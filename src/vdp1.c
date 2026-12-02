@@ -769,6 +769,9 @@ static INLINE bool SPDOpaque(const uint16_t mode)
 
 // ---- The GPU's copy of the drawing (vdp1_gl.c), for the frame buffer modes it has
 
+// When each 4 KiB of VRAM was last written (a count of the writes), for the textures the GPU keeps.
+static uint32_t VramWritten[128], VramWrites;
+
 static INLINE bool GpuDraws(void)
 {
 	return vdp1GlOn() && !(TVMR & (TVMR_8BPP | TVMR_ROTATE)) && !(FBCR & FBCR_DIE);
@@ -841,9 +844,35 @@ static void GpuSprite(const uint16_t* cmd_data, const struct line_vertex* p, con
 	const unsigned cm = (mode >> 3) & 0x7;
 	const bool ECD = mode & 0x80, SPD = mode & 0x40;
 	const TexFetchFn tffn = TexFetchTab[(mode >> 3) & 0x1F];
-	for (uint32_t r = 0; r < h; r++) {
+	const uint32_t stride = w >> spr_w_shift_tab[cm];
+	// What its words depend on, as the key it's kept under: where it is, its size and mode, the side
+	// its lines start from, its colors, and the last write to the VRAM it takes up.
+	uint64_t key = 0xCBF29CE484222325ull;
+#define KEY(v) key = (key ^ (uint64_t) (v)) * 0x100000001B3ull
+	KEY(tex_base);
+	KEY(w | (h << 16));
+	KEY(((mode >> 3) & 0x1F) | ((dir & 1) << 8));
+	if (cm == 1) {
+		for (unsigned i = 0; i < 16; i++) {
+			KEY(LineData.CLUT[i]);
+		}
+	} else if (cm < 5) {
+		KEY(LineData.cb_or);
+	}
+	{
+		uint32_t last = cm >= 6 ? VramWritten[0] : 0;
+		const uint32_t first = tex_base & 0x3FFFF, end = first + stride * h;
+		for (uint32_t page = first >> 11; page <= ((end - 1) >> 11); page++) {
+			last = MAX(last, VramWritten[page & 0x7F]);
+		}
+		KEY(last);
+	}
+#undef KEY
+	key |= 1;
+	const bool kept = vdp1GlTextureKept(key);
+	for (uint32_t r = 0; r < h && !kept; r++) {
 		bool ended = false;
-		LineData.tex_base = tex_base + r * (w >> spr_w_shift_tab[cm]);
+		LineData.tex_base = tex_base + r * stride;
 		LineData.ec_count = 2;
 		for (uint32_t k = 0; k < w; k++) {
 			const uint32_t x = (dir & 1) ? (w - 1 - k) : k;
@@ -866,7 +895,8 @@ static void GpuSprite(const uint16_t* cmd_data, const struct line_vertex* p, con
 		q.y[i] = p[i].y;
 		q.gouraud[i] = p[i].g;
 	}
-	q.texels = texels;
+	q.textureKey = key;
+	q.texels = kept ? NULL : texels;
 	q.w = w;
 	q.h = h;
 	q.flipH = dir & 1;
@@ -1251,6 +1281,7 @@ void VDP1_Reset(bool powering_up)
 				val = 0xAAAA;
 			}
 			VRAM[i] = val;
+			VramWritten[(i >> 11) & 0x7F] = ++VramWrites;
 		}
 		for (unsigned fb = 0; fb < 2; fb++) {
 			for (unsigned i = 0; i < 0x20000; i++) {
@@ -1423,6 +1454,11 @@ static uint16_t GpuEraseWord;
 // is loaded.
 void VDP1_GpuSync(void)
 {
+	// (The VRAM may be another's now.)
+	++VramWrites;
+	for (unsigned i = 0; i < 128; i++) {
+		VramWritten[i] = VramWrites;
+	}
 	if (vdp1GlOn()) {
 		vdp1GlUpload(0, FB[0]);
 		vdp1GlUpload(1, FB[1]);
@@ -1506,6 +1542,7 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 				// Swap the frame buffers
 				if ((ss_horrible_hacks & HORRIBLEHACK_VDP1VRAM5000FIX) && DrawingActive && VRAM[0] == 0x5000 && VRAM[1] == 0x0000) {
 					VRAM[0] = 0x8000;
+					VramWritten[0] = ++VramWrites;
 				}
 				if (DrawingActive) {
 					SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Drawing aborted by framebuffer swap.\n");
@@ -1725,6 +1762,7 @@ void VDP1_Write8_DB(uint32_t A, uint16_t DB)
 	A &= 0x1FFFFF;
 	if (A < 0x80000) {
 		ne16_wbo_be8(VRAM, A, DB >> (((A & 1) ^ 1) << 3));
+		VramWritten[A >> 12] = ++VramWrites;
 		return;
 	}
 	if (A < 0x100000) {
@@ -1740,6 +1778,7 @@ void VDP1_Write16_DB(uint32_t A, uint16_t DB)
 	A &= 0x1FFFFE;
 	if (A < 0x80000) {
 		VRAM[A >> 1] = DB;
+		VramWritten[A >> 12] = ++VramWrites;
 		return;
 	}
 	if (A < 0x100000) {

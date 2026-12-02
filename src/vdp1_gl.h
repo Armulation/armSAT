@@ -23,8 +23,9 @@ struct Vdp1GlQuad {
 	uint16_t color;          // an untextured one's word
 	uint16_t gouraud[4];     // the table's words when mode has gouraud
 	bool line;               // corners A and B only: a line
-	// A sprite's texture, w x h words with 0x10000 set where transparent, in drawing order (NULL:
-	// untextured), and which way it lies.
+	// A sprite's texture (w and h 0: untextured): the key it's kept under (vdp1GlTextureKept), its
+	// w x h words with 0x10000 set where transparent when it isn't kept yet, and which way it lies.
+	uint64_t textureKey;
 	const uint32_t* texels;
 	int w, h;
 	bool flipH, flipV;
@@ -38,6 +39,8 @@ bool vdp1GlOn(void);
 int vdp1GlScale(void);
 // The frame buffers as the software has them (at the start, and after a state is loaded).
 void vdp1GlUpload(int which, const uint16_t* fb);
+// Whether a texture is kept under the key (so its words needn't be made again).
+bool vdp1GlTextureKept(uint64_t key);
 // Into frame buffer `which`.
 void vdp1GlDraw(int which, const struct Vdp1GlQuad* q);
 void vdp1GlErase(int which, int x0, int y0, int x1, int y1, uint16_t word);

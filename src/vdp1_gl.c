@@ -77,7 +77,7 @@ static struct {
 	void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
 } gl;
 
-enum { FB_W = 512, FB_H = 256, ATLAS = 1024, GRID_MOST = 16, VERTS_MOST = 24576 };
+enum { FB_W = 512, FB_H = 256, ATLAS_W = 2048, ATLAS_H = 1024, GRID_MOST = 16, VERTS_MOST = 24576, KEPT = 4096 };
 // The fragment shader's uFlags.
 enum { F_TEXTURED = 1, F_MESH = 2, F_GOURAUD = 4, F_HALF_FG = 8, F_HALF_BG = 16, F_MSB_ON = 32, F_CLIP_IN = 64, F_CLIP_OUT = 128 };
 
@@ -89,8 +89,15 @@ static struct {
 	// The commands not drawn yet: their vertices, and their textures in the atlas (filled in rows).
 	float* verts;
 	int nverts, batchWhich;
+	// The sprites' textures, kept in the atlas (filled in rows) until it's full: where each is, by its
+	// key, and the atlas's rows not on the GPU yet.
 	uint8_t* atlas;
-	int atlasX, atlasY, atlasRow;
+	int atlasX, atlasY, atlasRow, dirty0, dirty1;
+	struct Kept {
+		uint64_t key;
+		uint16_t x, y;
+	} kept[KEPT];
+	int keptCount;
 	int shown, readWidth;
 	bool readStale;
 	uint8_t* read;      // the displayed frame buffer as read back (RGBA)
@@ -352,7 +359,7 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 	}
 	G.backTex = texture(w, h);
 	G.backFbo = framebuffer(G.backTex);
-	G.spriteTex = texture(ATLAS, ATLAS);
+	G.spriteTex = texture(ATLAS_W, ATLAS_H);
 	gl.GenVertexArrays(1, &G.vao);
 	gl.GenBuffers(1, &G.vbo);
 	gl.BindVertexArray(G.vao);
@@ -365,7 +372,8 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 	G.read = calloc((size_t) w * h, 4);
 	G.line = calloc((size_t) w * G.scale, sizeof(uint16_t));
 	G.verts = malloc((size_t) VERTS_MOST * VERTEX_FLOATS * sizeof(float));
-	G.atlas = malloc((size_t) ATLAS * ATLAS * 4);
+	G.atlas = malloc((size_t) ATLAS_W * ATLAS_H * 4);
+	G.dirty0 = ATLAS_H;
 	G.readStale = true;
 	G.on = G.read && G.line && G.verts && G.atlas;
 	return G.on;
@@ -419,11 +427,13 @@ static void flush(void)
 		return;
 	}
 	drawState(G.batchWhich);
-	if (G.atlasY + G.atlasRow > 0) {
+	if (G.dirty1 > G.dirty0) {
 		gl.ActiveTexture(GL_TEXTURE0);
 		gl.BindTexture(GL_TEXTURE_2D, G.spriteTex);
 		gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ATLAS, G.atlasY + G.atlasRow, GL_RGBA, GL_UNSIGNED_BYTE, G.atlas);
+		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, G.dirty0, ATLAS_W, G.dirty1 - G.dirty0, GL_RGBA, GL_UNSIGNED_BYTE, G.atlas + (size_t) G.dirty0 * ATLAS_W * 4);
+		G.dirty0 = ATLAS_H;
+		G.dirty1 = 0;
 	}
 	gl.ActiveTexture(GL_TEXTURE0 + 1);
 	gl.BindTexture(GL_TEXTURE_2D, G.backTex);
@@ -439,7 +449,21 @@ static void flush(void)
 	gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr) ((size_t) G.nverts * VERTEX_FLOATS * sizeof(float)), G.verts, GL_STREAM_DRAW);
 	gl.DrawArrays(GL_TRIANGLES, 0, G.nverts);
 	G.nverts = 0;
-	G.atlasX = G.atlasY = G.atlasRow = 0;
+}
+
+static struct Kept* keptFind(uint64_t key)
+{
+	for (unsigned i = (unsigned) (key * 0x9E3779B97F4A7C15ull >> 52);; i = (i + 1) & (KEPT - 1)) {
+		struct Kept* k = &G.kept[i & (KEPT - 1)];
+		if (!k->key || k->key == key) {
+			return k;
+		}
+	}
+}
+
+bool vdp1GlTextureKept(uint64_t key)
+{
+	return G.on && key && keptFind(key)->key == key;
 }
 
 static void drawState(int which)
@@ -555,7 +579,7 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 	const int s = G.scale;
 	const uint16_t mode = q->mode;
 	int flags = 0;
-	if (q->texels) flags |= F_TEXTURED;
+	if (q->w > 0 && q->h > 0) flags |= F_TEXTURED;
 	if (mode & 0x100) flags |= F_MESH;
 	if (mode & 0x8000) {
 		flags |= F_MSB_ON;
@@ -612,53 +636,67 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 	const bool backdrop = flags & (F_HALF_BG | F_MSB_ON);
 	const bool flat = !q->line && q->x[0] == q->x[3] && q->x[1] == q->x[2] && q->y[0] == q->y[1] && q->y[3] == q->y[2];
 	int grid = 1;
-	if (!flat && !q->line && (q->texels || (flags & F_GOURAUD))) {
+	if (!flat && !q->line && ((flags & F_TEXTURED) || (flags & F_GOURAUD))) {
 		const float span = (maxX - minX) > (maxY - minY) ? (maxX - minX) : (maxY - minY);
 		grid = (int) (span / 16.0f) + 2;
 		grid = grid > GRID_MOST ? GRID_MOST : grid;
 	}
-	const int tw = q->texels ? (q->w > ATLAS ? ATLAS : q->w) : 0, th = q->texels ? (q->h > ATLAS ? ATLAS : q->h) : 0;
-	if (q->texels && (tw <= 0 || th <= 0)) {
-		return;
-	}
+	const bool textured = q->w > 0 && q->h > 0;
+	const int tw = textured ? (q->w > 512 ? 512 : q->w) : 0, th = textured ? (q->h > 256 ? 256 : q->h) : 0;
 	// One that reads the frame buffer is drawn alone, after what came before it; else it waits with
-	// the others while there's room for its vertices and its texture.
+	// the others while there's room for its vertices.
 	if (which != G.batchWhich || backdrop || G.nverts + grid * grid * 6 > VERTS_MOST) {
 		flush();
 	}
 	G.batchWhich = which;
-	if (tw) {
-		if (G.atlasX + tw > ATLAS) {
-			G.atlasX = 0;
-			G.atlasY += G.atlasRow;
-			G.atlasRow = 0;
-		}
-		if (G.atlasY + th > ATLAS) {
-			flush();
-		}
-	}
 
-	// The texture into the atlas: u across A to B, v down A to D.
+	// Its texture's place in the atlas: where it's kept, or a new place (the atlas started again when
+	// it or the list is full, once what uses it is drawn). u across A to B, v down A to D.
 	float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
-	if (tw) {
-		for (int y = 0; y < th; y++) {
-			const uint32_t* src = q->texels + (size_t) y * q->w;
-			uint8_t* dst = G.atlas + ((size_t) (G.atlasY + y) * ATLAS + G.atlasX) * 4;
-			for (int x = 0; x < tw; x++) {
-				dst[x * 4] = src[x] & 0xFF;
-				dst[x * 4 + 1] = (src[x] >> 8) & 0xFF;
-				dst[x * 4 + 2] = 0;
-				dst[x * 4 + 3] = (src[x] & 0x10000) ? 0 : 255;
+	if (textured) {
+		const uint64_t key = q->textureKey ? q->textureKey : 1;
+		struct Kept* k = keptFind(key);
+		if (k->key != key) {
+			if (!q->texels) {
+				return;
 			}
+			if (G.atlasX + tw > ATLAS_W) {
+				G.atlasX = 0;
+				G.atlasY += G.atlasRow;
+				G.atlasRow = 0;
+			}
+			if (G.atlasY + th > ATLAS_H || G.keptCount >= KEPT * 3 / 4) {
+				flush();
+				memset(G.kept, 0, sizeof G.kept);
+				G.keptCount = 0;
+				G.atlasX = G.atlasY = G.atlasRow = 0;
+				k = keptFind(key);
+			}
+			for (int y = 0; y < th; y++) {
+				const uint32_t* src = q->texels + (size_t) y * q->w;
+				uint8_t* dst = G.atlas + ((size_t) (G.atlasY + y) * ATLAS_W + G.atlasX) * 4;
+				for (int x = 0; x < tw; x++) {
+					dst[x * 4] = src[x] & 0xFF;
+					dst[x * 4 + 1] = (src[x] >> 8) & 0xFF;
+					dst[x * 4 + 2] = 0;
+					dst[x * 4 + 3] = (src[x] & 0x10000) ? 0 : 255;
+				}
+			}
+			k->key = key;
+			k->x = G.atlasX;
+			k->y = G.atlasY;
+			G.keptCount++;
+			G.dirty0 = G.atlasY < G.dirty0 ? G.atlasY : G.dirty0;
+			G.dirty1 = G.atlasY + th > G.dirty1 ? G.atlasY + th : G.dirty1;
+			G.atlasX += tw;
+			G.atlasRow = th > G.atlasRow ? th : G.atlasRow;
 		}
 		// (Just short of its far edges, so a texel of its neighbour's is never fetched.)
-		const float ax = (float) G.atlasX, ay = (float) G.atlasY, fw = (float) tw - 0.01f, fh = (float) th - 0.01f;
+		const float ax = (float) k->x, ay = (float) k->y, fw = (float) tw - 0.01f, fh = (float) th - 0.01f;
 		u0 = ax + (q->flipH ? fw : 0);
 		u1 = ax + (q->flipH ? 0 : fw);
 		v0 = ay + (q->flipV ? fh : 0);
 		v1 = ay + (q->flipV ? 0 : fh);
-		G.atlasX += tw;
-		G.atlasRow = th > G.atlasRow ? th : G.atlasRow;
 	}
 
 	if (backdrop) {
