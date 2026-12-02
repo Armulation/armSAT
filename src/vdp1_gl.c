@@ -77,7 +77,7 @@ static struct {
 	void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
 } gl;
 
-enum { FB_W = 512, FB_H = 256, TEX_W = 512, TEX_H = 256, GRID_MOST = 16 };
+enum { FB_W = 512, FB_H = 256, ATLAS = 1024, GRID_MOST = 16, VERTS_MOST = 24576 };
 // The fragment shader's uFlags.
 enum { F_TEXTURED = 1, F_MESH = 2, F_GOURAUD = 4, F_HALF_FG = 8, F_HALF_BG = 16, F_MSB_ON = 32, F_CLIP_IN = 64, F_CLIP_OUT = 128 };
 
@@ -85,24 +85,39 @@ static struct {
 	bool on;
 	int scale;
 	GLuint fbTex[2], fbo[2], backTex, backFbo, spriteTex, program, vao, vbo;
-	GLint uFlags, uColor, uScale, uClip, uTex, uBack;
+	GLint uScale, uTex, uBack;
+	// The commands not drawn yet: their vertices, and their textures in the atlas (filled in rows).
+	float* verts;
+	int nverts, batchWhich;
+	uint8_t* atlas;
+	int atlasX, atlasY, atlasRow;
 	int shown;
 	bool readStale;
 	uint8_t* read;      // the displayed frame buffer as read back (RGBA)
 	uint16_t* line;     // a line's words for vdp1GlLine
-	uint8_t* spriteRgba;
 } G = { .shown = 1 };
+
+// A vertex: its place in the frame buffer, its texel in the atlas, its shading, then what its command
+// draws with (the same at each of its vertices): the flags, an untextured one's word, the system clip's
+// far corner and the user clip.
+enum { VERTEX_FLOATS = 15 };
 
 static const char* const vertexText =
 	"#version 300 es\n"
 	"layout(location = 0) in vec2 aPos;\n"
 	"layout(location = 1) in vec2 aUv;\n"
 	"layout(location = 2) in vec3 aG;\n"
+	"layout(location = 3) in vec4 aMode;\n"
+	"layout(location = 4) in vec4 aClip;\n"
 	"out vec2 vUv;\n"
 	"out vec3 vG;\n"
+	"flat out ivec4 vMode;\n"
+	"flat out ivec4 vClip;\n"
 	"void main() {\n"
 	"	vUv = aUv;\n"
 	"	vG = aG;\n"
+	"	vMode = ivec4(aMode);\n"
+	"	vClip = ivec4(aClip);\n"
 	"	gl_Position = vec4(aPos.x / 256.0 - 1.0, aPos.y / 128.0 - 1.0, 0.0, 1.0);\n"
 	"}\n";
 
@@ -113,12 +128,11 @@ static const char* const fragmentText =
 	"precision highp int;\n"
 	"uniform sampler2D uTex;\n"
 	"uniform sampler2D uBack;\n"
-	"uniform int uFlags;\n"
-	"uniform int uColor;\n"
 	"uniform float uScale;\n"
-	"uniform ivec4 uClip;\n"
 	"in vec2 vUv;\n"
 	"in vec3 vG;\n"
+	"flat in ivec4 vMode;\n"
+	"flat in ivec4 vClip;\n"
 	"out vec4 o;\n"
 	"int word(vec4 c) { return int(c.r * 255.0 + 0.5) | (int(c.g * 255.0 + 0.5) << 8); }\n"
 	"int gouraud(int pix) {\n"
@@ -127,20 +141,22 @@ static const char* const fragmentText =
 	"	return (pix & 0x8000) | c.r | (c.g << 5) | (c.b << 10);\n"
 	"}\n"
 	"void main() {\n"
+	"	int flags = vMode.x;\n"
 	"	ivec2 n = ivec2(floor(gl_FragCoord.xy / uScale));\n"
-	"	bool inside = n.x >= uClip.x && n.x <= uClip.z && n.y >= uClip.y && n.y <= uClip.w;\n"
-	"	if (((uFlags & 64) != 0 && !inside) || ((uFlags & 128) != 0 && inside)) discard;\n"
-	"	if ((uFlags & 2) != 0 && ((n.x ^ n.y) & 1) != 0) discard;\n"
-	"	int pix = uColor;\n"
-	"	if ((uFlags & 1) != 0) {\n"
+	"	if (n.x > vMode.z || n.y > vMode.w) discard;\n"
+	"	bool inside = n.x >= vClip.x && n.x <= vClip.z && n.y >= vClip.y && n.y <= vClip.w;\n"
+	"	if (((flags & 64) != 0 && !inside) || ((flags & 128) != 0 && inside)) discard;\n"
+	"	if ((flags & 2) != 0 && ((n.x ^ n.y) & 1) != 0) discard;\n"
+	"	int pix = vMode.y;\n"
+	"	if ((flags & 1) != 0) {\n"
 	"		vec4 t = texelFetch(uTex, ivec2(floor(vUv)), 0);\n"
 	"		if (t.a < 0.5) discard;\n"
 	"		pix = word(t);\n"
 	"	}\n"
-	"	bool gour = (uFlags & 4) != 0, halfFg = (uFlags & 8) != 0;\n"
-	"	if ((uFlags & 48) != 0) {\n"
+	"	bool gour = (flags & 4) != 0, halfFg = (flags & 8) != 0;\n"
+	"	if ((flags & 48) != 0) {\n"
 	"		int bg = word(texelFetch(uBack, ivec2(gl_FragCoord.xy), 0));\n"
-	"		if ((uFlags & 32) != 0) {\n"
+	"		if ((flags & 32) != 0) {\n"
 	"			pix = bg | 0x8000;\n"
 	"		} else if ((bg & 0x8000) != 0) {\n"
 	"			if (halfFg) {\n"
@@ -321,10 +337,7 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 		snprintf(error, errorSize, "the program didn't link");
 		return false;
 	}
-	G.uFlags = gl.GetUniformLocation(G.program, "uFlags");
-	G.uColor = gl.GetUniformLocation(G.program, "uColor");
 	G.uScale = gl.GetUniformLocation(G.program, "uScale");
-	G.uClip = gl.GetUniformLocation(G.program, "uClip");
 	G.uTex = gl.GetUniformLocation(G.program, "uTex");
 	G.uBack = gl.GetUniformLocation(G.program, "uBack");
 	for (int i = 0; i < 2; i++) {
@@ -339,22 +352,22 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 	}
 	G.backTex = texture(w, h);
 	G.backFbo = framebuffer(G.backTex);
-	G.spriteTex = texture(TEX_W, TEX_H);
+	G.spriteTex = texture(ATLAS, ATLAS);
 	gl.GenVertexArrays(1, &G.vao);
 	gl.GenBuffers(1, &G.vbo);
 	gl.BindVertexArray(G.vao);
 	gl.BindBuffer(GL_ARRAY_BUFFER, G.vbo);
-	gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*) 0);
-	gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*) (2 * sizeof(float)));
-	gl.VertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*) (4 * sizeof(float)));
-	gl.EnableVertexAttribArray(0);
-	gl.EnableVertexAttribArray(1);
-	gl.EnableVertexAttribArray(2);
+	static const int sizes[5] = { 2, 2, 3, 4, 4 };
+	for (int a = 0, at = 0; a < 5; at += sizes[a++]) {
+		gl.VertexAttribPointer(a, sizes[a], GL_FLOAT, GL_FALSE, VERTEX_FLOATS * sizeof(float), (void*) (at * sizeof(float)));
+		gl.EnableVertexAttribArray(a);
+	}
 	G.read = calloc((size_t) w * h, 4);
 	G.line = calloc((size_t) w * G.scale, sizeof(uint16_t));
-	G.spriteRgba = malloc(TEX_W * TEX_H * 4);
+	G.verts = malloc((size_t) VERTS_MOST * VERTEX_FLOATS * sizeof(float));
+	G.atlas = malloc((size_t) ATLAS * ATLAS * 4);
 	G.readStale = true;
-	G.on = G.read && G.line && G.spriteRgba;
+	G.on = G.read && G.line && G.verts && G.atlas;
 	return G.on;
 }
 
@@ -381,7 +394,8 @@ void vdp1GlShutdown(void)
 	memset(&P, 0, sizeof P);
 	free(G.read);
 	free(G.line);
-	free(G.spriteRgba);
+	free(G.verts);
+	free(G.atlas);
 	memset(&G, 0, sizeof G);
 	G.shown = 1;
 }
@@ -394,6 +408,38 @@ bool vdp1GlOn(void)
 int vdp1GlScale(void)
 {
 	return G.scale;
+}
+
+static void drawState(int which);
+
+// The waiting commands drawn, in their order, in one go.
+static void flush(void)
+{
+	if (!G.nverts) {
+		return;
+	}
+	drawState(G.batchWhich);
+	if (G.atlasY + G.atlasRow > 0) {
+		gl.ActiveTexture(GL_TEXTURE0);
+		gl.BindTexture(GL_TEXTURE_2D, G.spriteTex);
+		gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ATLAS, G.atlasY + G.atlasRow, GL_RGBA, GL_UNSIGNED_BYTE, G.atlas);
+	}
+	gl.ActiveTexture(GL_TEXTURE0 + 1);
+	gl.BindTexture(GL_TEXTURE_2D, G.backTex);
+	gl.ActiveTexture(GL_TEXTURE0);
+	gl.BindTexture(GL_TEXTURE_2D, G.spriteTex);
+	gl.Disable(GL_SCISSOR_TEST);
+	gl.UseProgram(G.program);
+	gl.Uniform1f(G.uScale, (float) G.scale);
+	gl.Uniform1i(G.uTex, 0);
+	gl.Uniform1i(G.uBack, 1);
+	gl.BindVertexArray(G.vao);
+	gl.BindBuffer(GL_ARRAY_BUFFER, G.vbo);
+	gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr) ((size_t) G.nverts * VERTEX_FLOATS * sizeof(float)), G.verts, GL_STREAM_DRAW);
+	gl.DrawArrays(GL_TRIANGLES, 0, G.nverts);
+	G.nverts = 0;
+	G.atlasX = G.atlasY = G.atlasRow = 0;
 }
 
 static void drawState(int which)
@@ -412,7 +458,8 @@ void vdp1GlUpload(int which, const uint16_t* fb)
 	if (!G.on) {
 		return;
 	}
-	// Through the sprite texture's buffer, a line at a time, each pixel a square of the scale.
+	flush();
+	// A line at a time, each pixel a square of the scale.
 	const int s = G.scale;
 	uint8_t* row = malloc((size_t) FB_W * s * s * 4);
 	gl.BindTexture(GL_TEXTURE_2D, G.fbTex[which]);
@@ -442,6 +489,7 @@ void vdp1GlErase(int which, int x0, int y0, int x1, int y1, uint16_t word)
 	if (!G.on || x1 <= x0 || y1 < y0) {
 		return;
 	}
+	flush();
 	drawState(which);
 	const int s = G.scale;
 	x1 = x1 > FB_W ? FB_W : x1;
@@ -471,6 +519,7 @@ const uint16_t* vdp1GlLine(int line)
 	}
 	const int s = G.scale, w = FB_W * s;
 	if (G.readStale) {
+		flush();
 		gl.BindFramebuffer(GL_FRAMEBUFFER, G.fbo[G.shown]);
 		gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
 		gl.ReadPixels(0, 0, w, FB_H * s, GL_RGBA, GL_UNSIGNED_BYTE, G.read);
@@ -552,52 +601,7 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 		return;
 	}
 
-	// The texture: u across A to B, v down A to D.
-	float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
-	if (q->texels) {
-		const int w = q->w > TEX_W ? TEX_W : q->w, h = q->h > TEX_H ? TEX_H : q->h;
-		if (w <= 0 || h <= 0) {
-			return;
-		}
-		for (int y = 0; y < h; y++) {
-			const uint32_t* src = q->texels + (size_t) y * q->w;
-			uint8_t* dst = G.spriteRgba + (size_t) y * w * 4;
-			for (int x = 0; x < w; x++) {
-				dst[x * 4] = src[x] & 0xFF;
-				dst[x * 4 + 1] = (src[x] >> 8) & 0xFF;
-				dst[x * 4 + 2] = 0;
-				dst[x * 4 + 3] = (src[x] & 0x10000) ? 0 : 255;
-			}
-		}
-		gl.ActiveTexture(GL_TEXTURE0);
-		gl.BindTexture(GL_TEXTURE_2D, G.spriteTex);
-		gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, G.spriteRgba);
-		u0 = q->flipH ? (float) w : 0;
-		u1 = q->flipH ? 0 : (float) w;
-		v0 = q->flipV ? (float) h : 0;
-		v1 = q->flipV ? 0 : (float) h;
-	}
-
-	drawState(which);
-	if (flags & (F_HALF_BG | F_MSB_ON)) {
-		// What's under it, for the modes that read the frame buffer.
-		int bx0 = (int) floorf(minX) * s, by0 = (int) floorf(minY) * s, bx1 = (int) ceilf(maxX) * s, by1 = (int) ceilf(maxY) * s;
-		bx0 = bx0 < 0 ? 0 : bx0;
-		by0 = by0 < 0 ? 0 : by0;
-		bx1 = bx1 > FB_W * s ? FB_W * s : bx1;
-		by1 = by1 > FB_H * s ? FB_H * s : by1;
-		gl.BindFramebuffer(GL_READ_FRAMEBUFFER, G.fbo[which]);
-		gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, G.backFbo);
-		gl.BlitFramebuffer(bx0, by0, bx1, by1, bx0, by0, bx1, by1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-		gl.BindFramebuffer(GL_FRAMEBUFFER, G.fbo[which]);
-		gl.ActiveTexture(GL_TEXTURE0 + 1);
-		gl.BindTexture(GL_TEXTURE_2D, G.backTex);
-		gl.ActiveTexture(GL_TEXTURE0);
-	}
-
-	// A grid over the quad, its corners' positions, texture and shading spread evenly as the VDP1's
-	// lines from edge to edge spread them (two triangles would bend a distorted sprite's texture).
+	const bool backdrop = flags & (F_HALF_BG | F_MSB_ON);
 	const bool flat = !q->line && q->x[0] == q->x[3] && q->x[1] == q->x[2] && q->y[0] == q->y[1] && q->y[3] == q->y[2];
 	int grid = 1;
 	if (!flat && !q->line && (q->texels || (flags & F_GOURAUD))) {
@@ -605,7 +609,65 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 		grid = (int) (span / 16.0f) + 2;
 		grid = grid > GRID_MOST ? GRID_MOST : grid;
 	}
-	static float verts[GRID_MOST * GRID_MOST * 6 * 7];
+	const int tw = q->texels ? (q->w > ATLAS ? ATLAS : q->w) : 0, th = q->texels ? (q->h > ATLAS ? ATLAS : q->h) : 0;
+	if (q->texels && (tw <= 0 || th <= 0)) {
+		return;
+	}
+	// One that reads the frame buffer is drawn alone, after what came before it; else it waits with
+	// the others while there's room for its vertices and its texture.
+	if (which != G.batchWhich || backdrop || G.nverts + grid * grid * 6 > VERTS_MOST) {
+		flush();
+	}
+	G.batchWhich = which;
+	if (tw) {
+		if (G.atlasX + tw > ATLAS) {
+			G.atlasX = 0;
+			G.atlasY += G.atlasRow;
+			G.atlasRow = 0;
+		}
+		if (G.atlasY + th > ATLAS) {
+			flush();
+		}
+	}
+
+	// The texture into the atlas: u across A to B, v down A to D.
+	float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+	if (tw) {
+		for (int y = 0; y < th; y++) {
+			const uint32_t* src = q->texels + (size_t) y * q->w;
+			uint8_t* dst = G.atlas + ((size_t) (G.atlasY + y) * ATLAS + G.atlasX) * 4;
+			for (int x = 0; x < tw; x++) {
+				dst[x * 4] = src[x] & 0xFF;
+				dst[x * 4 + 1] = (src[x] >> 8) & 0xFF;
+				dst[x * 4 + 2] = 0;
+				dst[x * 4 + 3] = (src[x] & 0x10000) ? 0 : 255;
+			}
+		}
+		// (Just short of its far edges, so a texel of its neighbour's is never fetched.)
+		const float ax = (float) G.atlasX, ay = (float) G.atlasY, fw = (float) tw - 0.01f, fh = (float) th - 0.01f;
+		u0 = ax + (q->flipH ? fw : 0);
+		u1 = ax + (q->flipH ? 0 : fw);
+		v0 = ay + (q->flipV ? fh : 0);
+		v1 = ay + (q->flipV ? 0 : fh);
+		G.atlasX += tw;
+		G.atlasRow = th > G.atlasRow ? th : G.atlasRow;
+	}
+
+	if (backdrop) {
+		// What's under it, for the modes that read the frame buffer.
+		int bx0 = (int) floorf(minX) * s, by0 = (int) floorf(minY) * s, bx1 = (int) ceilf(maxX) * s, by1 = (int) ceilf(maxY) * s;
+		bx0 = bx0 < 0 ? 0 : bx0;
+		by0 = by0 < 0 ? 0 : by0;
+		bx1 = bx1 > FB_W * s ? FB_W * s : bx1;
+		by1 = by1 > FB_H * s ? FB_H * s : by1;
+		gl.Disable(GL_SCISSOR_TEST);
+		gl.BindFramebuffer(GL_READ_FRAMEBUFFER, G.fbo[which]);
+		gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, G.backFbo);
+		gl.BlitFramebuffer(bx0, by0, bx1, by1, bx0, by0, bx1, by1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	}
+
+	// A grid over the quad, its corners' positions, texture and shading spread evenly as the VDP1's
+	// lines from edge to edge spread them (two triangles would bend a distorted sprite's texture).
 	float gr[4][3] = { { 16, 16, 16 }, { 16, 16, 16 }, { 16, 16, 16 }, { 16, 16, 16 } };
 	if (flags & F_GOURAUD) {
 		for (int i = 0; i < 4; i++) {
@@ -615,7 +677,6 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 			gr[i][2] = (g >> 10) & 31;
 		}
 	}
-	int n = 0;
 	for (int j = 0; j < grid; j++) {
 		for (int i = 0; i < grid; i++) {
 			static const int corner[6][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, { 0, 1 } };
@@ -623,7 +684,7 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 				const float a = (float) (i + corner[k][0]) / grid, b = (float) (j + corner[k][1]) / grid;
 				// A (0,0), B (1,0), C (1,1), D (0,1).
 				const float wa = (1 - a) * (1 - b), wb = a * (1 - b), wc = a * b, wd = (1 - a) * b;
-				float* v = verts + n++ * 7;
+				float* v = G.verts + (size_t) G.nverts++ * VERTEX_FLOATS;
 				v[0] = wa * px[0] + wb * px[1] + wc * px[2] + wd * px[3];
 				v[1] = wa * py[0] + wb * py[1] + wc * py[2] + wd * py[3];
 				v[2] = u0 + (u1 - u0) * a;
@@ -631,22 +692,18 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 				for (int c = 0; c < 3; c++) {
 					v[4 + c] = wa * gr[0][c] + wb * gr[1][c] + wc * gr[2][c] + wd * gr[3][c];
 				}
+				v[7] = (float) flags;
+				v[8] = (float) q->color;
+				v[9] = (float) (sx1 - 1);
+				v[10] = (float) (sy1 - 1);
+				v[11] = (float) q->userClip[0];
+				v[12] = (float) q->userClip[1];
+				v[13] = (float) q->userClip[2];
+				v[14] = (float) q->userClip[3];
 			}
 		}
 	}
-
-	gl.Enable(GL_SCISSOR_TEST);
-	gl.Scissor(0, 0, sx1 * s, sy1 * s);
-	gl.UseProgram(G.program);
-	gl.Uniform1i(G.uFlags, flags);
-	gl.Uniform1i(G.uColor, q->color);
-	gl.Uniform1f(G.uScale, (float) s);
-	gl.Uniform4i(G.uClip, q->userClip[0], q->userClip[1], q->userClip[2], q->userClip[3]);
-	gl.Uniform1i(G.uTex, 0);
-	gl.Uniform1i(G.uBack, 1);
-	gl.BindVertexArray(G.vao);
-	gl.BindBuffer(GL_ARRAY_BUFFER, G.vbo);
-	gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (n * 7 * sizeof(float)), verts, GL_STREAM_DRAW);
-	gl.DrawArrays(GL_TRIANGLES, 0, n);
-	gl.Disable(GL_SCISSOR_TEST);
+	if (backdrop) {
+		flush();
+	}
 }
