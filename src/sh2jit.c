@@ -664,6 +664,9 @@ struct Ctx {
 	// Fastest, a block from the high work RAM: its instructions aren't compared with memory as it runs
 	// (the code map drops it when they're written).
 	bool noFetch;
+	// Fastest: a helper has been called since the limit was last looked at (what it did may have
+	// moved the limit, or need the run loop at once), so the next instruction's boundary looks.
+	bool helped;
 };
 
 static void stat(struct Ctx* x, unsigned what)
@@ -747,6 +750,7 @@ static void writeState(struct Ctx* x, const struct State* s)
 // A memory access through a helper (arguments in w1, w2): the registers written back, then reloaded.
 static void callHelper(struct Ctx* x, const void* fn)
 {
+	x->helped = true;
 	for (unsigned h = 0; h < NHELPERS; h++) {
 		if (Helpers[h] == fn) {
 			a64_patch(a64_bl(&x->e), StubHelper[x->which][h]);
@@ -854,7 +858,9 @@ static struct Thunk* emitLoopWork(struct Ctx* x, const struct State* s, bool inn
 	if (s->lazy) {
 		ex = lazyExit(x, s, &mat);
 	}
-	if (Lean && inner) {
+	const bool helped = x->helped;
+	x->helped = false;
+	if (Lean && inner && !helped) {
 		// Inside a block only the pipeline's snapshot is looked at.
 		if (ex) {
 			exitSite(ex, a64_cbnz_w(e, RSNAP));
@@ -1772,6 +1778,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				const bool onFalse = op == OP_BF || op == OP_BF_S;
 				uint32_t* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
 				const uint16_t wbDone = x.wbDone;
+				const bool helped = x.helped;
 				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
 				if (op == OP_BF || op == OP_BT) {
 					// Branch(): the fetch at the target, PC on, DoIDIF at target + 2; the state into memory.
@@ -1807,6 +1814,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				}
 				a64_patch(notTaken, e->p);
 				x.wbDone = wbDone;
+				x.helped = helped;
 			} else if (op == OP_MOV_W_PCREL_REG) {
 				imm(&x, 1, (A + 4) + ((w & 0xFF) << 1));
 				if (Lean) {
