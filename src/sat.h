@@ -111,6 +111,19 @@ enum { SAT_MODE_FASTEST = -1, SAT_MODE_FAST, SAT_MODE_BALANCED, SAT_MODE_EXACT }
 // The SH-2s' turn in cycles (0 in Exact).
 int satTurn(void);
 extern int satMode;
+
+// Fastest: where the recompiler's code came from in the high work RAM (a byte per word, nonzero where
+// a compiled block took its instructions), so a write there drops the code. Nothing is marked in the
+// other modes, whose code checks its instructions as it runs.
+extern uint8_t satCodeMap[0x80000];
+extern void (*satCodeDrop)(void);
+void satCodeChanged(void);
+static INLINE void satCodeWrite(uint32_t A, unsigned size)
+{
+	if (UNLIKELY(satCodeMap[(A & 0xFFFFF) >> 1] | satCodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
+		satCodeChanged();
+	}
+}
 int satModeNamed(const char* name);
 
 // Debug output (SATDBG=mask).

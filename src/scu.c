@@ -1167,6 +1167,7 @@ static INLINE void DMA_Write(struct DMALevelS* d, unsigned WriteBus, unsigned si
 		BBusRW_DB(A, &DB16, size, true, false, NULL, &WriteOverhead, NULL);
 	} else {
 		const uint32_t v = DB >> (((A & 3) ^ (4 - size)) << 3);
+		satCodeWrite(A, size);
 		if (size == 1) {
 			ne16_wbo_be8(WorkRAMH, A & 0xFFFFF, v);
 		} else if (size == 2) {
@@ -1831,6 +1832,7 @@ static NO_INLINE void DMAInstr(bool looped)
 				DSP.CT[drw] = (DSP.CT[drw] + 1) & 0x3F;
 			}
 			if (WriteBus == BUS_C) {
+				satCodeWrite(addr & 0xFFFFC, 4);
 				ne16_wbo_be32(WorkRAMH, addr & 0xFFFFC, DB);
 				addr += addr_add_amount;
 				DSP.T0_Until -= 2;

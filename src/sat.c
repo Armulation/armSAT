@@ -189,9 +189,11 @@ void satBusCs3(uint32_t A, uint32_t* DB, unsigned size, bool IsWrite, bool Burst
 	if (!IsWrite) {
 		*DB = ne16_rbo_be32(WorkRAMH, A & 0xFFFFC);
 	} else if (size == 4) {
+		satCodeWrite(A & 0xFFFFC, 4);
 		ne16_wbo_be32(WorkRAMH, A & 0xFFFFC, *DB);
 	} else {
 		const uint32_t v = *DB >> (((A & 3) ^ (4 - size)) << 3);
+		satCodeWrite(A, size);
 		if (size == 1) {
 			ne16_wbo_be8(WorkRAMH, A & 0xFFFFF, v);
 		} else {
@@ -234,6 +236,17 @@ void SS_SetPhysMemMap(uint32_t Astart, uint32_t Aend, uint16_t* ptr, uint32_t le
 // ---- Modes
 
 int satMode = SAT_MODE_EXACT;
+
+uint8_t satCodeMap[0x80000];
+void (*satCodeDrop)(void);
+
+void satCodeChanged(void)
+{
+	memset(satCodeMap, 0, sizeof(satCodeMap));
+	if (satCodeDrop) {
+		satCodeDrop();
+	}
+}
 
 int satModeNamed(const char* name)
 {
@@ -437,6 +450,7 @@ void SS_Reset(bool powering_up)
 	if (powering_up) {
 		memset(WorkRAML, 0x00, sizeof(WorkRAML));
 		memset(WorkRAMH, 0x00, sizeof(WorkRAMH));
+		satCodeChanged();
 		sh2TruePowerOn(&CPU[0]);
 		sh2TruePowerOn(&CPU[1]);
 	}
@@ -599,6 +613,9 @@ bool satStateAction(struct StateMem* sm, bool load)
 	STATE_VAR(sm, load, SH7095_DB);
 	STATE_VAR(sm, load, WorkRAML);
 	STATE_VAR(sm, load, WorkRAMH);
+	if (load) {
+		satCodeChanged();
+	}
 	STATE_VAR(sm, load, BackupRAM);
 	sh2StateAction(&CPU[0], sm, load);
 	sh2StateAction(&CPU[1], sm, load);

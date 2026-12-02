@@ -114,6 +114,11 @@ static const void* const Helpers[] = {
 static uint32_t* StubHelper[2][NHELPERS];
 static uint32_t* CodeBlocks;
 // Balanced and Fast: the master's turn in cycles before the slave catches up (sh2.c runTurns); 0 in Exact
+// Fastest's: the high work RAM (x26) and its code map (x27, the others' MA_until).
+#define RRAM 26
+#define RMAP 27
+extern uint16_t WorkRAMH[];
+
 static int32_t Turn;
 // Fastest: compiled code without the write-back, fetch and multiplier timing, and with the turn's
 // limit looked at only where a block ends.
@@ -152,7 +157,7 @@ static bool chunkRoom(bool move)
 }
 static const int32_t* NextEvent;
 static const uint8_t* Decode;
-static uint64_t StatBlocks, StatRuns, StatInstrs, StatFlushes, StatBytes, StatHotBytes;
+static uint64_t StatBlocks, StatRuns, StatInstrs, StatFlushes, StatBytes, StatHotBytes, StatDrops;
 enum { ST_INSTR, ST_X_OTHER, ST_X_EVENT, ST_X_FRT, ST_X_PIPE, ST_X_CHAIN, ST_X_END, ST__COUNT };
 static uint64_t Stats[2][ST__COUNT];
 // With ARMSAT_JITSTATS: the steps left to the interpreter, by op (Pipe_ID's top byte).
@@ -223,9 +228,11 @@ static void emitReload(struct A64* e, unsigned which)
 {
 	a64_ldr_w(e, RTS, RC, OFF(timestamp));
 	a64_ldr_w(e, RMEM, RMEMP, 0);
-	a64_ldr_w(e, RMA, RC, OFF(MA_until));
-	a64_movz_w(e, 9, 0x2000, 1);
-	a64_sub_w(e, RMAK, RMA, 9);
+	if (!Lean) {
+		a64_ldr_w(e, RMA, RC, OFF(MA_until));
+		a64_movz_w(e, 9, 0x2000, 1);
+		a64_sub_w(e, RMAK, RMA, 9);
+	}
 	a64_ldr_w(e, REP, RC, OFF(EPending));
 	emitLimit(e, which);
 }
@@ -267,6 +274,8 @@ static void makeStubs(void)
 	a64_cmp_x(e, 19, 20);
 	a64_csel_x(e, 20, 10, 20, A64_EQ);
 	a64_mov_x_imm(e, RMEMP, (uintptr_t) &SH7095_mem_timestamp);
+	a64_mov_x_imm(e, RRAM, (uintptr_t) WorkRAMH);
+	a64_mov_x_imm(e, RMAP, (uintptr_t) satCodeMap);
 	a64_br(e, 1);
 
 	// Exit: back to C (this CPU's state already written; the other's written by its jit_mat if it
@@ -516,6 +525,14 @@ static void makeStubs(void)
 	}
 }
 
+// The code map's: a write over compiled code. No block is found again (running ones run to their
+// ends); the code's room is reused at the next flush.
+static void dropCode(void)
+{
+	memset(Table, 0, sizeof(Table));
+	StatDrops++;
+}
+
 void sh2JitInit(const int32_t* next_event_ts)
 {
 	NextEvent = next_event_ts;
@@ -530,6 +547,8 @@ void sh2JitInit(const int32_t* next_event_ts)
 	}
 	Turn = satTurn();
 	Lean = satMode == SAT_MODE_FASTEST;
+	satCodeDrop = dropCode;
+	memset(satCodeMap, 0, sizeof(satCodeMap));
 	makeStubs();
 	chunkAt(CodeBlocks);
 	memset(Table, 0, sizeof(Table));
@@ -578,7 +597,7 @@ void sh2JitPrintStats(void)
 		}
 		printf("\n");
 	}
-	printf("code: %llu flushes, %llu bytes compiled, %.0f bytes per instruction (%.0f in line)\n", (unsigned long long) StatFlushes, (unsigned long long) StatBytes, StatInstrs ? (double) StatBytes / StatInstrs : 0.0,
+	printf("code: %llu drops, %llu flushes, %llu bytes compiled, %.0f bytes per instruction (%.0f in line)\n", (unsigned long long) StatDrops, (unsigned long long) StatFlushes, (unsigned long long) StatBytes, StatInstrs ? (double) StatBytes / StatInstrs : 0.0,
 		StatInstrs ? (double) StatHotBytes / StatInstrs : 0.0);
 }
 
@@ -642,6 +661,9 @@ struct Ctx {
 	// Registers whose WB_until the timestamp is known to have reached on this path through the block
 	// (the timestamp never goes back; only a load into the register moves its WB_until on).
 	uint16_t wbDone;
+	// Fastest, a block from the high work RAM: its instructions aren't compared with memory as it runs
+	// (the code map drops it when they're written).
+	bool noFetch;
 };
 
 static void stat(struct Ctx* x, unsigned what)
@@ -790,6 +812,9 @@ static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want, bool intPrev
 		a64_mov_w(e, RSNAP, REP);
 	}
 	fetchTiming(x, addr, false);
+	if (x->noFetch) {
+		return;
+	}
 	a64_ldrh_w(e, 15, RPAGE, addr - x->pageAddr);
 	imm(x, 9, want);
 	a64_cmp_w(e, 15, 9);
@@ -1016,8 +1041,6 @@ static void emitMulTiming(struct Ctx* x, unsigned extra)
 // Fastest: a read or write of the high work RAM in line (ea in w1; a read's value into w0 unextended
 // past its size's load, a write's from w2), anything else through the helper. A write still counts
 // against a wait loop.
-extern uint16_t WorkRAMH[];
-
 static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* fn)
 {
 	struct A64* e = &x->e;
@@ -1030,8 +1053,18 @@ static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* 
 	}
 	a64_cmp_w_imm(e, 9, 3);
 	uint32_t* slow = a64_bcond(e, A64_NE);
-	a64_mov_x_imm(e, 16, (uintptr_t) WorkRAMH);
+	uint32_t* code = NULL;
 	a64_ubfm_w(e, 9, 1, 0, 19);
+	if (write) {
+		// A write over compiled code goes the long way, which drops the code.
+		a64_lsr_w_imm(e, 10, 9, 1);
+		if (size == 4) {
+			a64_ldrh_w_reg(e, 10, RMAP, 10);
+		} else {
+			a64_ldrb_w_reg(e, 10, RMAP, 10);
+		}
+		code = a64_cbnz_w(e, 10);
+	}
 	if (size == 1) {
 		a64(e, 0x52000000 | 9u << 5 | 9);  // eor w9, w9, #1
 	}
@@ -1041,22 +1074,27 @@ static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* 
 		st(x, 10, OFF(park_ops));
 		if (size == 4) {
 			a64(e, 0x13800000 | 2u << 16 | 16u << 10 | 2u << 5 | 10);  // ror w10, w2, #16
-			a64(e, 0xB8296A0A);  // str w10, [x16, x9]
+			a64(e, 0xB8296B4A);  // str w10, [x26, x9]
 		} else {
-			a64(e, (size == 2 ? 0x78296A00u : 0x38296A00u) | 2);  // strh/strb w2, [x16, x9]
+			a64(e, (size == 2 ? 0x78296B40u : 0x38296B40u) | 2);  // strh/strb w2, [x26, x9]
 		}
 	} else if (size == 4) {
-		a64(e, 0xB8696A00);  // ldr w0, [x16, x9]
+		a64(e, 0xB8696B40);  // ldr w0, [x26, x9]
 		a64(e, 0x13800000 | 0u << 16 | 16u << 10 | 0u << 5 | 0);  // ror w0, w0, #16
 	} else if (size == 2) {
-		a64_ldrh_w_reg(e, 0, 16, 9);
+		a64_ldrh_w_reg(e, 0, RRAM, 9);
 	} else {
-		a64_ldrb_w_reg(e, 0, 16, 9);
+		a64_ldrb_w_reg(e, 0, RRAM, 9);
 	}
 	uint32_t* done = a64_b(e);
 	a64_patch(slow, e->p);
+	if (code) {
+		a64_patch(code, e->p);
+	}
 	callHelper(x, fn);
 	a64_patch(done, e->p);
+	// (A cycle for the access, which the others' bus timing would add.)
+	a64_add_w_imm(e, RTS, RTS, 1);
 }
 
 // WB_READx(n, ea in w1)
@@ -1567,6 +1605,8 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.e.end = HotEnd;
 	x.cold.p = ColdNext;
 	x.cold.end = ColdEnd;
+	// (A game that keeps writing over its code gets the compare back.)
+	x.noFetch = Lean && StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000;
 	uint32_t* const start = CodeNext;
 	struct A64* e = &x.e;
 
@@ -1816,6 +1856,12 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	emitThunks(&x);
 	if (e->full) {
 		return NULL;
+	}
+	if (x.noFetch) {
+		// (With the word past the last instruction, a delay slot or what the end's state carries.)
+		for (uint32_t a = A0; a <= A + 2; a += 2) {
+			satCodeMap[(a & 0xFFFFF) >> 1] = 1;
+		}
 	}
 	__builtin___clear_cache((char*) start, (char*) e->p);
 	__builtin___clear_cache((char*) ColdNext, (char*) x.cold.p);
