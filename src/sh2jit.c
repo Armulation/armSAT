@@ -222,7 +222,12 @@ static void emitLimit(struct A64* e, unsigned which)
 		a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
 		a64_cmp_w(e, 10, 11);
 		a64_csel_w(e, RLIM, 10, 11, A64_LT);
+		a64_movz_w(e, 13, 0x8000, 1);
 	}
+	// (Compiled code written over: into the Boundary stub, which leaves.)
+	a64_ldr_w(e, 10, RC, OFF(jit_drop));
+	a64_cmp_w(e, 10, WZR);
+	a64_csel_w(e, RLIM, 13, RLIM, A64_NE);
 }
 
 // The cached registers from memory, and the limit (after a memory access or the other CPU's turn).
@@ -330,6 +335,7 @@ static void makeStubs(void)
 	toExit[nExit++] = a64_bcond(e, A64_GE);
 	a64_ldr_x(e, 13, 12, offsetof(struct Entry, code));
 	toExit[nExit++] = a64_cbz_x(e, 13);
+	a64_str_w(e, WZR, 19, OFF(jit_drop));
 	a64_br(e, 13);
 
 	// Resume: a CPU's registers again after the other's turn, then on where it left (jit_back).
@@ -421,8 +427,10 @@ static void makeStubs(void)
 	// compare (x30) with the limit again, or out.
 	for (unsigned w = 0; w < 2; w++) {
 		StubBoundary[w] = e->p;
-		uint32_t* out[4];
+		uint32_t* out[6];
 		unsigned nout = 0;
+		a64_ldr_w(e, 10, RC, OFF(jit_drop));
+		out[nout++] = a64_cbnz_w(e, 10);
 		if (w == 0 && Turn) {
 			a64_ldr_w(e, 10, RC, OFF(DMA_PenaltyKludgeAccum));
 			uint32_t* none = a64_cbz_w(e, 10);
@@ -534,8 +542,8 @@ static void makeStubs(void)
 	}
 }
 
-// Fastest's links: where a block of the work RAM's code goes on to a place known when it's compiled,
-// it branches straight to that place's block (its state is what the block was compiled for, as long
+// Links: where a block of the work RAM's code goes on to a place known when it's compiled, it
+// branches straight to that place's block (its state is what the block was compiled for, as long
 // as the code map hasn't dropped the code), once there is one: until then the place is looked up as
 // ever, and the branch is written in when the block is compiled.
 struct Link {
@@ -556,6 +564,15 @@ static void linksReset(void)
 		LinkHeads[i] = -1;
 	}
 	LinkCount = 0;
+}
+
+// The links a block added since `from` taken back (it wasn't kept: its room is used again).
+static void linksRollback(int32_t from)
+{
+	while (LinkCount > from) {
+		const struct Link* l = &Links[--LinkCount];
+		LinkHeads[TABLE_INDEX(l->pc) & (LINK_HEADS - 1)] = l->next;
+	}
 }
 
 static void linkBranch(uint32_t* site, const void* to)
@@ -583,12 +600,14 @@ static void linksResolve(unsigned which, const struct Entry* en)
 	}
 }
 
-// The code map's: a write over compiled code. No block is found again (running ones run to their
-// ends); the code's room is reused at the next flush.
+// The code map's: a write over compiled code. No block is found again, and a running one leaves at
+// its next boundary (Fastest: where it next looks at its limit); the code's room is reused at the
+// next flush.
 static void dropCode(void)
 {
 	memset(Table, 0, sizeof(Table));
 	linksReset();
+	CPU[0].jit_drop = CPU[1].jit_drop = 1;
 	StatDrops++;
 }
 
@@ -724,8 +743,9 @@ struct Ctx {
 	// Registers whose WB_until the timestamp is known to have reached on this path through the block
 	// (the timestamp never goes back; only a load into the register moves its WB_until on).
 	uint16_t wbDone;
-	// Fastest, a block from the high work RAM: its instructions aren't compared with memory as it runs
-	// (the code map drops it when they're written).
+	// A block from the high work RAM: its instructions aren't compared with memory as it runs (the
+	// code map drops it when they're written, and running code leaves at its next boundary, where
+	// its pipeline holds what was fetched before the write).
 	bool noFetch;
 	// Fastest: a helper has been called since the limit was last looked at (what it did may have
 	// moved the limit, or need the run loop at once), so the next instruction's boundary looks.
@@ -1000,7 +1020,8 @@ static void emitChainOrExit(struct Ctx* x, uint32_t pc, unsigned what, const str
 {
 	struct A64* e = &x->e;
 	stat(x, what);
-	if (x->slim && (pc & 0x07F00000) == 0x06000000 && !(pc & 1)) {
+	// (A state in memory may carry pending exceptions, which only Fastest's link looks past.)
+	if (x->noFetch && (lazy || Lean) && (pc & 0x07F00000) == 0x06000000 && !(pc & 1)) {
 		const uint16_t w = *(const uint16_t*) (SH7095_FastMap[(pc - 4) >> SH7095_EXT_MAP_GRAN_BITS] + (pc - 4));
 		const uint32_t pid = w | (uint32_t) Decode[w] << 24;
 		const uint32_t pif = *(const uint16_t*) (SH7095_FastMap[(pc - 2) >> SH7095_EXT_MAP_GRAN_BITS] + (pc - 2));
@@ -1914,21 +1935,23 @@ static uint32_t braTarget(uint32_t A, uint16_t w)
 	return (A + 4) + ((uint32_t) ((int32_t) ((uint32_t) w << 20) >> 20) << 1);
 }
 
-// Fastest: whether a branch to T (known when the block is compiled) is taken without its state going
+// Whether a branch to T (known when the block is compiled) is taken without its state going
 // into memory: the place's block is branched to, and the state written only where it has to be.
 static bool lazyTarget(const struct Ctx* x, uint32_t T)
 {
-	return x->slim && T != ~0u && !(T & 1) && (T & 0x07F00000) == 0x06000000 && ((T + 2) & 0x07F00000) == 0x06000000 &&
+	return x->noFetch && T != ~0u && !(T & 1) && (T & 0x07F00000) == 0x06000000 && ((T + 2) & 0x07F00000) == 0x06000000 &&
 	       x->nmarks + 2 <= sizeof(x->marks) / sizeof(x->marks[0]);
 }
 
 // At T with the state not in memory: the pending exceptions taken stock of, the loop's work, and on.
-static void emitOnLazy(struct Ctx* x, uint32_t T)
+static void emitOnLazy(struct Ctx* x, uint32_t T, bool snap)
 {
 	const uint16_t wT = wordAt(T);
 	const struct State on = { true, T + 4, wT | (uint32_t) Decode[wT] << 24, wordAt(T + 2), false };
-	a64_mov_w(&x->e, RSNAP, REP);
-	x->snapDue = false;
+	if (snap) {
+		a64_mov_w(&x->e, RSNAP, REP);
+		x->snapDue = false;
+	}
 	emitLoopWork(x, &on, false);
 	emitChainOrExit(x, T + 4, ST_X_CHAIN, &on);
 	x->marks[x->nmarks++] = T;
@@ -1942,9 +1965,12 @@ static void emitSlotLazy(struct Ctx* x, uint32_t T, uint16_t slotWord)
 	const struct State inSlot = { true, T + 2, slotWord | (uint32_t) (Decode[slotWord] | 0x80) << 24, wordAt(T), true };
 	emitLoopWork(x, &inSlot, leanBoundary(x, slotOp));
 	stat(x, ST_INSTR);
-	tsStep(x);
+	// (The slot's step takes stock of the pending exceptions and fetches at T + 2 before its body.)
+	a64_mov_w(&x->e, RSNAP, REP);
+	x->snapDue = false;
+	fetchTiming(x, T + 2, false);
 	emitSlotBody(x, slotOp, slotWord, T);
-	emitOnLazy(x, T);
+	emitOnLazy(x, T, false);
 }
 
 static void* compile(struct Sh2* c, unsigned which, void** fast)
@@ -1973,9 +1999,10 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.cold.p = ColdNext;
 	x.cold.end = ColdEnd;
 	// (A game that keeps writing over its code gets the compare back.)
-	x.noFetch = Lean && StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000;
-	x.slim = x.noFetch;
+	x.noFetch = StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000;
+	x.slim = Lean && x.noFetch;
 	x.snapDue = true;
+	const int32_t link0 = LinkCount;
 	uint32_t* const start = CodeNext;
 	struct A64* e = &x.e;
 
@@ -2010,12 +2037,13 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		}
 		// The state before this instruction (lazy).
 		const struct State before = { true, A + 4, w | ((uint32_t) op << 24), w1, false };
-		if (count && (!ok || !inPage(&x, A + 4) || count >= BLOCK_MAX)) {
+		// (A block ends early rather than run out of room for its thunks and exits.)
+		const bool room = x.nthunks + 24 <= sizeof(x.thunks) / sizeof(x.thunks[0]) && x.nmemExits + 40 <= sizeof(x.memExits) / sizeof(x.memExits[0]);
+		if (count && (!ok || !inPage(&x, A + 4) || count >= BLOCK_MAX || !room)) {
 			// Block end: the loop's work, the state written, then on into the next block if any.
 			stat(&x, ST_X_END);
 			emitLoopWork(&x, &before, false);
-			writeState(&x, &before);
-			emitChainOrExit(&x, A + 4, ST__COUNT, NULL);
+			emitChainOrExit(&x, A + 4, ST__COUNT, &before);
 			break;
 		}
 		struct Thunk* exBefore = NULL;
@@ -2055,7 +2083,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 			if (lazyTarget(&x, constTarget)) {
 				// (The instruction's cycle and the fetch at the target.)
 				tsStep(&x);
-				tsStep(&x);
+				fetchTiming(&x, constTarget, true);
 				count++;
 				emitSlotLazy(&x, constTarget, w1);
 				count++;
@@ -2156,11 +2184,11 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
 				if (lazyTarget(&x, constTarget)) {
 					if (op == OP_BF || op == OP_BT) {
-						tsStep(&x);
-						tsStep(&x);
-						emitOnLazy(&x, constTarget);
+						fetchTiming(&x, constTarget, true);
+						fetchTiming(&x, constTarget + 2, false);
+						emitOnLazy(&x, constTarget, true);
 					} else {
-						tsStep(&x);
+						fetchTiming(&x, constTarget, true);
 						emitSlotLazy(&x, constTarget, w1);
 					}
 				} else if (op == OP_BF || op == OP_BT) {
@@ -2215,11 +2243,13 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	}
 	if (e->p[-1] != 0xD61F0220) {
 		// Every way through ends in the chain's BR x17; anything else is a mistake here.
+		linksRollback(link0);
 		return NULL;
 	}
 	x.thunkStart = e->p;
 	emitThunks(&x);
 	if (e->full) {
+		linksRollback(link0);
 		return NULL;
 	}
 	if (x.noFetch) {
@@ -2263,6 +2293,7 @@ static void noteInterp(const struct Sh2* c)
 // up (mayFlush: the code buffer may be started over, never while native code is running).
 static struct Entry* lookupOrCompile(struct Sh2* c, unsigned which, bool mayFlush)
 {
+	c->jit_drop = 0;
 	if ((c->Pipe_ID & 0x80FF0000) != 0) {
 		return NULL;
 	}

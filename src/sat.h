@@ -112,9 +112,8 @@ enum { SAT_MODE_FASTEST = -1, SAT_MODE_FAST, SAT_MODE_BALANCED, SAT_MODE_EXACT }
 int satTurn(void);
 extern int satMode;
 
-// Fastest: where the recompiler's code came from in the high work RAM (a byte per word, nonzero where
-// a compiled block took its instructions), so a write there drops the code. Nothing is marked in the
-// other modes, whose code checks its instructions as it runs.
+// Where the recompiler's code came from in the high work RAM (a byte per word, nonzero where a
+// compiled block took its instructions), so a write there drops the code.
 extern uint8_t satCodeMap[0x80000];
 extern void (*satCodeDrop)(void);
 void satCodeChanged(void);
