@@ -201,6 +201,11 @@ struct Sh2 {
 	void* jit_mat;    // writes its pipeline state if both go back to C while it's switched out
 	void* jit_back;   // where its code goes on after the other CPU's turn
 	uint32_t jit_snap;
+	// Balanced and Fast (the master's): where its turn ends, and the bus time held while the slave
+	// catches up on its own
+	int32_t jit_turn_until;
+	int32_t jit_bus;
+	int32_t jit_held;  // jit_bus is the master's while the slave's catch-up runs
 };
 
 extern struct Sh2 CPU[2];

@@ -105,6 +105,8 @@ static uint32_t* StubSwitch[2];    // x9: the state writer or 0, x30: where to g
 static uint32_t* StubBoundary[2];  // a boundary's slow path: x9 the state writer or 0, x30 its compare
 static uint32_t* StubResume[2];
 static uint32_t* CodeBlocks;
+// Balanced and Fast: the master's turn in cycles before the slave catches up (sh2.c runTurns); 0 in Exact
+static int32_t Turn;
 
 static uint32_t* Code;
 static uint32_t* CodeNext;   // the current chunk's hot (main path) part
@@ -173,18 +175,25 @@ static int SlaveCatchUp(void)
 // timestamp and the timers.
 static void emitLimit(struct A64* e, unsigned which)
 {
-	a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
 	a64_ldr_w(e, 11, RC, OFF(FRT_WDT_NextTS));
 	if (which == 0) {
-		// (An inactive slave's timestamp is 0x7FFFFFFF: no +1 past it.)
-		a64_adds_w_imm(e, RLIM, 10, 1);
-		a64_csel_w(e, RLIM, 10, RLIM, A64_VS);
+		if (Turn) {
+			a64_ldr_w(e, RLIM, RC, OFF(jit_turn_until));
+		} else {
+			// (An inactive slave's timestamp is 0x7FFFFFFF: no +1 past it.)
+			a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
+			a64_adds_w_imm(e, RLIM, 10, 1);
+			a64_csel_w(e, RLIM, 10, RLIM, A64_VS);
+		}
 		a64_cmp_w(e, RLIM, 11);
 		a64_csel_w(e, RLIM, RLIM, 11, A64_LT);
 		a64_ldr_x(e, 16, RC, OFF(jit_next_event));
 		a64_ldr_w(e, 12, 16, 0);
-		a64_cmp_w(e, RLIM, 12);
-		a64_csel_w(e, RLIM, RLIM, 12, A64_LT);
+		if (!Turn) {
+			// (In turns, the master stops only at its turn's end or when the bus time reaches the event.)
+			a64_cmp_w(e, RLIM, 12);
+			a64_csel_w(e, RLIM, RLIM, 12, A64_LT);
+		}
 		a64_movz_w(e, 13, 0x8000, 1);
 		a64_cmp_w(e, RMEM, 12);
 		a64_csel_w(e, RLIM, 13, RLIM, A64_GE);
@@ -192,6 +201,7 @@ static void emitLimit(struct A64* e, unsigned which)
 		a64_cmp_w(e, 12, WZR);
 		a64_csel_w(e, RLIM, 13, RLIM, A64_NE);
 	} else {
+		a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
 		a64_cmp_w(e, 10, 11);
 		a64_csel_w(e, RLIM, 10, 11, A64_LT);
 	}
@@ -303,6 +313,14 @@ static void makeStubs(void)
 	// Resume: a CPU's registers again after the other's turn, then on where it left (jit_back).
 	for (unsigned w = 0; w < 2; w++) {
 		StubResume[w] = e->p;
+		if (Turn && w == 0) {
+			a64_ldr_w(e, 10, RMEMP, 0);
+			a64_ldr_w(e, 11, RC, OFF(jit_bus));
+			a64_cmp_w(e, 11, 10);
+			a64_csel_w(e, 10, 11, 10, A64_GT);
+			a64_str_w(e, 10, RMEMP, 0);
+			a64_str_w(e, WZR, RC, OFF(jit_held));
+		}
 		emitReload(e, w);
 		a64_ldr_w(e, RSNAP, RC, OFF(jit_snap));
 		a64_ldr_x(e, RPAGE, RC, OFF(jit_page));
@@ -327,6 +345,14 @@ static void makeStubs(void)
 		// other: or into its block (Dispatch); the slave's: or, the master not in native code, C.
 		StubSwitch[w] = e->p;
 		stubWriteBack(e, w);
+		if (Turn && w == 0) {
+			a64_ldr_w(e, 10, RMEMP, 0);
+			a64_str_w(e, 10, RC, OFF(jit_bus));
+			a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
+			a64_str_w(e, 10, RMEMP, 0);
+			a64_movz_w(e, 10, 1, 0);
+			a64_str_w(e, 10, RC, OFF(jit_held));
+		}
 		a64_str_w(e, RSNAP, RC, OFF(jit_snap));
 		a64_str_x(e, RPAGE, RC, OFF(jit_page));
 		a64_str_x(e, 9, RC, OFF(jit_mat));
@@ -375,7 +401,39 @@ static void makeStubs(void)
 		StubBoundary[w] = e->p;
 		uint32_t* out[4];
 		unsigned nout = 0;
-		if (w == 0) {
+		if (w == 0 && Turn) {
+			a64_ldr_w(e, 10, RC, OFF(DMA_PenaltyKludgeAccum));
+			uint32_t* none = a64_cbz_w(e, 10);
+			a64_add_w(e, RTS, RTS, 10);
+			a64_str_w(e, WZR, RC, OFF(DMA_PenaltyKludgeAccum));
+			a64_patch(none, e->p);
+			a64_ldr_x(e, 16, RC, OFF(jit_next_event));
+			a64_ldr_w(e, 11, 16, 0);
+			a64_ldr_w(e, 10, RC, OFF(jit_turn_until));
+			a64_cmp_w(e, RTS, 10);
+			uint32_t* ended = a64_bcond(e, A64_GE);
+			a64_cmp_w(e, RMEM, 11);
+			uint32_t* ended2 = a64_bcond(e, A64_GE);
+			uint32_t* timers = a64_b(e);
+			a64_patch(ended, e->p);
+			a64_patch(ended2, e->p);
+			// The turn is over: the slave catches up, then the bus time is the master's if behind
+			a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
+			a64_cmp_w(e, RTS, 10);
+			a64_patch(a64_bcond(e, A64_GT), StubSwitch[0]);
+			a64_cmp_w(e, RMEM, RTS);
+			a64_csel_w(e, RMEM, RMEM, RTS, A64_GT);
+			a64_cmp_w(e, RMEM, 11);
+			out[nout++] = a64_bcond(e, A64_GE);
+			a64_add_w_imm(e, 14, RTS, (uint32_t) Turn);
+			a64_cmp_w(e, 14, 11);
+			a64_csel_w(e, 14, 14, 11, A64_LT);
+			a64_str_w(e, 14, RC, OFF(jit_turn_until));
+			a64_patch(timers, e->p);
+			a64_ldr_w(e, 12, RC, OFF(FRT_WDT_NextTS));
+			a64_cmp_w(e, RTS, 12);
+			out[nout++] = a64_bcond(e, A64_GE);
+		} else if (w == 0) {
 			a64_ldr_w(e, 10, RC, OFF(DMA_PenaltyKludgeAccum));
 			uint32_t* none = a64_cbz_w(e, 10);
 			a64_add_w(e, RTS, RTS, 10);
@@ -440,6 +498,7 @@ void sh2JitInit(const int32_t* next_event_ts)
 		}
 		Code = p;
 	}
+	Turn = satMode == SAT_MODE_FAST ? 256 : satMode == SAT_MODE_BALANCED ? 64 : 0;
 	makeStubs();
 	chunkAt(CodeBlocks);
 	memset(Table, 0, sizeof(Table));
@@ -448,6 +507,7 @@ void sh2JitInit(const int32_t* next_event_ts)
 		CPU[w].jit_resume = NULL;
 		CPU[w].jit_mem_ts = &SH7095_mem_timestamp;
 		CPU[w].jit_next_event = NextEvent;
+		CPU[w].jit_held = 0;
 	}
 	// Off by default until it is faster than the interpreter (ARMSAT_JIT=1 turns it on).
 	sh2JitOn = getenv("ARMSAT_JIT") && atoi(getenv("ARMSAT_JIT"));
@@ -731,7 +791,8 @@ static struct Thunk* emitLoopWork(struct Ctx* x, const struct State* s)
 	slow->back = e->p;
 	a64_cmp_w(e, RTS, RLIM);
 	slow->site = a64_bcond(e, A64_GE);
-	if (x->which == 0) {
+	// (In turns the bus time catches up with the master only at a turn's end.)
+	if (x->which == 0 && !Turn) {
 		a64_cmp_w(e, RMEM, RTS);
 		a64_csel_w(e, RMEM, RMEM, RTS, A64_GT);
 	}

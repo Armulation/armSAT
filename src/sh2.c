@@ -2811,11 +2811,56 @@ static NO_INLINE int32_t runTurns(const int32_t* next_event_ts, const int32_t tu
 	return eff_ts;
 }
 
+// runTurns with the recompiler: its code ends the master's turns and runs the slave's catch-ups too
+// (sh2jit.c Turn); this goes on where it hands back. jit_held: it handed back during a catch-up,
+// with the slave's bus time.
+static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t turn)
+{
+	int32_t eff_ts;
+	do {
+		CPU[0].jit_turn_until = MIN(*next_event_ts, CPU[0].timestamp + turn);
+		do {
+			if (!sh2JitRun(&CPU[0], 0)) {
+				sh2StepCpu(&CPU[0]);
+			}
+			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
+				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
+				CPU[0].DMA_PenaltyKludgeAccum = 0;
+			}
+		} while (!CPU[0].jit_held && CPU[0].timestamp < CPU[0].jit_turn_until && SH7095_mem_timestamp < *next_event_ts);
+		if (CPU[0].jit_held || CPU[0].timestamp > CPU[1].timestamp) {
+			int32_t bus = SH7095_mem_timestamp;
+			if (CPU[0].jit_held) {
+				bus = CPU[0].jit_bus;
+				CPU[0].jit_held = 0;
+			} else {
+				SH7095_mem_timestamp = CPU[1].timestamp;
+			}
+			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
+				if (!sh2JitRun(&CPU[1], 1)) {
+					sh2StepCpu(&CPU[1]);
+				}
+			}
+			SH7095_mem_timestamp = MAX(bus, SH7095_mem_timestamp);
+		}
+		eff_ts = CPU[0].timestamp;
+		if (SH7095_mem_timestamp > eff_ts) {
+			eff_ts = SH7095_mem_timestamp;
+		} else {
+			SH7095_mem_timestamp = eff_ts;
+		}
+	} while (LIKELY(eff_ts < *next_event_ts));
+	return eff_ts;
+}
+
 // The run loop's inner part (sat.c RunLoop, after Mednafen's) with both CPUs' steps inlined: the
 // master a step, the slave until it catches up, until the bus time reaches the next event.
 int32_t sh2RunSlice(const int32_t* next_event_ts)
 {
 	int32_t eff_ts;
+	if (sh2JitOn && satMode != SAT_MODE_EXACT) {
+		return jitTurns(next_event_ts, satMode == SAT_MODE_FAST ? 256 : 64);
+	}
 	if (sh2JitOn) {
 		do {
 			if (!sh2JitRun(&CPU[0], 0)) {
