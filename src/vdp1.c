@@ -777,6 +777,38 @@ static INLINE bool GpuDraws(void)
 	return vdp1GlOn() && !(TVMR & (TVMR_8BPP | TVMR_ROTATE)) && !(FBCR & FBCR_DIE);
 }
 
+// Fastest: with the GPU drawing, the software doesn't plot a primitive's pixels: it takes the time
+// they'd have taken, more or less (its lines' lengths, the part of it inside the system clip, and
+// the modes that read the frame buffer), and the frame buffer the game can read isn't drawn into.
+static bool GpuSkipPrim;
+static int32_t GpuCycles;
+
+static INLINE bool GpuSkips(void)
+{
+	return satMode == SAT_MODE_FASTEST && GpuDraws();
+}
+
+static void GpuSkip(const struct line_vertex* p, const unsigned corners, const uint16_t mode, const int32_t lines)
+{
+	int32_t minX = p[0].x, maxX = p[0].x, minY = p[0].y, maxY = p[0].y;
+	for (unsigned i = 1; i < corners; i++) {
+		minX = MIN(minX, p[i].x);
+		maxX = MAX(maxX, p[i].x);
+		minY = MIN(minY, p[i].y);
+		maxY = MAX(maxY, p[i].y);
+	}
+	int64_t pixels = MAX(abs(p[1].x - p[0].x), abs(p[1].y - p[0].y)) + 1;
+	if (corners == 4) {
+		pixels = (pixels + MAX(abs(p[2].x - p[3].x), abs(p[2].y - p[3].y)) + 1) * lines / 2;
+	}
+	const int64_t all = (int64_t) (maxX - minX + 1) * (maxY - minY + 1);
+	const int64_t inside = (int64_t) MAX(0, MIN(maxX, SysClipX) - MAX(minX, 0) + 1) * MAX(0, MIN(maxY, SysClipY) - MAX(minY, 0) + 1);
+	pixels = all > 0 ? pixels * inside / all : 0;
+	const int64_t cycles = pixels * (((mode & 0x8000) || (mode & 1)) ? 6 : 1) + (int64_t) lines * 12 + 1;
+	GpuCycles = (int32_t) MIN(cycles, 2000000);
+	GpuSkipPrim = true;
+}
+
 static void GpuQuad(struct Vdp1GlQuad* q, const uint16_t mode)
 {
 	q->mode = mode;
@@ -792,10 +824,26 @@ static void GpuQuad(struct Vdp1GlQuad* q, const uint16_t mode)
 static void GpuLines(const uint16_t* cmd_data)
 {
 	const uint16_t mode = cmd_data[0x2];
-	if (!GpuDraws() || !SPDOpaque(mode)) {
+	if (!GpuDraws()) {
 		return;
 	}
 	const unsigned num_lines = (cmd_data[0] & 0x1) ? 4 : 1;
+	if (GpuSkips()) {
+		int32_t total = 0;
+		for (unsigned iter = 0; iter < num_lines; iter++) {
+			struct line_vertex ends[2];
+			ends[0].x = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalX;
+			ends[0].y = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalY;
+			ends[1].x = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalX;
+			ends[1].y = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalY;
+			GpuSkip(ends, 2, mode, 1);
+			total += GpuCycles;
+		}
+		GpuCycles = total;
+	}
+	if (!SPDOpaque(mode)) {
+		return;
+	}
 	for (unsigned iter = 0; iter < num_lines; iter++) {
 		struct Vdp1GlQuad q;
 		memset(&q, 0, sizeof(q));
@@ -914,6 +962,12 @@ static int32_t RESUME_Line(const uint16_t* cmd_data)
 	uint32_t iter = PrimData.iter;
 	int32_t ret = 0;
 
+	if (GpuSkipPrim) {
+		GpuSkipPrim = false;
+		PrimData.iter = num_lines;
+		PrimData.need_line_resume = false;
+		return AdjustDrawTiming(GpuCycles);
+	}
 	if (UNLIKELY(PrimData.need_line_resume)) {
 		PrimData.need_line_resume = false;
 		goto ResumeLine;
@@ -965,6 +1019,12 @@ static INLINE int32_t PrimResumeBase(const bool gourauden, const bool sprite, co
 		LineData.tffn = TexFetchTab[(mode >> 3) & 0x1F];
 	} else {
 		fnptr = LineFuncTab_Poly[(bool) (FBCR & FBCR_DIE)][Bpp8Index()][((mode >> 6) & 0x1E) | SPDOpaque(mode)][(mode & 0x8000) ? 8 : (mode & 0x7)];
+	}
+	if (GpuSkipPrim) {
+		GpuSkipPrim = false;
+		PrimData.iter = -1;
+		PrimData.need_line_resume = false;
+		return AdjustDrawTiming(GpuCycles);
 	}
 	struct EdgeStepper e0 = PrimData.e[0];
 	struct EdgeStepper e1 = PrimData.e[1];
@@ -1059,6 +1119,9 @@ static int32_t CMD_Polygon(const uint16_t* cmd_data)
 	PrimData.iter = dmax;
 	PrimData.need_line_resume = false;
 	GpuPolygon(cmd_data, p);
+	if (GpuSkips()) {
+		GpuSkip(p, 4, cmd_data[0x2], dmax + 1);
+	}
 	return ret;
 }
 
@@ -1207,6 +1270,9 @@ static INLINE int32_t SpriteBase(const unsigned format, const uint16_t* cmd_data
 		tv[0 ^ v_inv] = 0;
 		tv[1 ^ v_inv] = h ? (h - 1) : 0;
 		VileTexSetup(&PrimData.big_t, dmax + 1, tv[0], tv[1], w >> spr_w_shift_tab[cm], 0);
+	}
+	if (GpuSkips()) {
+		GpuSkip(p, 4, mode, dmax + 1);
 	}
 	return ret;
 }

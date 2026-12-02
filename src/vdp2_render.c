@@ -1561,6 +1561,9 @@ static void MixItDispatch(bool rbgdualen, unsigned special, bool ccrtmd, bool cc
 
 static struct Vdp2Compose Comp;
 static bool ComposeOn;
+// Lines of this frame and the last that the GPU couldn't be left to mix: while there are any, the
+// GPU's sprite rows are read back for them as they are without its mixing.
+static atomic_int_least32_t ComposeMissed, ComposeMissedLast;
 
 void VDP2REND_SetCompose(bool on)
 {
@@ -1720,7 +1723,7 @@ void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line, int width)
 {
 	int scale = 1;
 	lib->vdp1_gpu = VDP1_GpuDraws();
-	if (ComposeOn) {
+	if (ComposeOn && !atomic_load_explicit(&ComposeMissedLast, memory_order_relaxed) && !atomic_load_explicit(&ComposeMissed, memory_order_relaxed)) {
 		// (The GPU mixes from its own frame buffer: nothing is read back.)
 		lib->vdp1_hi = NULL;
 		lib->vdp1_scale = 1;
@@ -2787,6 +2790,9 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 			const bool composed = ComposeOn && !frame->interlaced && special != MIXIT_SPECIAL_GRAD && LIB[vdp2_line].vdp1_gpu && out_line < COMPOSE_LINES && w <= COMPOSE_WIDTH &&
 				ComposeLine(out_line, vdp2_line, w, tvxo, xoffCompose, (int) out_line * scale - frame->y, rbgdualen, special, CCRTMD, CCMD, back_rgb24,
 					((border_ncf >> 16) & 0xFF) | (border_ncf & 0xFF00) | ((border_ncf & 0xFF) << 16));
+			if (ComposeOn && !composed && LIB[vdp2_line].vdp1_gpu) {
+				atomic_fetch_add_explicit(&ComposeMissed, 1, memory_order_relaxed);
+			}
 			if (composed) {
 				// (The GPU mixes it.)
 			} else if (scale == 1) {
@@ -3063,6 +3069,7 @@ void VDP2REND_StartFrame(struct SatFrame* f, bool clock28m, int SurfInterlaceFie
 	}
 	const int scale = frame->scale > 1 ? frame->scale : 1;
 	memset(Comp.kind, 0, sizeof(Comp.kind));
+	atomic_store_explicit(&ComposeMissedLast, atomic_exchange_explicit(&ComposeMissed, 0, memory_order_relaxed), memory_order_relaxed);
 	Comp.paletteRows = 0;
 	Comp.lines = 0;
 	frame->x = (ShowHOverscan ? 0 : 10) * scale;
