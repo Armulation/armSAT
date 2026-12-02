@@ -2814,36 +2814,87 @@ static NO_INLINE int32_t runTurns(const int32_t* next_event_ts, const int32_t tu
 // runTurns with the recompiler: its code ends the master's turns and runs the slave's catch-ups too
 // (sh2jit.c Turn); this goes on where it hands back. jit_held: it handed back during a catch-up,
 // with the slave's bus time.
+//
+// Wait loops as in runTurns. A CPU is tried when it comes back here twice near the same PC; while
+// one is being checked or is in its loop, the interpreter steps it (what the checks count happens
+// there), and with the slave so the master's turns end here (jit_solo).
+static uint32_t JitLastPC[2];
+static unsigned MasterAway;
+
+static void jitIdleTick(void)
+{
+	for (unsigned w = 0; w < 2; w++) {
+		if (!IdleMode[w]) {
+			const uint32_t pc = CPU[w].PC;
+			if (pc - JitLastPC[w] + IDLE_WINDOW / 2 < IDLE_WINDOW && !--Idle[w].countdown) {
+				idleTry(w);
+			}
+			JitLastPC[w] = pc;
+		}
+	}
+}
+
 static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t turn)
 {
+	struct Sh2* const m = &CPU[0];
 	int32_t eff_ts;
+	IdleDirty = 3;
+	MasterTried = false;
 	do {
-		CPU[0].jit_turn_until = MIN(*next_event_ts, CPU[0].timestamp + turn);
+		m->jit_turn_until = MIN(*next_event_ts, m->timestamp + turn);
 		do {
-			if (!sh2JitRun(&CPU[0], 0)) {
-				sh2StepCpu(&CPU[0]);
+			// (In its loop but with the slave at work, nothing can be skipped: native code.)
+			if (UNLIKELY(IdleMode[0]) && (IdleMode[0] == IDLE_DETECT || (!MasterTried && (IdleMode[1] == IDLE_ON || CPU[1].timestamp == SS_EVENT_DISABLED_TS)))) {
+				sh2StepCpu(m);
+				if (UNLIKELY(m->DMA_PenaltyKludgeAccum)) {
+					m->timestamp += m->DMA_PenaltyKludgeAccum;
+					m->DMA_PenaltyKludgeAccum = 0;
+				}
+				if (IdleMode[0] == IDLE_DETECT) {
+					masterIdle(*next_event_ts);
+				} else if (m->PC == Idle[0].head) {
+					MasterAway = 0;
+					masterIdle(*next_event_ts);
+				} else if (++MasterAway > 1024) {
+					// It left its loop: native code again.
+					MasterAway = 0;
+					IdleMode[0] = IDLE_OFF;
+					Idle[0].countdown = 1;
+				}
+				continue;
 			}
-			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
-				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
-				CPU[0].DMA_PenaltyKludgeAccum = 0;
+			m->jit_solo = IdleMode[1] != 0;
+			if (!sh2JitRun(m, 0)) {
+				sh2StepCpu(m);
 			}
-		} while (!CPU[0].jit_held && CPU[0].timestamp < CPU[0].jit_turn_until && SH7095_mem_timestamp < *next_event_ts);
-		if (CPU[0].jit_held || CPU[0].timestamp > CPU[1].timestamp) {
+			if (UNLIKELY(m->DMA_PenaltyKludgeAccum)) {
+				m->timestamp += m->DMA_PenaltyKludgeAccum;
+				m->DMA_PenaltyKludgeAccum = 0;
+			}
+			jitIdleTick();
+		} while (!m->jit_held && m->timestamp < m->jit_turn_until && SH7095_mem_timestamp < *next_event_ts);
+		if (LIKELY(!m->jit_held && IdleMode[1] == IDLE_ON && !(IdleDirty & 2) && m->timestamp < Park.limit)) {
+			Park.target = m->timestamp;
+		} else if (m->jit_held || m->timestamp > CPU[1].timestamp) {
 			int32_t bus = SH7095_mem_timestamp;
-			if (CPU[0].jit_held) {
-				bus = CPU[0].jit_bus;
-				CPU[0].jit_held = 0;
+			if (m->jit_held) {
+				bus = m->jit_bus;
+				m->jit_held = 0;
 			} else {
 				SH7095_mem_timestamp = CPU[1].timestamp;
 			}
-			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
-				if (!sh2JitRun(&CPU[1], 1)) {
-					sh2StepCpu(&CPU[1]);
+			if (LIKELY(!IdleMode[1])) {
+				while (LIKELY(m->timestamp > CPU[1].timestamp)) {
+					if (!sh2JitRun(&CPU[1], 1)) {
+						sh2StepCpu(&CPU[1]);
+					}
 				}
+			} else {
+				parkAfterMaster();
 			}
 			SH7095_mem_timestamp = MAX(bus, SH7095_mem_timestamp);
 		}
-		eff_ts = CPU[0].timestamp;
+		eff_ts = m->timestamp;
 		if (SH7095_mem_timestamp > eff_ts) {
 			eff_ts = SH7095_mem_timestamp;
 		} else {

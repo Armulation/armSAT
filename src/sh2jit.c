@@ -417,7 +417,10 @@ static void makeStubs(void)
 			uint32_t* timers = a64_b(e);
 			a64_patch(ended, e->p);
 			a64_patch(ended2, e->p);
-			// The turn is over: the slave catches up, then the bus time is the master's if behind
+			// The turn is over: the slave catches up (in C if it's in a wait loop), then the bus time
+			// is the master's if behind
+			a64_ldr_w(e, 10, RC, OFF(jit_solo));
+			out[nout++] = a64_cbnz_w(e, 10);
 			a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
 			a64_cmp_w(e, RTS, 10);
 			a64_patch(a64_bcond(e, A64_GT), StubSwitch[0]);
