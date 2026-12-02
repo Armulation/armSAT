@@ -38,12 +38,14 @@ add_library(armsat STATIC
 	src/smpc.c
 	src/state.c
 	src/vdp1.c
+	src/vdp1_gl.c
+	src/gles.c
 	src/vdp2.c
 	src/vdp2_render.c
 )
 target_include_directories(armsat PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(armsat PUBLIC ${ARMSAT_CHD} miniz m Threads::Threads)
+target_link_libraries(armsat PUBLIC ${ARMSAT_CHD} miniz m Threads::Threads ${CMAKE_DL_LIBS})
 target_include_directories(armsat PRIVATE deps/libchdr/deps/miniz-3.1.1)
 target_compile_options(armsat PRIVATE -O2)
 set_target_properties(armsat PROPERTIES C_VISIBILITY_PRESET hidden)

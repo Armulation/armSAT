@@ -1,0 +1,50 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef VDP1_GL_H
+#define VDP1_GL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// The VDP1's frame buffers drawn a second time on the GPU, at a multiple of their size: the commands
+// the software VDP1 runs (vdp1.c, which keeps the timing and the frame buffers the game reads) are
+// drawn here too, and the displayed frame buffer is read back for the VDP2 to mix. A pixel is the
+// frame buffer's 16-bit word (its low byte in red, its high byte in green), so palette codes,
+// priorities and the MSB survive as they are.
+//
+// Not drawn here (the software's frame buffer is shown instead while they're on): the 8-bit, rotated
+// and double-interlace frame buffer modes.
+
+struct Vdp1GlQuad {
+	int32_t x[4], y[4];      // the corners, local coordinates added (A, B, C, D)
+	uint16_t mode;           // CMDPMOD
+	uint16_t color;          // an untextured one's word
+	uint16_t gouraud[4];     // the table's words when mode has gouraud
+	bool line;               // corners A and B only: a line
+	// A sprite's texture, w x h words with 0x10000 set where transparent, in drawing order (NULL:
+	// untextured), and which way it lies.
+	const uint32_t* texels;
+	int w, h;
+	bool flipH, flipV;
+	int32_t sysClipX, sysClipY, userClip[4];
+};
+
+// With a GLES 3 context current on this thread (and on it for every call below). scale 1 to 8.
+bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t errorSize);
+void vdp1GlShutdown(void);
+bool vdp1GlOn(void);
+int vdp1GlScale(void);
+// The frame buffers as the software has them (at the start, and after a state is loaded).
+void vdp1GlUpload(int which, const uint16_t* fb);
+// Into frame buffer `which`.
+void vdp1GlDraw(int which, const struct Vdp1GlQuad* q);
+void vdp1GlErase(int which, int x0, int y0, int x1, int y1, uint16_t word);
+void vdp1GlPoke(int which, int x, int y, uint16_t word);
+// Frame buffer `which` is the displayed one from now on.
+void vdp1GlShow(int which);
+// The displayed frame buffer's line, scale rows of 512 * scale words; NULL when it isn't on.
+const uint16_t* vdp1GlLine(int line);
+
+#endif

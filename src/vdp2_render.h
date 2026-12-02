@@ -44,9 +44,14 @@ struct VDP2Rend_LIB {
 	bool vdp1_hires8;
 	bool win_ymet[2];
 	uint16_t vdp1_line[352];
+	// The GPU's rows for the line (vdp1_scale of them, 512 * vdp1_scale words each), or NULL.
+	const uint16_t* vdp1_hi;
+	int vdp1_scale;
 };
 
 void VDP2REND_Init(bool IsPAL);
+// The GPU's rows of the VDP1's line taken for the line's drawing (on the emulation's thread).
+void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line);
 void VDP2REND_SetThreaded(bool on);
 void VDP2REND_SetVideoParams(bool caspect, int sls, int sle, bool show_h_overscan, bool dohblend);
 void VDP2REND_StartFrame(struct SatFrame* frame, bool clock28m, int SurfInterlaceField);

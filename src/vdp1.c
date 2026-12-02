@@ -22,6 +22,7 @@
 #include <stdlib.h>
 
 #include "parts.h"
+#include "vdp1_gl.h"
 #include "sh2.h"
 
 enum { VDP1_UpdateTimingGran = 263 };
@@ -766,6 +767,113 @@ static INLINE bool SPDOpaque(const uint16_t mode)
 	return (((mode >> 3) & 0x7) < 0x6) ? ((int32_t) (TexFetchTab[(mode >> 3) & 0x1F](0xFFFFFFFF)) >= 0) : true;
 }
 
+// ---- The GPU's copy of the drawing (vdp1_gl.c), for the frame buffer modes it has
+
+static INLINE bool GpuDraws(void)
+{
+	return vdp1GlOn() && !(TVMR & (TVMR_8BPP | TVMR_ROTATE)) && !(FBCR & FBCR_DIE);
+}
+
+static void GpuQuad(struct Vdp1GlQuad* q, const uint16_t mode)
+{
+	q->mode = mode;
+	q->sysClipX = SysClipX & 0x3FF;
+	q->sysClipY = SysClipY & 0x3FF;
+	q->userClip[0] = UserClipX0 & 0x3FF;
+	q->userClip[1] = UserClipY0 & 0x3FF;
+	q->userClip[2] = UserClipX1 & 0x3FF;
+	q->userClip[3] = UserClipY1 & 0x3FF;
+	vdp1GlDraw(FBDrawWhich, q);
+}
+
+static void GpuLines(const uint16_t* cmd_data)
+{
+	const uint16_t mode = cmd_data[0x2];
+	if (!GpuDraws() || !SPDOpaque(mode)) {
+		return;
+	}
+	const unsigned num_lines = (cmd_data[0] & 0x1) ? 4 : 1;
+	for (unsigned iter = 0; iter < num_lines; iter++) {
+		struct Vdp1GlQuad q;
+		memset(&q, 0, sizeof(q));
+		q.line = true;
+		q.color = cmd_data[0x3];
+		q.x[0] = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalX;
+		q.y[0] = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalY;
+		q.x[1] = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalX;
+		q.y[1] = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalY;
+		if (mode & 0x4) {
+			const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+			q.gouraud[0] = gtb[(iter + 0) & 0x3];
+			q.gouraud[1] = gtb[(iter + 1) & 0x3];
+		}
+		GpuQuad(&q, mode);
+	}
+}
+
+static void GpuPolygon(const uint16_t* cmd_data, const struct line_vertex* p)
+{
+	const uint16_t mode = cmd_data[0x2];
+	if (!GpuDraws() || !SPDOpaque(mode)) {
+		return;
+	}
+	struct Vdp1GlQuad q;
+	memset(&q, 0, sizeof(q));
+	q.color = cmd_data[0x3];
+	for (unsigned i = 0; i < 4; i++) {
+		q.x[i] = p[i].x;
+		q.y[i] = p[i].y;
+		q.gouraud[i] = p[i].g;
+	}
+	GpuQuad(&q, mode);
+}
+
+// A sprite's texture as its lines would fetch it (LineData's colors set up already): each line from
+// the side its drawing starts at, to its second end code.
+static void GpuSprite(const uint16_t* cmd_data, const struct line_vertex* p, const uint32_t w, const uint32_t h, const uint32_t tex_base)
+{
+	const uint16_t mode = cmd_data[0x2];
+	if (!GpuDraws() || !w || !h) {
+		return;
+	}
+	static uint32_t texels[504 * 256];
+	const unsigned dir = (cmd_data[0] >> 4) & 0x3;
+	const unsigned cm = (mode >> 3) & 0x7;
+	const bool ECD = mode & 0x80, SPD = mode & 0x40;
+	const TexFetchFn tffn = TexFetchTab[(mode >> 3) & 0x1F];
+	for (uint32_t r = 0; r < h; r++) {
+		bool ended = false;
+		LineData.tex_base = tex_base + r * (w >> spr_w_shift_tab[cm]);
+		LineData.ec_count = 2;
+		for (uint32_t k = 0; k < w; k++) {
+			const uint32_t x = (dir & 1) ? (w - 1 - k) : k;
+			uint32_t t = 0x10000;
+			if (!ended) {
+				const uint32_t texel = tffn(x);
+				if (!ECD && LineData.ec_count <= 0) {
+					ended = true;
+				} else {
+					t = (texel & 0xFFFF) | (((SPD && ECD) ? false : (texel >> 31)) ? 0x10000 : 0);
+				}
+			}
+			texels[r * w + x] = t;
+		}
+	}
+	struct Vdp1GlQuad q;
+	memset(&q, 0, sizeof(q));
+	for (unsigned i = 0; i < 4; i++) {
+		q.x[i] = p[i].x;
+		q.y[i] = p[i].y;
+		q.gouraud[i] = p[i].g;
+	}
+	q.texels = texels;
+	q.w = w;
+	q.h = h;
+	q.flipH = dir & 1;
+	q.flipV = dir & 2;
+	GpuQuad(&q, mode);
+}
+
 // ---- Lines and polylines (vdp1_line.cpp)
 
 static int32_t RESUME_Line(const uint16_t* cmd_data)
@@ -811,6 +919,7 @@ static int32_t CMD_Line(const uint16_t* cmd_data)
 	LineData.color = cmd_data[0x3];
 	PrimData.iter = 0;
 	PrimData.need_line_resume = false;
+	GpuLines(cmd_data);
 	return 1;
 }
 
@@ -919,6 +1028,7 @@ static int32_t CMD_Polygon(const uint16_t* cmd_data)
 	EdgeSetup(&PrimData.e[1], gourauden, &p[1], &p[2], dmax);
 	PrimData.iter = dmax;
 	PrimData.need_line_resume = false;
+	GpuPolygon(cmd_data, p);
 	return ret;
 }
 
@@ -1054,6 +1164,7 @@ static INLINE int32_t SpriteBase(const unsigned format, const uint16_t* cmd_data
 	if (cm == 5) {  // RGB
 		tex_base &= ~0x7;
 	}
+	GpuSprite(cmd_data, p, w, h, tex_base);
 
 	EdgeSetup(&PrimData.e[0], gourauden, &p[0], &p[3], dmax);
 	EdgeSetup(&PrimData.e[1], gourauden, &p[1], &p[2], dmax);
@@ -1304,6 +1415,33 @@ static void StartDrawing(void)
 	CycleCounter = VDP1_UpdateTimingGran;
 }
 
+static bool GpuErasePending;
+static int GpuEraseWhich, GpuEraseRect[4];
+static uint16_t GpuEraseWord;
+
+// The GPU's frame buffers made the software's (a GL context current): at the start, and after a state
+// is loaded.
+void VDP1_GpuSync(void)
+{
+	if (vdp1GlOn()) {
+		vdp1GlUpload(0, FB[0]);
+		vdp1GlUpload(1, FB[1]);
+		vdp1GlShow(!FBDrawWhich);
+		GpuErasePending = false;
+	}
+}
+
+// The displayed frame buffer's line from the GPU: *scale rows of 512 * *scale words, or NULL when the
+// software's line is the one to show.
+const uint16_t* VDP1_GetLineHi(int line, int* scale)
+{
+	if (!GpuDraws()) {
+		return NULL;
+	}
+	*scale = vdp1GlScale();
+	return vdp1GlLine(line);
+}
+
 void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool new_vb_status)
 {
 	const bool old_hb_status = hb_status;
@@ -1325,11 +1463,21 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 		} else {
 			// Leaving v-blank
 			InstantDrawSanityLimit = 1000000;
+			// (The GPU's copy of the erase that ran line by line as the last picture was shown.)
+			if (GpuErasePending) {
+				GpuErasePending = false;
+				if (GpuDraws()) {
+					vdp1GlErase(GpuEraseWhich, GpuEraseRect[0], GpuEraseRect[1], GpuEraseRect[2], GpuEraseRect[3], GpuEraseWord);
+				}
+			}
 			// The v-blank erase runs at once at the end of v-blank (Mednafen: not strictly
 			// accurate; side effects only with the debugger and reset).
 			if (FBVBEraseActive) {
 				int32_t count = event_timestamp - FBVBEraseLastTS;
 				uint32_t y = EraseParams.y_start;
+				if (GpuDraws()) {
+					vdp1GlErase(!FBDrawWhich, EraseParams.x_start, EraseParams.y_start, EraseParams.x_bound, EraseParams.y_end, EraseParams.fill_data);
+				}
 				do {
 					uint16_t* fbyptr;
 					uint32_t x = EraseParams.x_start;
@@ -1365,6 +1513,7 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 				}
 				FBDrawWhich = !FBDrawWhich;
 				FBDrawWhichPtr = FB[FBDrawWhich];
+				vdp1GlShow(!FBDrawWhich);
 				SS_DBG(SS_DBG_VDP1, "[VDP1] Displayed framebuffer changed to %d.\n", !FBDrawWhich);
 
 				// The swap copies CEF to BEF, clears CEF and copies COPR to LOPR.
@@ -1391,6 +1540,13 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 					FBVBErasePending = true;
 				} else {
 					EraseYCounter = EraseParams.y_start;
+					GpuErasePending = true;
+					GpuEraseWhich = !FBDrawWhich;
+					GpuEraseRect[0] = EraseParams.x_start;
+					GpuEraseRect[1] = EraseParams.y_start;
+					GpuEraseRect[2] = EraseParams.x_bound;
+					GpuEraseRect[3] = EraseParams.y_end;
+					GpuEraseWord = EraseParams.fill_data;
 				}
 			}
 			FBManualPending = false;
@@ -1588,6 +1744,9 @@ void VDP1_Write16_DB(uint32_t A, uint16_t DB)
 	}
 	if (A < 0x100000) {
 		FB[FBDrawWhich][(FBAddr(A) >> 1) & 0x1FFFF] = DB;
+		if (GpuDraws()) {
+			vdp1GlPoke(FBDrawWhich, (A >> 1) & 0x1FF, (A >> 10) & 0xFF, DB);
+		}
 		return;
 	}
 	WriteReg((A - 0x100000) >> 1, DB);

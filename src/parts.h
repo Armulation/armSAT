@@ -19,6 +19,9 @@ struct SatFrame {
 	int32_t soundFrames;
 	bool interlaced;
 	bool field;
+	// How many times larger the picture is each way (0 for 1): pixels, pitch and lineWidths are sized
+	// for it, and x, y, w, h and each line's width come back multiplied by it.
+	int scale;
 };
 
 // cartType: CART_*; cartRom: the ROM cartridges' 2 MiB; hacks: HORRIBLEHACK_*.
@@ -110,6 +113,8 @@ uint16_t VDP1_Read16_DB(uint32_t A);
 void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool new_vb_status);
 bool VDP1_GetLine(int line, uint16_t* buf, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc);
 void VDP1_StateAction(struct StateMem* sm, bool load);
+void VDP1_GpuSync(void);
+const uint16_t* VDP1_GetLineHi(int line, int* scale);
 
 // VDP2
 uint32_t VDP2_Write8_DB(uint32_t A, uint16_t DB);

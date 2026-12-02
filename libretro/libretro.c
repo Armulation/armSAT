@@ -479,7 +479,7 @@ void retro_run(void)
 	input_poll_cb();
 	SMPC_SetPad(0, readPad(0));
 	SMPC_SetPad(1, readPad(1));
-	struct SatFrame f = { pixels, 704, lineWidths, 0, 0, 0, 0, sound, 4096, 0, false, false };
+	struct SatFrame f = { pixels, 704, lineWidths, 0, 0, 0, 0, sound, 4096, 0, false, false, 1 };
 	satEmulateFrame(&f);
 	int w, h;
 	picture(&f, &w, &h);

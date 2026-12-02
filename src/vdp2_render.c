@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -1502,6 +1503,95 @@ static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w)
 	ApplyWin(layer, buf);
 }
 
+// What the mixer reads (NBG3, NBG2, NBG1, NBG0, RBG0, the sprites) and the line color codes, and where
+// the sprite line is made: the line buffers, or their copies widened for a larger picture.
+static const uint64_t* MixSrc[6];
+static const uint8_t* MixLc;
+static uint64_t* SprOut;
+
+// The larger picture's (a frame's scale above 1): the line buffers widened, in the mixer's order, and
+// the GPU's rows of the VDP1's lines as the emulation's thread took them.
+static uint64_t* Hi[6];
+static uint8_t* HiLc;
+static int HiScale;
+static uint16_t* Vdp1Hi;
+static int Vdp1HiScale;
+
+static void HiRoom(const int scale)
+{
+	if (HiScale != scale) {
+		for (unsigned k = 0; k < 6; k++) {
+			free(Hi[k]);
+			Hi[k] = calloc((size_t) 704 * scale + 16, sizeof(uint64_t));
+		}
+		free(HiLc);
+		HiLc = calloc((size_t) 704 * scale + 16, 1);
+		HiScale = scale;
+	}
+}
+
+static void MixNative(void)
+{
+	MixSrc[0] = LB.nbg[3] + 8;
+	MixSrc[1] = LB.nbg[2] + 8;
+	MixSrc[2] = LB.nbg[1] + 8;
+	MixSrc[3] = LB.nbg[0] + 8;
+	MixSrc[4] = LB.rbg0;
+	MixSrc[5] = LB.spr;
+	MixLc = LB.lc;
+	SprOut = LB.spr;
+}
+
+void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line)
+{
+	int scale = 1;
+	const uint16_t* rows = VDP1_GetLineHi(line, &scale);
+	lib->vdp1_hi = NULL;
+	lib->vdp1_scale = scale;
+	if (!rows) {
+		return;
+	}
+	const size_t per = (size_t) 512 * scale * scale;
+	if (Vdp1HiScale != scale) {
+		free(Vdp1Hi);
+		Vdp1Hi = malloc(256 * per * sizeof(uint16_t));
+		Vdp1HiScale = scale;
+	}
+	uint16_t* to = Vdp1Hi + (size_t) (line & 0xFF) * per;
+	memcpy(to, rows, per * sizeof(uint16_t));
+	lib->vdp1_hi = to;
+}
+
+// ApplyWin() for a sprite line scale times as wide.
+static void ApplyWinSpriteHi(uint64_t* buf, const unsigned scale)
+{
+	unsigned x = 0;
+	for (unsigned piece = 0; piece < 5; piece++) {
+		bool xmet[2];
+		const unsigned nx = x / scale;
+		xmet[0] = ((nx >= Window[0].CurXStart) & (nx <= Window[0].CurXEnd));
+		xmet[1] = ((nx >= Window[1].CurXStart) & (nx <= Window[1].CurXEnd));
+		bool cwv[2];
+		bool cc_cwv[2];
+		GetCWV(WinControl[WINLAYER_SPRITE], xmet, cwv);
+		GetCWV(WinControl[WINLAYER_CC], xmet, cc_cwv);
+		uint64_t masks[2];
+		for (unsigned i = 0; i < 2; i++) {
+			uint64_t m = ~(uint64_t) 0;
+			if (cwv[i]) {
+				m = ~(uint64_t) 0xFFFFFFFF;
+			}
+			if (cc_cwv[i]) {
+				m &= ~(uint64_t) (1u << PIX_CCE_SHIFT);
+			}
+			masks[i] = m;
+		}
+		for (; x < WinPieces[piece] * scale; x++) {
+			buf[x] &= masks[(buf[x] >> PIX_SWBIT_SHIFT) & 1];
+		}
+	}
+}
+
 // Before DrawSpriteData()
 static INLINE void MakeSpriteCCLUT(void)
 {
@@ -1701,7 +1791,7 @@ static INLINE void T_DrawSpriteData(const bool TA_HiRes, const bool TA_TPShadSel
 		spix |= (uint64_t) (tp ? 0 : SpritePrioNum[pr]) << PIX_PRIO_SHIFT;
 		spix |= (uint64_t) SpriteCCRatio[cc] << PIX_CCRATIO_SHIFT;
 		spix |= SpriteCCLUT[pr];
-		LB.spr[i] = spix;
+		SprOut[i] = spix;
 	}
 }
 
@@ -1722,6 +1812,13 @@ static INLINE void T_MixIt(const bool TA_rbgdualen, const unsigned TA_Special, c
 {
 	(void) vdp2_line;
 	const uint32_t* lclut = &ColorCache[CurLCColor & ~0x7F];
+	const uint64_t* const s3 = MixSrc[0];
+	const uint64_t* const s2 = MixSrc[1];
+	const uint64_t* const s1 = MixSrc[2];
+	const uint64_t* const s0 = MixSrc[3];
+	const uint64_t* const sr = MixSrc[4];
+	const uint64_t* const ss = MixSrc[5];
+	const uint8_t* const lc = MixLc;
 	uint32_t blurprev[2] = { 0, 0 };
 	if (TA_Special == MIXIT_SPECIAL_GRAD) {
 		blurprev[0] = blurprev[1] = *blursrc >> PIX_RGB_SHIFT;
@@ -1746,12 +1843,12 @@ static INLINE void T_MixIt(const bool TA_rbgdualen, const unsigned TA_Special, c
 		// Lowest to highest when priority levels are equal (the back pixel has level 0 and shows on top
 		// of any other layer).
 		uint64_t tmp_pix[8] = {
-			(TA_rbgdualen ? 0 : (LB.nbg[3] + 8)[i]),
-			(TA_rbgdualen ? 0 : (LB.nbg[2] + 8)[i]),
-			(TA_rbgdualen ? 0 : (LB.nbg[1] + 8)[i]),
-			(LB.nbg[0] + 8)[i],
-			LB.rbg0[i],
-			LB.spr[i],
+			(TA_rbgdualen ? 0 : s3[i]),
+			(TA_rbgdualen ? 0 : s2[i]),
+			(TA_rbgdualen ? 0 : s1[i]),
+			s0[i],
+			sr[i],
+			ss[i],
 			0 /* null pixel */,
 			back_pix,
 		};
@@ -1807,7 +1904,7 @@ static INLINE void T_MixIt(const bool TA_rbgdualen, const unsigned TA_Special, c
 			} else if (pix & (1u << PIX_LCE_SHIFT)) {
 				// Line color
 				const uint64_t pix4 = pix3;
-				const uint32_t line_pix_rgb = lclut[LB.lc[i]];
+				const uint32_t line_pix_rgb = lclut[lc[i]];
 				pix3 = pix2;
 				pix2 = line_pix_l | ((uint64_t) line_pix_rgb << PIX_RGB_SHIFT);
 				if (TA_Special == MIXIT_SPECIAL_EXCC_LINE_CRAM0) {
@@ -1978,15 +2075,20 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 	uint32_t back_rgb24;
 	uint32_t border_ncf;
 
-	target = frame->pixels + out_line * frame->pitch;
-	frame->lineWidths[out_line] = tvdw;
-
+	// A larger picture: scale rows for the line, each scale times as wide.
+	const int scale = frame->scale > 1 ? frame->scale : 1;
+	target = frame->pixels + out_line * scale * frame->pitch;
+	int32_t lineWidth = tvdw * scale;
 	if (!ShowHOverscan) {
 		const int32_t ntdw = tvdw * 1024 / 1056;
-		const int32_t tadj = MAX(0, frame->x - ((tvdw - ntdw) >> 1));
-		target += tadj;
-		frame->lineWidths[out_line] = ntdw;
+		const int32_t tadj = MAX(0, frame->x / scale - ((tvdw - ntdw) >> 1));
+		target += tadj * scale;
+		lineWidth = ntdw * scale;
 	}
+	for (int r = 0; r < scale; r++) {
+		frame->lineWidths[out_line * scale + r] = lineWidth;
+	}
+	MixNative();
 
 	// Mednafen FIXME: timing
 	if (vdp2_line == 0) {
@@ -2032,8 +2134,10 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 	}
 
 	if (vdp2_line == 0xFFFF) {
-		for (int32_t i = 0; i < tvdw; i++) {
-			target[i] = border_ncf;
+		for (int r = 0; r < scale; r++) {
+			for (int32_t i = 0; i < tvdw * scale; i++) {
+				target[r * frame->pitch + i] = border_ncf;
+			}
 		}
 	} else {
 		// Line scroll
@@ -2120,7 +2224,9 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 		// sprite line buffer isn't trashed early).
 		if (LIKELY(UserLayerEnableMask & (1u << 6))) {
 			MakeSpriteCCLUT();
-			DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, LIB[vdp2_line].vdp1_line, LIB[vdp2_line].vdp1_hires8, w);
+			// (At scale 1 the GPU's row, when it has the line, is the sprite line.)
+			const bool gpuLine = LIB[vdp2_line].vdp1_hi && LIB[vdp2_line].vdp1_scale == 1;
+			DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, gpuLine ? LIB[vdp2_line].vdp1_hi : LIB[vdp2_line].vdp1_line, gpuLine ? false : LIB[vdp2_line].vdp1_hires8, w);
 		} else {
 			memset(LB.spr, 0, sizeof(uint64_t) * w);
 		}
@@ -2269,11 +2375,13 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 		// The window on the sprite line buffer after the BG layers have theirs.
 		ApplyWin(WINLAYER_SPRITE, LB.spr);
 
-		for (int32_t i = 0; i < tvxo; i++) {
-			target[i] = border_ncf;
-		}
-		for (int32_t i = tvxo + w; i < tvdw; i++) {
-			target[i] = border_ncf;
+		for (int r = 0; r < scale; r++) {
+			for (int32_t i = 0; i < tvxo * scale; i++) {
+				target[r * frame->pitch + i] = border_ncf;
+			}
+			for (int32_t i = (tvxo + w) * scale; i < tvdw * scale; i++) {
+				target[r * frame->pitch + i] = border_ncf;
+			}
 		}
 		{
 			const bool rbgdualen = ((BGON & 0x30) == 0x30);
@@ -2297,8 +2405,48 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 					special = MIXIT_SPECIAL_HIRES_CRAM12;
 				}
 			}
-			MixItDispatch(rbgdualen, special, CCRTMD, CCMD, target + tvxo, vdp2_line, w, back_rgb24, blursrc);
-			ReorderRGB(target + tvxo, w);
+			if (scale == 1) {
+				MixItDispatch(rbgdualen, special, CCRTMD, CCMD, target + tvxo, vdp2_line, w, back_rgb24, blursrc);
+				ReorderRGB(target + tvxo, w);
+			} else {
+				// The layers' lines widened, then each row mixed with its own sprite row: the GPU's
+				// when it has the line, else the software's widened like the rest.
+				const struct VDP2Rend_LIB* const lib = &LIB[vdp2_line];
+				const bool gpuSprites = lib->vdp1_hi && lib->vdp1_scale == scale && LIKELY(UserLayerEnableMask & (1u << 6));
+				const unsigned wide = w * scale;
+				HiRoom(scale);
+				for (unsigned k = 0; k < (gpuSprites ? 5u : 6u); k++) {
+					const uint64_t* const from = MixSrc[k];
+					uint64_t* const to = Hi[k];
+					for (unsigned i = 0; i < wide; i++) {
+						to[i] = from[i / scale];
+					}
+				}
+				for (unsigned i = 0; i < wide; i++) {
+					HiLc[i] = LB.lc[i / scale];
+				}
+				for (unsigned k = 0; k < 6; k++) {
+					if (blursrc == MixSrc[k]) {
+						blursrc = Hi[k];
+						break;
+					}
+				}
+				for (unsigned k = 0; k < 6; k++) {
+					MixSrc[k] = Hi[k];
+				}
+				MixLc = HiLc;
+				SprOut = Hi[5];
+				for (int r = 0; r < scale; r++) {
+					if (gpuSprites) {
+						DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, lib->vdp1_hi + (size_t) r * 512 * scale, false, wide);
+						ApplyWinSpriteHi(Hi[5], scale);
+					}
+					uint32_t* const row = target + r * frame->pitch + tvxo * scale;
+					MixItDispatch(rbgdualen, special, CCRTMD, CCMD, row, vdp2_line, wide, back_rgb24, blursrc);
+					ReorderRGB(row, wide);
+				}
+				MixNative();
+			}
 		}
 
 		// Mednafen FIXME: timing
@@ -2313,7 +2461,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 		}
 	}
 
-	if (DoHBlend) {
+	if (DoHBlend && scale == 1) {
 		frame->lineWidths[out_line] = ApplyHBlend(frame->pixels + out_line * frame->pitch + frame->x, frame->lineWidths[out_line]);
 	}
 }
@@ -2509,10 +2657,11 @@ void VDP2REND_StartFrame(struct SatFrame* f, bool clock28m, int SurfInterlaceFie
 	} else {
 		frame->interlaced = false;
 	}
-	frame->x = (ShowHOverscan ? 0 : 10);
-	frame->y = LineVisFirst << frame->interlaced;
+	const int scale = frame->scale > 1 ? frame->scale : 1;
+	frame->x = (ShowHOverscan ? 0 : 10) * scale;
+	frame->y = (LineVisFirst << frame->interlaced) * scale;
 	frame->w = 0;
-	frame->h = (LineVisLast + 1 - LineVisFirst) << frame->interlaced;
+	frame->h = ((LineVisLast + 1 - LineVisFirst) << frame->interlaced) * scale;
 }
 
 void VDP2REND_EndFrame(void)
@@ -2528,9 +2677,12 @@ void VDP2REND_EndFrame(void)
 		if (frame->interlaced) {
 			out_line = (out_line << 1) | frame->field;
 		}
-		uint32_t* target = frame->pixels + out_line * frame->pitch;
-		target[0] = target[1] = target[2] = target[3] = MakeColor(0, 0, 0);
-		frame->lineWidths[out_line] = 4;
+		const int scale = frame->scale > 1 ? frame->scale : 1;
+		for (int r = 0; r < scale; r++) {
+			uint32_t* target = frame->pixels + (out_line * scale + r) * frame->pitch;
+			target[0] = target[1] = target[2] = target[3] = MakeColor(0, 0, 0);
+			frame->lineWidths[out_line * scale + r] = 4;
+		}
 		NextOutLine++;
 	}
 	frame = NULL;

@@ -26,6 +26,80 @@
 #include "sh2.h"
 #include "sh2jit.h"
 #include "vdp2_render.h"
+#include "gles.h"
+#include "vdp1_gl.h"
+
+// SATRUN_GPU=scale: the VDP1 drawn on the GPU too (a context of its own, no window).
+static struct Gles* gles;
+static void* glProc(const char* name) { return glesProc(gles, name); }
+
+static void ppmWord(uint8_t* rgb, uint16_t w)
+{
+	// An RGB word as its color, a palette code as a gray of its low bits.
+	if (w & 0x8000) {
+		rgb[0] = (w & 31) << 3;
+		rgb[1] = ((w >> 5) & 31) << 3;
+		rgb[2] = ((w >> 10) & 31) << 3;
+	} else {
+		rgb[0] = rgb[1] = rgb[2] = (w * 37) & 0xFF;
+	}
+}
+
+// The displayed VDP1 frame buffer as the software and the GPU have it: prefix-sw.ppm, prefix-gpu.ppm,
+// and how many of the software's pixels the GPU's pixel at the same place matches.
+static void gpuCompare(const char* prefix)
+{
+	static uint16_t sw[256][512];
+	int scale = 1;
+	if (!VDP1_GetLineHi(0, &scale)) {
+		printf("GPU: this frame buffer mode is the software's\n");
+		return;
+	}
+	const int W = 512 * scale;
+	uint8_t* hi = malloc((size_t) W * 256 * scale * 3);
+	long same = 0, drawn = 0, drawnSame = 0;
+	for (int y = 0; y < 256; y++) {
+		const uint16_t* g = VDP1_GetLineHi(y, &scale);
+		for (int i = 0; i < W * scale; i++) {
+			ppmWord(hi + ((size_t) y * scale * W + i) * 3, g[i]);
+		}
+		static uint16_t gl0[512];
+		for (int x = 0; x < 512; x++) {
+			gl0[x] = g[(size_t) (scale / 2) * W + x * scale + scale / 2];
+		}
+		VDP1_GetLine(y, sw[y], 512, 0, 0, 0, 0);
+		for (int x = 0; x < 512; x++) {
+			same += sw[y][x] == gl0[x];
+			if (sw[y][x] || gl0[x]) {
+				drawn++;
+				drawnSame += sw[y][x] == gl0[x];
+			}
+		}
+	}
+	char path[1100];
+	snprintf(path, sizeof(path), "%s-gpu.ppm", prefix);
+	FILE* f = fopen(path, "wb");
+	if (f) {
+		fprintf(f, "P6 %d %d 255\n", W, 256 * scale);
+		fwrite(hi, 3, (size_t) W * 256 * scale, f);
+		fclose(f);
+	}
+	snprintf(path, sizeof(path), "%s-sw.ppm", prefix);
+	f = fopen(path, "wb");
+	if (f) {
+		fprintf(f, "P6 512 256 255\n");
+		for (int y = 0; y < 256; y++) {
+			for (int x = 0; x < 512; x++) {
+				uint8_t rgb[3];
+				ppmWord(rgb, sw[y][x]);
+				fwrite(rgb, 1, 3, f);
+			}
+		}
+		fclose(f);
+	}
+	free(hi);
+	printf("GPU at %dx: %.2f%% of the frame buffer matches the software's, %.2f%% of its %ld drawn pixels\n", scale, 100.0 * same / (512 * 256), drawn ? 100.0 * drawnSame / drawn : 100.0, drawn);
+}
 
 // SATRUN_PROF=file: the program counter every 100 us of CPU time, for a profile without perf.
 static uintptr_t profPC[1 << 22];
@@ -100,8 +174,10 @@ static void pmuReport(void)
 	}
 }
 
-static uint32_t pixels[704 * 576];
-static int32_t lineWidths[576];
+static uint32_t pixels1[704 * 576];
+static int32_t lineWidths1[576];
+static uint32_t* pixels = pixels1;
+static int32_t* lineWidths = lineWidths1;
 static int16_t sound[2 * 2048];
 
 static bool atFrame(const char* list, int frame)
@@ -223,7 +299,7 @@ int main(int argc, char** argv)
 	const char* shots = getenv("SATRUN_SHOTS");
 	const char* at = getenv("SATRUN_AT");
 	const int every = getenv("SATRUN_EVERY") ? atoi(getenv("SATRUN_EVERY")) : 0;
-	struct SatFrame f = { pixels, 704, lineWidths, 0, 0, 0, 0, sound, 2048, 0, false, false };
+	struct SatFrame f = { pixels, 704, lineWidths, 0, 0, 0, 0, sound, 2048, 0, false, false, 1 };
 	{
 		struct sigaction cr;
 		memset(&cr, 0, sizeof(cr));
@@ -236,6 +312,21 @@ int main(int argc, char** argv)
 		if (getenv("SATRUN_WATCHDOG")) {
 			sigaction(SIGALRM, &cr, NULL);
 			alarm(atoi(getenv("SATRUN_WATCHDOG")));
+		}
+	}
+	if (getenv("SATRUN_GPU")) {
+		char error[256] = "";
+		gles = glesCreateContext(error, sizeof(error));
+		if (!gles || !vdp1GlInit(glProc, atoi(getenv("SATRUN_GPU")), error, sizeof(error))) {
+			fprintf(stderr, "no GPU drawing: %s\n", error);
+		} else {
+			fprintf(stderr, "GPU: %s\n", glesRenderer(gles));
+			VDP1_GpuSync();
+			// The picture at the GPU's scale.
+			f.scale = vdp1GlScale();
+			f.pitch = 704 * f.scale;
+			f.pixels = pixels = calloc((size_t) f.pitch * 576 * f.scale, sizeof(uint32_t));
+			f.lineWidths = lineWidths = calloc((size_t) 576 * f.scale, sizeof(int32_t));
 		}
 	}
 	if (getenv("SATRUN_PROF")) {
@@ -370,6 +461,9 @@ int main(int argc, char** argv)
 		sh2IdleStats(found, turns, &steps);
 		printf("wait loops: master %llu found, %llu turns skipped; slave %llu parked, %llu turns skipped, %llu steps to catch up\n", (unsigned long long) found[0], (unsigned long long) turns[0],
 		       (unsigned long long) found[1], (unsigned long long) turns[1], (unsigned long long) steps);
+	}
+	if (vdp1GlOn()) {
+		gpuCompare(getenv("SATRUN_GPUSHOT") ? getenv("SATRUN_GPUSHOT") : "gpu");
 	}
 	printf("%d frames in %.2f s (%.0f fps), pc %08x\n", frames, s, frames / s, CPU[0].PC);
 	return 0;
