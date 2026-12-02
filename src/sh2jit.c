@@ -104,6 +104,14 @@ static uint32_t* StubExitMem[2];
 static uint32_t* StubSwitch[2];    // x9: the state writer or 0, x30: where to go on
 static uint32_t* StubBoundary[2];  // a boundary's slow path: x9 the state writer or 0, x30 its compare
 static uint32_t* StubResume[2];
+// A helper called from a block (arguments in w1, w2; result in w0): the cached registers written
+// back before and loaded again after.
+static const void* const Helpers[] = {
+	sh2JitRead8, sh2JitRead16, sh2JitRead32, sh2JitRead16I, sh2JitRead32I,
+	sh2JitWrite8, sh2JitWrite16, sh2JitWrite32, sh2JitMacL, sh2JitLdcSr,
+};
+#define NHELPERS (sizeof(Helpers) / sizeof(Helpers[0]))
+static uint32_t* StubHelper[2][NHELPERS];
 static uint32_t* CodeBlocks;
 // Balanced and Fast: the master's turn in cycles before the slave catches up (sh2.c runTurns); 0 in Exact
 static int32_t Turn;
@@ -141,7 +149,7 @@ static bool chunkRoom(bool move)
 }
 static const int32_t* NextEvent;
 static const uint8_t* Decode;
-static uint64_t StatBlocks, StatRuns, StatInstrs, StatFlushes, StatBytes;
+static uint64_t StatBlocks, StatRuns, StatInstrs, StatFlushes, StatBytes, StatHotBytes;
 enum { ST_INSTR, ST_X_OTHER, ST_X_EVENT, ST_X_FRT, ST_X_PIPE, ST_X_CHAIN, ST_X_END, ST__COUNT };
 static uint64_t Stats[2][ST__COUNT];
 // With ARMSAT_JITSTATS: the steps left to the interpreter, by op (Pipe_ID's top byte).
@@ -473,6 +481,22 @@ static void makeStubs(void)
 		a64_patch(a64_b(e), StubExitLazy[w]);
 	}
 
+	for (unsigned w = 0; w < 2; w++) {
+		for (unsigned h = 0; h < NHELPERS; h++) {
+			StubHelper[w][h] = e->p;
+			stubWriteBack(e, w);
+			a64_stp_x_pre(e, 29, 30, SP, -16);
+			a64_mov_x(e, 0, RC);
+			a64_mov_x_imm(e, 16, (uintptr_t) Helpers[h]);
+			a64_blr(e, 16);
+			a64_mov_w(e, 17, 0);
+			emitReload(e, w);
+			a64_mov_w(e, 0, 17);
+			a64_ldp_x_post(e, 29, 30, SP, 16);
+			a64_ret(e);
+		}
+	}
+
 	for (unsigned i = 0; i < nExit; i++) {
 		a64_patch(toExit[i], StubExit);
 	}
@@ -550,7 +574,8 @@ void sh2JitPrintStats(void)
 		}
 		printf("\n");
 	}
-	printf("code: %llu flushes, %llu bytes compiled, %.0f bytes per instruction\n", (unsigned long long) StatFlushes, (unsigned long long) StatBytes, StatInstrs ? (double) StatBytes / StatInstrs : 0.0);
+	printf("code: %llu flushes, %llu bytes compiled, %.0f bytes per instruction (%.0f in line)\n", (unsigned long long) StatFlushes, (unsigned long long) StatBytes, StatInstrs ? (double) StatBytes / StatInstrs : 0.0,
+		StatInstrs ? (double) StatHotBytes / StatInstrs : 0.0);
 }
 
 void sh2JitEnable(bool on)
@@ -696,13 +721,13 @@ static void writeState(struct Ctx* x, const struct State* s)
 // A memory access through a helper (arguments in w1, w2): the registers written back, then reloaded.
 static void callHelper(struct Ctx* x, const void* fn)
 {
-	writeBack(x);
-	a64_mov_x(&x->e, 0, RC);
-	a64_mov_x_imm(&x->e, 16, (uintptr_t) fn);
-	a64_blr(&x->e, 16);
-	a64_mov_w(&x->e, 17, 0);
-	reloadRegs(x);
-	a64_mov_w(&x->e, 0, 17);
+	for (unsigned h = 0; h < NHELPERS; h++) {
+		if (Helpers[h] == fn) {
+			a64_patch(a64_bl(&x->e), StubHelper[x->which][h]);
+			return;
+		}
+	}
+	x->e.full = true;
 }
 
 // timestamp = max(timestamp, WB_until[r])
@@ -1704,6 +1729,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	__builtin___clear_cache((char*) start, (char*) e->p);
 	__builtin___clear_cache((char*) ColdNext, (char*) x.cold.p);
 	StatBytes += (uintptr_t) e->p - (uintptr_t) start + (uintptr_t) x.cold.p - (uintptr_t) ColdNext;
+	StatHotBytes += (uintptr_t) x.thunkStart - (uintptr_t) start;
 	// ARMSAT_JITDUMP=file: the 200th block compiled, raw, with its SH-2 address in a comment line.
 	if (StatBlocks == 200 && getenv("ARMSAT_JITDUMP")) {
 		FILE* f = fopen(getenv("ARMSAT_JITDUMP"), "wb");
