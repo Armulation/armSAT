@@ -12,6 +12,7 @@
 #include "disc.h"
 #include "game.h"
 #include "libretro.h"
+#include "options.h"
 #include "parts.h"
 #include "vdp2_render.h"
 
@@ -125,6 +126,32 @@ static bool addImage(void)
 	return false;
 }
 
+#define CHOICES(...) { __VA_ARGS__, { NULL, NULL } }
+static struct retro_core_option_v2_category categories[] = {
+	{ "system", "System", "The console, its cartridge and BIOS settings." },
+	{ "video", "Video", "The picture." },
+	{ NULL, NULL, NULL },
+};
+
+static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "armsat_mode", "Mode", NULL,
+		"Exact follows the hardware's timing. Balanced and Fast loosen it for speed. Fastest is inaccurate: it drops "
+		"timing the others keep. Applies when a game next starts.",
+		NULL, "system", CHOICES({ "Exact", NULL }, { "Balanced", NULL }, { "Fast", NULL }, { "Fastest", NULL }), "Exact" },
+	{ "armsat_region", "System Region", NULL, "Auto takes the disc's. Applies when a game next starts.",
+		NULL, "system", CHOICES({ "Auto", NULL }, { "Japan", NULL }, { "North America", NULL }, { "Europe", NULL }), "Auto" },
+	{ "armsat_cart", "Cartridge", NULL, "Auto gives a game the cartridge it's known to need, else backup memory. Applies when a game next starts.",
+		NULL, "system", CHOICES({ "Auto", NULL }, { "None", NULL }, { "Backup Memory", NULL }, { "1 MB RAM", NULL }, { "4 MB RAM", NULL }), "Auto" },
+	{ "armsat_language", "BIOS Language", NULL, "Set with the clock, from the host's, when a game starts.",
+		NULL, "system", CHOICES({ "English", NULL }, { "German", NULL }, { "French", NULL }, { "Spanish", NULL }, { "Italian", NULL }, { "Japanese", NULL }), "English" },
+	{ "armsat_h_overscan", "Horizontal Overscan", NULL, "Show keeps the picture's side borders; Crop cuts them.",
+		NULL, "video", CHOICES({ "Show", NULL }, { "Crop", NULL }), "Show" },
+	{ "armsat_h_blend", "Horizontal Blend", NULL, "Softens dithering by blending neighbouring pixels.",
+		NULL, "video", CHOICES({ "Off", NULL }, { "On", NULL }), "Off" },
+	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
+};
+static struct retro_core_options_v2 options = { categories, optionDefinitions };
+
 void retro_set_environment(retro_environment_t cb)
 {
 	environ_cb = cb;
@@ -161,16 +188,7 @@ void retro_set_environment(retro_environment_t cb)
 		{ 0, 0, 0, 0, NULL },
 	};
 	cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) desc);
-	static const struct retro_variable options[] = {
-		{ "armsat_mode", "Mode (restart; Balanced and Fast loosen timing for speed, Fastest is inaccurate); Exact|Balanced|Fast|Fastest" },
-		{ "armsat_region", "System region (restart); Auto|Japan|North America|Europe" },
-		{ "armsat_cart", "Cartridge (restart); Auto|None|Backup Memory|1 MB RAM|4 MB RAM" },
-		{ "armsat_language", "BIOS language (restart; with the clock set from the host); English|German|French|Spanish|Italian|Japanese" },
-		{ "armsat_h_overscan", "Horizontal overscan; Show|Crop" },
-		{ "armsat_h_blend", "Horizontal blend (softens dithering); Off|On" },
-		{ NULL, NULL },
-	};
-	cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*) options);
+	optionsGive(cb, &options);
 }
 
 void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
@@ -184,14 +202,12 @@ void retro_deinit(void) {}
 
 static const char* option(const char* key)
 {
-	struct retro_variable v = { key, NULL };
-	return environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) ? v.value : NULL;
+	return optionValue(environ_cb, key);
 }
 
-static bool optionIs(const char* key, const char* value)
+static bool optionOn(const char* key, const char* value)
 {
-	const char* v = option(key);
-	return v && !strcmp(v, value);
+	return optionIs(environ_cb, key, value);
 }
 
 static bool hasExtension(const char* path, const char* ext)
@@ -233,7 +249,7 @@ static uint8_t* readSystemFile(const char* name, size_t* size)
 
 static void applyVideoOptions(void)
 {
-	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionIs("armsat_h_overscan", "Crop"), optionIs("armsat_h_blend", "On"));
+	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionOn("armsat_h_overscan", "Crop"), optionOn("armsat_h_blend", "On"));
 }
 
 // The cartridge's backup memory to and from <saves>/<game>.bcr.

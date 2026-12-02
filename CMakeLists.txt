@@ -54,7 +54,17 @@ set_source_files_properties(src/smpc.c src/vdp1.c PROPERTIES COMPILE_OPTIONS -Wn
 add_executable(satrun tests/satrun.c)
 target_link_libraries(satrun armsat)
 
-add_library(armsat_libretro SHARED libretro/libretro.c)
+add_library(armsat_libretro SHARED libretro/libretro.c libretro/options.c)
 target_include_directories(armsat_libretro PRIVATE libretro)
 target_link_libraries(armsat_libretro armsat)
 set_target_properties(armsat_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+
+# armsat, the standalone app: Armulators' (armulators/app, the only part that needs the submodule)
+# with the core linked in, named by app.cmake
+option(ARMSAT_APP "Build armsat, the standalone SDL2 app" OFF)
+if(ARMSAT_APP)
+	add_subdirectory(armulators)
+	armulators_app(armsat-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
+		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		LIBS armsat armulators-libretro)
+endif()
