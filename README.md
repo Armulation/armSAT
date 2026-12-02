@@ -45,6 +45,9 @@ The core's Mode option (it takes effect on the next start; `SATRUN_MODE` for `sa
   turn ends only where a block of code does. It trades accuracy for speed: its results are not
   checked against the other modes, and it is still being built.
 
+In Fast and Fastest the sound CPU and chip run on a thread of their own, with the same results as on
+the emulation's thread (`ARMSAT_SOUNDTHREAD=0` keeps them there).
+
 ## License
 
 GNU General Public License, version 2 or (at your option) any later version.

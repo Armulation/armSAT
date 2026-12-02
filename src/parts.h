@@ -157,6 +157,9 @@ void SOUND_Write16(uint32_t A, uint16_t V);
 sscpu_timestamp_t SOUND_Update(sscpu_timestamp_t timestamp);
 void SOUND_AdjustTS(int32_t delta);
 void SOUND_StartFrame(void);
+// The sound thread, when it's running, has caught up (before the CD block touches its audio buffer).
+void SOUND_Sync(void);
+void SOUND_Close(void);
 int32_t SOUND_FlushOutput(int16_t* buf, int32_t capacity);
 void SOUND_StateAction(struct StateMem* sm, bool load);
 

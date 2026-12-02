@@ -612,6 +612,7 @@ void retro_unload_game(void)
 		return;
 	}
 	cartBackupSave();
+	SOUND_Close();
 	discClose(disc);
 	disc = NULL;
 	loaded = false;

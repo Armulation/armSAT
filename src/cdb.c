@@ -1535,6 +1535,7 @@ void CDB_Reset(bool powering_up)
   ScanMode = -1;
   ScanCounter = 0;
 
+  SOUND_Sync();
   memset(CDDABuf, 0x00, sizeof(CDDABuf));
   CDDABuf_RP = 0;
   CDDABuf_WP = 0;
@@ -2027,8 +2028,11 @@ static void CheckBufPauseResume(void)
  }
 }
 
+// (The sound chip takes the audio from this buffer, on the sound thread when there is one: it has
+// caught up, SOUND_Sync(), wherever the buffer is touched here.)
 static INLINE void BufferCDDA(const uint8* inbuf, const unsigned sample_shift)
 {
+ SOUND_Sync();
  if(!CDDABuf_Count)
  {
   for(int i = 0; i < CDDABuf_PrefillCount; i++)
@@ -2466,6 +2470,7 @@ static void ClearPendingSec(void)
 
  SecPreBuf_In = false;
 
+ SOUND_Sync();
  CDDABuf_WP = CDDABuf_RP = 0;
  CDDABuf_Count = 0;
 }
@@ -3968,6 +3973,7 @@ sscpu_timestamp_t CDB_Update(sscpu_timestamp_t timestamp)
     CurPosInfo.idx = 0xFF;
     CurPosInfo.tno = 0xFF;
 
+    SOUND_Sync();
     CDDABuf_WP = 0;
     CDDABuf_RP = 0;
     CDDABuf_Count = 0;
@@ -4201,6 +4207,7 @@ void CDB_StateAction(struct StateMem* sm, bool load)
 	STATE_VAR(sm, load, PlayCmdRepCnt);
 	STATE_VAR(sm, load, ScanMode);
 	STATE_VAR(sm, load, ScanCounter);
+	SOUND_Sync();
 	STATE_VAR(sm, load, CDDABuf);
 	STATE_VAR(sm, load, CDDABuf_RP);
 	STATE_VAR(sm, load, CDDABuf_WP);
