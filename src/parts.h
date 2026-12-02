@@ -114,7 +114,7 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 bool VDP1_GetLine(int line, uint16_t* buf, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc);
 void VDP1_StateAction(struct StateMem* sm, bool load);
 void VDP1_GpuSync(void);
-const uint16_t* VDP1_GetLineHi(int line, int* scale);
+const uint16_t* VDP1_GetLineHi(int line, int width, int* scale);
 
 // VDP2
 uint32_t VDP2_Write8_DB(uint32_t A, uint16_t DB);

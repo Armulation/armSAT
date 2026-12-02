@@ -23,7 +23,7 @@ enum {
 	GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_COLOR_BUFFER_BIT = 0x4000, GL_SCISSOR_TEST = 0x0C11, GL_BLEND = 0x0BE2,
 	GL_ARRAY_BUFFER = 0x8892, GL_STREAM_DRAW = 0x88E0, GL_STATIC_DRAW = 0x88E4, GL_TRIANGLES = 0x0004, GL_VERTEX_SHADER = 0x8B31,
 	GL_FRAGMENT_SHADER = 0x8B30, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82, GL_DEPTH_TEST = 0x0B71,
-	GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5,
+	GL_PACK_ALIGNMENT = 0x0D05, GL_PACK_ROW_LENGTH = 0x0D02, GL_UNPACK_ALIGNMENT = 0x0CF5,
 };
 
 static struct {
@@ -91,7 +91,7 @@ static struct {
 	int nverts, batchWhich;
 	uint8_t* atlas;
 	int atlasX, atlasY, atlasRow;
-	int shown;
+	int shown, readWidth;
 	bool readStale;
 	uint8_t* read;      // the displayed frame buffer as read back (RGBA)
 	uint16_t* line;     // a line's words for vdp1GlLine
@@ -512,22 +512,30 @@ void vdp1GlDisplay(int which)
 	G.readStale = true;
 }
 
-const uint16_t* vdp1GlLine(int line)
+const uint16_t* vdp1GlLine(int line, int width)
 {
 	if (!G.on) {
 		return NULL;
 	}
 	const int s = G.scale, w = FB_W * s;
-	if (G.readStale) {
+	width = width > FB_W ? FB_W : width;
+	if (G.readStale || width > G.readWidth) {
+		// (Only as wide as the picture shows.)
 		flush();
 		gl.BindFramebuffer(GL_FRAMEBUFFER, G.fbo[G.shown]);
 		gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
-		gl.ReadPixels(0, 0, w, FB_H * s, GL_RGBA, GL_UNSIGNED_BYTE, G.read);
+		gl.PixelStorei(GL_PACK_ROW_LENGTH, w);
+		gl.ReadPixels(0, 0, width * s, FB_H * s, GL_RGBA, GL_UNSIGNED_BYTE, G.read);
+		gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
 		G.readStale = false;
+		G.readWidth = width;
 	}
-	const uint8_t* p = G.read + (size_t) (line & 0xFF) * s * w * 4;
-	for (int i = 0; i < w * s; i++) {
-		G.line[i] = p[i * 4] | p[i * 4 + 1] << 8;
+	for (int r = 0; r < s; r++) {
+		const uint8_t* p = G.read + ((size_t) (line & 0xFF) * s + r) * w * 4;
+		uint16_t* to = G.line + (size_t) r * w;
+		for (int i = 0; i < width * s; i++) {
+			to[i] = p[i * 4] | p[i * 4 + 1] << 8;
+		}
 	}
 	return G.line;
 }

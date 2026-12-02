@@ -1433,13 +1433,13 @@ void VDP1_GpuSync(void)
 
 // The displayed frame buffer's line from the GPU: *scale rows of 512 * *scale words, or NULL when the
 // software's line is the one to show.
-const uint16_t* VDP1_GetLineHi(int line, int* scale)
+const uint16_t* VDP1_GetLineHi(int line, int width, int* scale)
 {
 	if (!GpuDraws()) {
 		return NULL;
 	}
 	*scale = vdp1GlScale();
-	return vdp1GlLine(line);
+	return vdp1GlLine(line, width);
 }
 
 void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool new_vb_status)

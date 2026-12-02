@@ -21,6 +21,7 @@
 #include <semaphore.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -1505,13 +1506,15 @@ static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w)
 
 // What the mixer reads (NBG3, NBG2, NBG1, NBG0, RBG0, the sprites) and the line color codes, and where
 // the sprite line is made: the line buffers, or their copies widened for a larger picture.
-static const uint64_t* MixSrc[6];
-static const uint8_t* MixLc;
-static uint64_t* SprOut;
+// (Each thread its own: a larger picture's rows are mixed on several.)
+static _Thread_local const uint64_t* MixSrc[6];
+static _Thread_local const uint8_t* MixLc;
+static _Thread_local uint64_t* SprOut;
 
 // The larger picture's (a frame's scale above 1): the line buffers widened, in the mixer's order, and
 // the GPU's rows of the VDP1's lines as the emulation's thread took them.
 static uint64_t* Hi[6];
+static uint64_t* HiSpr[8];  // a sprite line for each row
 static uint8_t* HiLc;
 static int HiScale;
 static uint16_t* Vdp1Hi;
@@ -1523,6 +1526,10 @@ static void HiRoom(const int scale)
 		for (unsigned k = 0; k < 6; k++) {
 			free(Hi[k]);
 			Hi[k] = calloc((size_t) 704 * scale + 16, sizeof(uint64_t));
+		}
+		for (unsigned k = 0; k < 8; k++) {
+			free(HiSpr[k]);
+			HiSpr[k] = k < (unsigned) scale ? calloc((size_t) 704 * scale + 16, sizeof(uint64_t)) : NULL;
 		}
 		free(HiLc);
 		HiLc = calloc((size_t) 704 * scale + 16, 1);
@@ -1542,10 +1549,10 @@ static void MixNative(void)
 	SprOut = LB.spr;
 }
 
-void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line)
+void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line, int width)
 {
 	int scale = 1;
-	const uint16_t* rows = VDP1_GetLineHi(line, &scale);
+	const uint16_t* rows = VDP1_GetLineHi(line, width, &scale);
 	lib->vdp1_hi = NULL;
 	lib->vdp1_scale = scale;
 	if (!rows) {
@@ -1558,8 +1565,117 @@ void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line)
 		Vdp1HiScale = scale;
 	}
 	uint16_t* to = Vdp1Hi + (size_t) (line & 0xFF) * per;
-	memcpy(to, rows, per * sizeof(uint16_t));
+	for (int r = 0; r < scale; r++) {
+		memcpy(to + (size_t) r * 512 * scale, rows + (size_t) r * 512 * scale, (size_t) width * scale * sizeof(uint16_t));
+	}
 	lib->vdp1_hi = to;
+}
+
+// A larger picture's line: what its rows are mixed from (set by DrawLine), a row's mixing, and the
+// threads that share the rows out with the drawing thread (they spin while lines keep coming, and
+// sleep after a while without one).
+static void DrawSpriteDataDispatch(bool hires, bool tpshadsel, unsigned spctl_low, const uint16_t* vdp1sb, bool vdp1_hires8, unsigned w);
+static void MixItDispatch(bool rbgdualen, unsigned special, bool ccrtmd, bool ccmd, uint32_t* target, unsigned vdp2_line, unsigned w, uint32_t back_rgb24, const uint64_t* blursrc);
+static void ReorderRGB(uint32_t* target, const unsigned w);
+static void ApplyWinSpriteHi(uint64_t* buf, const unsigned scale);
+
+static struct {
+	bool gpuSprites;
+	const uint16_t* rows;
+	int scale, pitch, blur;
+	unsigned wide, special, vdp2_line;
+	uint32_t* target;
+	bool rbgdualen, ccrtmd, ccmd;
+	uint32_t back_rgb24;
+	const uint64_t* blursrc;
+} RowJob;
+
+static void MixRow(const int r)
+{
+	for (unsigned k = 0; k < 6; k++) {
+		MixSrc[k] = Hi[k];
+	}
+	MixLc = HiLc;
+	const uint64_t* blursrc = RowJob.blur >= 0 ? Hi[RowJob.blur] : RowJob.blursrc;
+	if (RowJob.gpuSprites) {
+		SprOut = HiSpr[r];
+		MixSrc[5] = HiSpr[r];
+		if (RowJob.blur == 5) {
+			blursrc = HiSpr[r];
+		}
+		DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, RowJob.rows + (size_t) r * 512 * RowJob.scale, false, RowJob.wide);
+		ApplyWinSpriteHi(HiSpr[r], RowJob.scale);
+	}
+	uint32_t* const row = RowJob.target + r * RowJob.pitch;
+	MixItDispatch(RowJob.rbgdualen, RowJob.special, RowJob.ccrtmd, RowJob.ccmd, row, RowJob.vdp2_line, RowJob.wide, RowJob.back_rgb24, blursrc);
+	ReorderRGB(row, RowJob.wide);
+}
+
+enum { ROW_THREADS_MOST = 2 };
+static pthread_t RowThreads[ROW_THREADS_MOST];
+static int RowThreadCount;
+static atomic_uint_least32_t RowSeq;   // a line's rows are ready to take
+static atomic_int_least32_t RowNext, RowLeft, RowCount;
+
+static void RowsTake(void)
+{
+	for (;;) {
+		// (A row is taken only while it's one of the line's: a thread late from the last line takes
+		// nothing as the next one is set up.)
+		int_least32_t r = atomic_load_explicit(&RowNext, memory_order_acquire);
+		do {
+			if (r >= atomic_load_explicit(&RowCount, memory_order_acquire)) {
+				return;
+			}
+		} while (!atomic_compare_exchange_weak_explicit(&RowNext, &r, r + 1, memory_order_acq_rel, memory_order_acquire));
+		MixRow(r);
+		atomic_fetch_sub_explicit(&RowLeft, 1, memory_order_acq_rel);
+	}
+}
+
+static void* RowThreadEntry(void* arg)
+{
+	(void) arg;
+	uint32_t seen = 0;
+	unsigned idle = 0;
+	for (;;) {
+		const uint32_t seq = atomic_load_explicit(&RowSeq, memory_order_acquire);
+		if (seq == seen) {
+			if (++idle > 20000) {
+				struct timespec t = { 0, 300000 };
+				nanosleep(&t, NULL);
+			}
+			continue;
+		}
+		seen = seq;
+		idle = 0;
+		RowsTake();
+	}
+	return NULL;
+}
+
+static void RowsRun(const int rows)
+{
+	if (!RowThreadCount) {
+		long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+		const int want = cpus >= 4 ? ROW_THREADS_MOST : cpus == 3 ? 1 : 0;
+		for (int i = 0; i < want; i++) {
+			if (pthread_create(&RowThreads[RowThreadCount], NULL, RowThreadEntry, NULL) == 0) {
+				RowThreadCount++;
+			}
+		}
+		if (!RowThreadCount) {
+			RowThreadCount = -1;
+		}
+	}
+	atomic_store_explicit(&RowCount, 0, memory_order_release);
+	atomic_store_explicit(&RowNext, 0, memory_order_release);
+	atomic_store_explicit(&RowLeft, rows, memory_order_release);
+	atomic_store_explicit(&RowCount, rows, memory_order_release);
+	atomic_fetch_add_explicit(&RowSeq, 1, memory_order_release);
+	RowsTake();
+	while (atomic_load_explicit(&RowLeft, memory_order_acquire) > 0) {
+	}
 }
 
 // ApplyWin() for a sprite line scale times as wide.
@@ -1631,6 +1747,7 @@ static INLINE void T_DrawSpriteData(const bool TA_HiRes, const bool TA_TPShadSel
 	spix_base_or |= ((LineColorEn >> 5 /* 5 here, not 6 */) & 1) << PIX_LCE_SHIFT;
 	spix_base_or |= (((CCCTL >> 12) & 0x7) == 0x0) << PIX_GRAD_SHIFT;
 	spix_base_or |= ((CCCTL >> 6) & 1) << PIX_LAYER_CCE_SHIFT;
+	uint64_t* const out = SprOut;
 
 	for (unsigned i = 0; LIKELY(i < w); i++) {
 		unsigned src;
@@ -1791,7 +1908,7 @@ static INLINE void T_DrawSpriteData(const bool TA_HiRes, const bool TA_TPShadSel
 		spix |= (uint64_t) (tp ? 0 : SpritePrioNum[pr]) << PIX_PRIO_SHIFT;
 		spix |= (uint64_t) SpriteCCRatio[cc] << PIX_CCRATIO_SHIFT;
 		spix |= SpriteCCLUT[pr];
-		SprOut[i] = spix;
+		out[i] = spix;
 	}
 }
 
@@ -2410,40 +2527,52 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 				ReorderRGB(target + tvxo, w);
 			} else {
 				// The layers' lines widened, then each row mixed with its own sprite row: the GPU's
-				// when it has the line, else the software's widened like the rest.
+				// when it has the line (the rows shared out among the row threads), else the
+				// software's widened like the rest (one row mixed, the others copies of it).
 				const struct VDP2Rend_LIB* const lib = &LIB[vdp2_line];
 				const bool gpuSprites = lib->vdp1_hi && lib->vdp1_scale == scale && LIKELY(UserLayerEnableMask & (1u << 6));
 				const unsigned wide = w * scale;
 				HiRoom(scale);
 				for (unsigned k = 0; k < (gpuSprites ? 5u : 6u); k++) {
-					const uint64_t* const from = MixSrc[k];
-					uint64_t* const to = Hi[k];
-					for (unsigned i = 0; i < wide; i++) {
-						to[i] = from[i / scale];
+					const uint64_t* from = MixSrc[k];
+					uint64_t* to = Hi[k];
+					for (unsigned i = 0; i < w; i++) {
+						const uint64_t v = from[i];
+						for (int c = 0; c < scale; c++) {
+							*to++ = v;
+						}
 					}
 				}
-				for (unsigned i = 0; i < wide; i++) {
-					HiLc[i] = LB.lc[i / scale];
+				for (unsigned i = 0; i < w; i++) {
+					memset(HiLc + i * scale, LB.lc[i], scale);
 				}
-				for (unsigned k = 0; k < 6; k++) {
+				RowJob.blur = -1;
+				for (int k = 0; k < 6; k++) {
 					if (blursrc == MixSrc[k]) {
-						blursrc = Hi[k];
+						RowJob.blur = k;
 						break;
 					}
 				}
-				for (unsigned k = 0; k < 6; k++) {
-					MixSrc[k] = Hi[k];
-				}
-				MixLc = HiLc;
-				SprOut = Hi[5];
-				for (int r = 0; r < scale; r++) {
-					if (gpuSprites) {
-						DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, lib->vdp1_hi + (size_t) r * 512 * scale, false, wide);
-						ApplyWinSpriteHi(Hi[5], scale);
+				RowJob.gpuSprites = gpuSprites;
+				RowJob.rows = gpuSprites ? lib->vdp1_hi : NULL;
+				RowJob.scale = scale;
+				RowJob.wide = wide;
+				RowJob.target = target + tvxo * scale;
+				RowJob.pitch = frame->pitch;
+				RowJob.rbgdualen = rbgdualen;
+				RowJob.special = special;
+				RowJob.ccrtmd = CCRTMD;
+				RowJob.ccmd = CCMD;
+				RowJob.vdp2_line = vdp2_line;
+				RowJob.back_rgb24 = back_rgb24;
+				RowJob.blursrc = blursrc;
+				if (gpuSprites) {
+					RowsRun(scale);
+				} else {
+					MixRow(0);
+					for (int r = 1; r < scale; r++) {
+						memcpy(RowJob.target + r * frame->pitch, RowJob.target, wide * sizeof(uint32_t));
 					}
-					uint32_t* const row = target + r * frame->pitch + tvxo * scale;
-					MixItDispatch(rbgdualen, special, CCRTMD, CCMD, row, vdp2_line, wide, back_rgb24, blursrc);
-					ReorderRGB(row, wide);
 				}
 				MixNative();
 			}

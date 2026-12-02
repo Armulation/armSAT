@@ -44,8 +44,9 @@ void vdp1GlErase(int which, int x0, int y0, int x1, int y1, uint16_t word);
 void vdp1GlPoke(int which, int x, int y, uint16_t word);
 // Frame buffer `which` is the displayed one from now on.
 void vdp1GlDisplay(int which);
-// The displayed frame buffer's line, scale rows of 512 * scale words; NULL when it isn't on.
-const uint16_t* vdp1GlLine(int line);
+// The displayed frame buffer's line, scale rows 512 * scale words apart, the first width * scale words
+// of each filled; NULL when it isn't on.
+const uint16_t* vdp1GlLine(int line, int width);
 // The finished picture (w x h 0xRRGGBB words, its top row first) drawn into a frame buffer, for a
 // frontend that shows what the core draws in its context; bottomLeft when that frame buffer's first
 // row is the bottom one. Works once vdp1GlInit() has found the GL functions, whether or not the rest

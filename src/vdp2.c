@@ -401,7 +401,7 @@ static INLINE int32_t AddHCounter(const sscpu_timestamp_t event_timestamp, int32
 				}
 				// Always called: it has side effects.
 				lib->vdp1_hires8 = VDP1_GetLine(VCounter, lib->vdp1_line, (HRes & 1) ? 352 : 320, (int32_t) RotParams[0].XstAccum >> 1, (int32_t) RotParams[0].YstAccum >> 1, (int32_t) RotParams[0].DX >> 1, (int32_t) RotParams[0].DY >> 1);
-				VDP2REND_Vdp1Hi(lib, VCounter);
+				VDP2REND_Vdp1Hi(lib, VCounter, (HRes & 1) ? 352 : 320);
 				VDP2REND_DrawLine(InternalVB ? -1 : VCounter, CRTLineCounter, !Odd);
 				CRTLineCounter++;
 			} else if (VPhase == VPHASE_TOP_BORDER || VPhase == VPHASE_BOTTOM_BORDER) {
