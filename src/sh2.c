@@ -2981,6 +2981,31 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 	return eff_ts;
 }
 
+// MAC.W @Rm+,@Rn+ after its DoIDIF (the recompiler's), as sh2_ops.inc does it.
+void sh2JitMacW(struct Sh2* c, uint32_t nm)
+{
+	const unsigned n = (nm >> 4) & 0xF, m = nm & 0xF;
+	int16_t m0, m1;
+	m0 = MemRead(c, c->R[m], 2, 0);
+	c->R[m] += 2;
+	m1 = MemRead(c, c->R[n], 2, 0);
+	c->R[n] += 2;
+	if (c->SR & 0x002) {
+		const int32_t b = (int32_t) m0 * m1;
+		uint64_t sum = (int64_t) (int32_t) c->MACL + b;
+		if (sum > 0x000000007FFFFFFFULL && sum < 0xFFFFFFFF80000000ULL) {
+			c->MACH |= 1;
+			sum = b < 0 ? 0x80000000ULL : 0x7FFFFFFFULL;
+		}
+		c->MACL = (uint32_t) sum;
+	} else {
+		const uint64_t sum = (c->MACL | ((uint64_t) c->MACH << 32)) + (uint64_t) ((int64_t) m0 * m1);
+		c->MACL = (uint32_t) sum;
+		c->MACH = (uint32_t) (sum >> 32);
+	}
+	c->timestamp++;
+}
+
 // MAC.L @Rm+,@Rn+ after its DoIDIF (the recompiler's), as sh2_ops.inc does it.
 void sh2JitMacL(struct Sh2* c, uint32_t nm)
 {

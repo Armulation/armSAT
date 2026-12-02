@@ -44,6 +44,8 @@ enum {
 	OP_NEG_REG_REG = 0x44, OP_SUB_REG_REG = 0x46, OP_AND_REG_REG = 0x49, OP_AND_IMM_REG0 = 0x4a,
 	OP_NOT_REG_REG = 0x4c, OP_OR_REG_REG = 0x4d, OP_OR_IMM_REG0 = 0x4e, OP_TST_REG_REG = 0x51,
 	OP_TST_IMM_REG0 = 0x52, OP_XOR_REG_REG = 0x54, OP_XOR_IMM_REG0 = 0x55,
+	OP_DIV1_REG_REG = 0x35, OP_DIV0S_REG_REG = 0x36, OP_DIV0U = 0x37, OP_MAC_W = 0x40,
+	OP_ROTL_REG = 0x57, OP_ROTR_REG = 0x58, OP_ROTCL_REG = 0x59, OP_ROTCR_REG = 0x5a,
 	OP_SHAR_REG = 0x5b, OP_SHLL_REG = 0x5c, OP_SHLR_REG = 0x5d, OP_SHLL2_REG = 0x5e, OP_SHLR2_REG = 0x5f,
 	OP_SHLL8_REG = 0x60, OP_SHLR8_REG = 0x61, OP_SHLL16_REG = 0x62, OP_SHLR16_REG = 0x63,
 	OP_BF = 0x64, OP_BT = 0x66, OP_BRA = 0x68, OP_CLRT = 0x6f, OP_NOP = 0x75, OP_SETT = 0x77,
@@ -108,7 +110,7 @@ static uint32_t* StubResume[2];
 // back before and loaded again after.
 static const void* const Helpers[] = {
 	sh2JitRead8, sh2JitRead16, sh2JitRead32, sh2JitRead16I, sh2JitRead32I,
-	sh2JitWrite8, sh2JitWrite16, sh2JitWrite32, sh2JitMacL, sh2JitLdcSr,
+	sh2JitWrite8, sh2JitWrite16, sh2JitWrite32, sh2JitMacL, sh2JitLdcSr, sh2JitMacW,
 };
 #define NHELPERS (sizeof(Helpers) / sizeof(Helpers[0]))
 static uint32_t* StubHelper[2][NHELPERS];
@@ -503,6 +505,13 @@ static void makeStubs(void)
 			a64_blr(e, 16);
 			a64_mov_w(e, 17, 0);
 			emitReload(e, w);
+			if (Lean) {
+				// (Fastest's code doesn't wait for a register's load or the pipeline, but what went
+				// through the bus or a chip takes its time: the timestamp on to where the access ends.)
+				a64_ldr_w(e, 9, RC, OFF(MA_until));
+				a64_cmp_w(e, RTS, 9);
+				a64_csel_w(e, RTS, 9, RTS, A64_LT);
+			}
 			a64_mov_w(e, 0, 17);
 			a64_ldp_x_post(e, 29, 30, SP, 16);
 			a64_ret(e);
@@ -1007,10 +1016,47 @@ static bool isSimpleOp(unsigned op)
 	case OP_MOV_L_IDXREGINDIR_REG: case OP_MOV_B_REG0_GBRINDIRDISP: case OP_MOV_W_REG0_GBRINDIRDISP:
 	case OP_MOV_L_REG0_GBRINDIRDISP: case OP_MOV_B_GBRINDIRDISP_REG0: case OP_MOV_W_GBRINDIRDISP_REG0:
 	case OP_MOV_L_GBRINDIRDISP_REG0: case OP_XTRCT_REG_REG: case OP_ADDC_REG_REG: case OP_SUBC_REG_REG:
-	case OP_CLRMAC: case OP_MULS_W_REG_REG: case OP_MULU_W_REG_REG: case OP_MAC_L:
+	case OP_CLRMAC: case OP_MULS_W_REG_REG: case OP_MULU_W_REG_REG: case OP_MAC_L: case OP_MAC_W:
+	case OP_DIV1_REG_REG: case OP_DIV0S_REG_REG: case OP_DIV0U:
+	case OP_ROTL_REG: case OP_ROTR_REG: case OP_ROTCL_REG: case OP_ROTCR_REG:
 		return true;
 	}
 	return false;
+}
+
+// Instructions that only work on registers (and the PC-relative loads, of constants): what one CPU
+// does with them the other can't see.
+static bool isRegisterOp(unsigned op)
+{
+	switch (op) {
+	case OP_MOV_IMM_REG: case OP_MOV_REG_REG: case OP_MOV_W_PCREL_REG: case OP_MOV_L_PCREL_REG: case OP_MOVA_PCREL_REG0:
+	case OP_MOVT_REG: case OP_SWAP_B_REG_REG: case OP_SWAP_W_REG_REG:
+	case OP_ADD_REG_REG: case OP_ADD_IMM_REG: case OP_CMP_EQ_IMM_REG0: case OP_CMP_EQ_REG_REG:
+	case OP_CMP_HS_REG_REG: case OP_CMP_GE_REG_REG: case OP_CMP_HI_REG_REG: case OP_CMP_GT_REG_REG:
+	case OP_CMP_PZ_REG: case OP_CMP_PL_REG: case OP_DT:
+	case OP_EXTS_B_REG_REG: case OP_EXTS_W_REG_REG: case OP_EXTU_B_REG_REG: case OP_EXTU_W_REG_REG:
+	case OP_NEG_REG_REG: case OP_SUB_REG_REG: case OP_AND_REG_REG: case OP_AND_IMM_REG0:
+	case OP_NOT_REG_REG: case OP_OR_REG_REG: case OP_OR_IMM_REG0: case OP_TST_REG_REG:
+	case OP_TST_IMM_REG0: case OP_XOR_REG_REG: case OP_XOR_IMM_REG0:
+	case OP_SHAR_REG: case OP_SHLL_REG: case OP_SHLR_REG: case OP_SHLL2_REG: case OP_SHLR2_REG:
+	case OP_SHLL8_REG: case OP_SHLR8_REG: case OP_SHLL16_REG: case OP_SHLR16_REG:
+	case OP_ROTL_REG: case OP_ROTR_REG: case OP_ROTCL_REG: case OP_ROTCR_REG:
+	case OP_DIV1_REG_REG: case OP_DIV0S_REG_REG: case OP_DIV0U:
+	case OP_CLRT: case OP_NOP: case OP_SETT: case OP_XTRCT_REG_REG: case OP_ADDC_REG_REG: case OP_SUBC_REG_REG:
+	case OP_CLRMAC: case OP_MULS_W_REG_REG: case OP_MULU_W_REG_REG:
+	case OP_BF: case OP_BT: case OP_BF_S: case OP_BT_S: case OP_BRA:
+		return true;
+	}
+	return false;
+}
+
+// Fastest: whether an instruction's boundary only looks at the pipeline's snapshot, not at the
+// limit. Not the slave's before an instruction that reads or writes memory: it may not do that
+// ahead of the master's time, where the master could yet write what it read or write over what it
+// wrote (a flag set and then cleared, and both wait for the other).
+static bool leanBoundary(const struct Ctx* x, unsigned op)
+{
+	return x->which == 0 || isRegisterOp(op);
 }
 
 // Instructions whose body comes before their DoIDIF, with interrupts held off for the next one
@@ -1489,6 +1535,100 @@ static void emitSimpleBody(struct Ctx* x, unsigned op, uint16_t w)
 		imm(x, 1, (n << 4) | m);
 		callHelper(x, (const void*) sh2JitMacL);
 		break;
+	case OP_MAC_W:
+		imm(x, 1, (n << 4) | m);
+		callHelper(x, (const void*) sh2JitMacW);
+		break;
+	case OP_ROTL_REG:
+	case OP_ROTR_REG:
+	case OP_ROTCL_REG:
+	case OP_ROTCR_REG: {
+		// The bit rotated out into T (w12); the bit in from it, or from T as it was.
+		const bool left = op == OP_ROTL_REG || op == OP_ROTCL_REG, carry = op == OP_ROTCL_REG || op == OP_ROTCR_REG;
+		wbCheck(x, n);
+		ld(x, 10, OFF_R(n));
+		if (left) {
+			a64_lsr_w_imm(e, 12, 10, 31);
+		} else {
+			a64_ubfm_w(e, 12, 10, 0, 0);
+		}
+		if (carry) {
+			ld(x, 13, OFF(SR));
+			a64_ubfm_w(e, 13, 13, 0, 0);
+		} else {
+			a64_mov_w(e, 13, 12);
+		}
+		if (left) {
+			a64_lsl_w_imm(e, 10, 10, 1);
+		} else {
+			a64_lsr_w_imm(e, 10, 10, 1);
+			a64_lsl_w_imm(e, 13, 13, 31);
+		}
+		a64_orr_w(e, 10, 10, 13);
+		st(x, 10, OFF_R(n));
+		setT(x);
+		break;
+	}
+	case OP_DIV0U:
+		ld(x, 11, OFF(SR));
+		imm(x, 9, ~0x301u);
+		a64_and_w(e, 11, 11, 9);
+		st(x, 11, OFF(SR));
+		break;
+	case OP_DIV0S_REG_REG:
+		// Q and M the signs of Rn and Rm, T whether they differ.
+		wbCheck(x, n);
+		wbCheck(x, m);
+		ld(x, 10, OFF_R(n));
+		ld(x, 14, OFF_R(m));
+		a64_lsr_w_imm(e, 10, 10, 31);
+		a64_lsr_w_imm(e, 14, 14, 31);
+		ld(x, 11, OFF(SR));
+		imm(x, 9, ~0x301u);
+		a64_and_w(e, 11, 11, 9);
+		a64_eor_w(e, 12, 10, 14);
+		a64_orr_w(e, 11, 11, 12);
+		a64_lsl_w_imm(e, 10, 10, 8);
+		a64_orr_w(e, 11, 11, 10);
+		a64_lsl_w_imm(e, 14, 14, 9);
+		a64_orr_w(e, 11, 11, 14);
+		st(x, 11, OFF(SR));
+		break;
+	case OP_DIV1_REG_REG:
+		// A step of the division (sh2_ops.inc), without branches.
+		wbCheck(x, n);
+		wbCheck(x, m);
+		ld(x, 11, OFF(SR));
+		ld(x, 10, OFF_R(n));
+		ld(x, 14, OFF_R(m));
+		a64_lsr_w_imm(e, 12, 10, 31);          // new Q: Rn's top bit
+		a64_ubfm_w(e, 13, 11, 0, 0);           // T
+		a64_lsl_w_imm(e, 10, 10, 1);
+		a64_orr_w(e, 10, 10, 13);              // Rn = Rn << 1 | T (tmp)
+		a64_ubfm_w(e, 3, 11, 9, 9);            // M
+		a64_ubfm_w(e, 4, 11, 8, 8);            // Q
+		a64_eor_w(e, 12, 12, 3);               // new Q ^= M
+		a64_sub_w(e, 6, 10, 14);
+		a64_add_w(e, 7, 10, 14);
+		a64_cmp_w(e, 6, 10);
+		a64_cset_w(e, 8, A64_HI);              // Rn - Rm > tmp
+		a64_cmp_w(e, 7, 10);
+		a64_cset_w(e, 9, A64_LO);              // Rn + Rm < tmp
+		a64_cmp_w(e, 4, 3);
+		a64_csel_w(e, 6, 6, 7, A64_EQ);        // Q == M: the difference, else the sum
+		a64_csel_w(e, 8, 8, 9, A64_EQ);
+		a64_eor_w(e, 12, 12, 8);
+		st(x, 6, OFF_R(n));
+		// SR's Q = new Q, T = (new Q == M).
+		imm(x, 9, ~0x101u);
+		a64_and_w(e, 11, 11, 9);
+		a64_lsl_w_imm(e, 13, 12, 8);
+		a64_orr_w(e, 11, 11, 13);
+		a64_cmp_w(e, 12, 3);
+		a64_cset_w(e, 13, A64_EQ);
+		a64_orr_w(e, 11, 11, 13);
+		st(x, 11, OFF(SR));
+		break;
 	}
 }
 
@@ -1545,7 +1685,7 @@ static void emitSlotAndOn(struct Ctx* x, uint32_t constTarget, uint16_t slotWord
 	struct A64* e = &x->e;
 	const unsigned slotOp = Decode[slotWord];
 	const struct State mem = { false, 0, 0, 0 };
-	emitLoopWork(x, &mem, true);
+	emitLoopWork(x, &mem, leanBoundary(x, slotOp));
 	stat(x, ST_INSTR);
 	// DoIDIF(false) from the target's word: Pipe_ID, then the fetch at PC.
 	ld(x, 10, OFF(Pipe_IF));
@@ -1657,7 +1797,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		}
 		struct Thunk* exBefore = NULL;
 		if (count) {
-			exBefore = emitLoopWork(&x, &before, true);
+			exBefore = emitLoopWork(&x, &before, leanBoundary(&x, op));
 		}
 		if (!ok || !inPage(&x, A + 4)) {
 			break;
