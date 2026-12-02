@@ -8,7 +8,8 @@
 
 struct Disc;
 
-// A .cue/.bin, .chd or .m3u (its first disc); NULL when it can't be read.
+// A .cue/.bin, .ccd/.img, .iso, a .zip of one of those, a .chd, or an .m3u (its first disc); NULL when
+// it can't be read.
 struct Disc* discOpen(const char* path);
 void discClose(struct Disc* d);
 int discCount(const char* path);

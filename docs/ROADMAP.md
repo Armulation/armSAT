@@ -15,7 +15,7 @@ for speed on low-end ARM devices.
   the memory map in `ss.cpp`).
 - **SCU** (interrupts, DMA, DSP), **SMPC** (reset, INTBACK, RTC, pads), **VDP1**, **VDP2**, **SCSP**
   with its 68000, **CD block**: C ports of Mednafen's.
-- **Discs:** armPSX's reader (`.cue/.bin`, `.chd`, `.m3u`).
+- **Discs:** armPSX's reader (`.cue/.bin`, `.chd`, `.m3u`), with `.ccd/.img`, `.iso` and `.zip` added here.
 - **Modes**, as in armPSX: Exact (Mednafen's results), then Balanced and Fast, which relax timing and
   skip the SH-2 data cache (Fast). Fast is the one for handhelds. What each does is in the README.
 - **Renderers:** software first (VDP1 into its framebuffers, VDP2 by line, as Mednafen does), then GL

@@ -54,9 +54,9 @@ void retro_get_system_info(struct retro_system_info* info)
 	memset(info, 0, sizeof(*info));
 	info->library_name = "armSAT";
 	info->library_version = "0.1";
-	info->valid_extensions = "cue|chd|m3u";
+	info->valid_extensions = "cue|chd|m3u|zip|ccd|iso";
 	info->need_fullpath = true;
-	info->block_extract = false;
+	info->block_extract = true;
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info)

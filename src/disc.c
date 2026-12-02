@@ -9,8 +9,10 @@
 #include <sys/stat.h>
 #include <libchdr/chd.h>
 #include "disc.h"
+#include "zsrc.h"
 
-// Disc images: .cue sheets with their .bin files, .chd, and .m3u lists of either. The track layout
+// Disc images: .cue sheets with their .bin files, CloneCD .ccd files with their .img, .iso (each on its
+// own or together in a .zip), .chd, and .m3u lists of any of them. The track layout
 // (pregaps in and out of the image, postgaps) and the subchannel Q made for each sector follow
 // Mednafen's CDAccess_Image and Beetle PSX's CDAccess_CHD (GPL-2.0-or-later).
 
@@ -21,7 +23,7 @@ struct Track {
 	uint8_t control;
 	int32_t lba, pregap, pregapDv, sectors, postgap;
 	int32_t index[100];
-	FILE* file;            // .bin; NULL for a .chd
+	struct Src* file;      // .bin; NULL for a .chd
 	int64_t fileOffset;    // bytes (.bin) or frames (.chd) of the first INDEX 01 sector
 	int sectorSize;
 	bool audioMsbFirst;
@@ -34,8 +36,9 @@ struct Disc {
 	int first, last;
 	int32_t total;
 	struct Toc toc;
-	FILE* files[100];
+	struct Src* files[100];  // the .bin files that aren't a .zip's
 	int fileCount;
+	struct ZipArc* zip;
 	chd_file* chd;
 	uint8_t* hunk;
 	uint32_t hunkBytes, hunks;
@@ -265,17 +268,48 @@ static void pathNextTo(char* out, size_t size, const char* base, const char* nam
 	}
 }
 
-static struct Disc* openCue(const char* path) {
-	FILE* f = fopen(path, "r");
+// A line of text at *at into line (and *at past it); false at the end.
+static bool textLine(const char** at, char* line, size_t size) {
+	const char* s = *at;
+	if (!*s) return false;
+	size_t n = strcspn(s, "\n");
+	snprintf(line, size, "%.*s", (int) n, s);
+	*at = s + n + (s[n] == '\n');
+	return true;
+}
+
+static char* fileText(const char* path) {
+	FILE* f = fopen(path, "rb");
 	if (!f) return NULL;
+	fseek(f, 0, SEEK_END);
+	long size = ftell(f);
+	char* text = size >= 0 && size < (16 << 20) ? malloc(size + 1) : NULL;
+	fseek(f, 0, SEEK_SET);
+	if (text && fread(text, 1, size, f) != (size_t) size) {
+		free(text);
+		text = NULL;
+	}
+	if (text) text[size] = 0;
+	fclose(f);
+	return text;
+}
+
+// A sheet's text (freed here), from the file at path or from a .zip (then its files are members too).
+static struct Disc* openCueText(char* text, const char* path, struct ZipArc* zip) {
+	if (!text) {
+		zipClose(zip);
+		return NULL;
+	}
 	struct Disc* d = calloc(1, sizeof *d);
-	struct { FILE* file; int64_t size; int32_t index0, index1; int pregap, postgap; } info[100];
+	d->zip = zip;
+	struct { struct Src* file; int64_t size; int32_t index0, index1; int pregap, postgap; } info[100];
 	memset(info, 0, sizeof info);
-	FILE* current = NULL;
+	struct Src* current = NULL;
 	int64_t currentSize = 0;
 	int track = 0;
 	char line[1024];
-	while (fgets(line, sizeof line, f)) {
+	const char* at = text;
+	while (textLine(&at, line, sizeof line)) {
 		char* p = line;
 		char* key = nextToken(&p);
 		if (!key) continue;
@@ -283,17 +317,21 @@ static struct Disc* openCue(const char* path) {
 		if (!strcmp(key, "FILE")) {
 			char* name = nextToken(&p);
 			if (!name) continue;
-			char full[1024];
-			pathNextTo(full, sizeof full, path, name);
-			current = fopen(full, "rb");
+			if (zip) {
+				const int m = zipFind(zip, name);
+				current = m < 0 ? NULL : zipMember(zip, m);
+			} else {
+				char full[1024];
+				pathNextTo(full, sizeof full, path, name);
+				current = srcOpenFile(full);
+				if (current) d->files[d->fileCount++] = current;
+			}
 			if (!current) {
-				fclose(f);
+				free(text);
 				discClose(d);
 				return NULL;
 			}
-			d->files[d->fileCount++] = current;
-			fseek(current, 0, SEEK_END);
-			currentSize = ftell(current);
+			currentSize = srcSize(current);
 		} else if (!strcmp(key, "TRACK")) {
 			char* number = nextToken(&p);
 			char* type = nextToken(&p);
@@ -348,11 +386,12 @@ static struct Disc* openCue(const char* path) {
 			}
 		}
 	}
-	fclose(f);
+	free(text);
 	if (!d->last) {
 		discClose(d);
 		return NULL;
 	}
+	if (zip) zipIndex(zip);
 	int32_t lba = 0;
 	for (int i = d->first; i <= d->last; i++) {
 		struct Track* t = &d->tracks[i];
@@ -418,6 +457,66 @@ static const char* folderList(const char* path, char* out, size_t size) {
 	return out;
 }
 
+// A .ccd as the sheet it amounts to: its .img, each track's mode and its indexes 0 and 1. (The
+// subchannel is made here as for a .cue; a .sub isn't read.)
+static char* ccdSheet(const char* text, const char* name) {
+	char* out = malloc(100 * 96 + strlen(name) + 64);
+	char img[1024];
+	snprintf(img, sizeof img, "%s", name);
+	const char* slash = strrchr(img, '/');
+	char* dot = strrchr(img, '.');
+	if (dot && (!slash || dot > slash)) memcpy(dot, ".img", 5);
+	int n = sprintf(out, "FILE \"%s\" BINARY\n", slash ? slash + 1 : img);
+	int track = 0, mode = -1;
+	long index0 = -1, index1 = -1;
+	char line[1024];
+	const char* at = text;
+	for (;;) {
+		const bool more = textLine(&at, line, sizeof line);
+		int v;
+		long l;
+		if (!more || sscanf(line, " [TRACK %d]", &v) == 1 || sscanf(line, " [Track %d]", &v) == 1) {
+			if (track >= 1 && track <= 99 && index1 >= 0) {
+				n += sprintf(out + n, "TRACK %02d %s\n", track, mode == 0 ? "AUDIO" : mode == 1 ? "MODE1/2352" : "MODE2/2352");
+				if (index0 >= 0 && index0 < index1) n += sprintf(out + n, "INDEX 00 %02ld:%02ld:%02ld\n", index0 / 4500, index0 / 75 % 60, index0 % 75);
+				n += sprintf(out + n, "INDEX 01 %02ld:%02ld:%02ld\n", index1 / 4500, index1 / 75 % 60, index1 % 75);
+			}
+			if (!more) break;
+			track = v;
+			mode = -1;
+			index0 = index1 = -1;
+		} else if (sscanf(line, " MODE=%d", &v) == 1 || sscanf(line, " Mode=%d", &v) == 1) {
+			mode = v;
+		} else if (sscanf(line, " INDEX 0=%ld", &l) == 1 || sscanf(line, " Index 0=%ld", &l) == 1) {
+			index0 = l;
+		} else if (sscanf(line, " INDEX 1=%ld", &l) == 1 || sscanf(line, " Index 1=%ld", &l) == 1) {
+			index1 = l;
+		}
+	}
+	return out;
+}
+
+// A .cue, a .ccd with its .img, or an .iso (one track of 2048-byte sectors), on its own or as the
+// member of a .zip.
+static struct Disc* openSheet(const char* path, struct ZipArc* zip, int member) {
+	const char* slash = strrchr(path, '/');
+	if (hasExtension(path, ".iso")) {
+		char* text = malloc(strlen(path) + 64);
+		sprintf(text, "FILE \"%s\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n", slash ? slash + 1 : path);
+		return openCueText(text, path, zip);
+	}
+	char* text = zip ? zipText(zip, member) : fileText(path);
+	if (text && hasExtension(path, ".ccd")) {
+		char* sheet = ccdSheet(text, path);
+		free(text);
+		text = sheet;
+	} else if (!hasExtension(path, ".cue") && !hasExtension(path, ".ccd")) {
+		free(text);
+		text = NULL;
+	}
+	return openCueText(text, path, zip);
+}
+
 int discCount(const char* path) {
 	char inner[1024];
 	path = folderList(path, inner, sizeof inner);
@@ -437,8 +536,19 @@ struct Disc* discOpenIndex(const char* path, int index) {
 		return discOpenIndex(entry, 0);
 	}
 	if (hasExtension(path, ".chd")) return openChd(path);
-	if (hasExtension(path, ".cue")) return openCue(path);
-	return NULL;
+	if (hasExtension(path, ".zip")) {
+		// Its first sheet, CloneCD control file or .iso.
+		struct ZipArc* zip = zipOpen(path);
+		static const char* const kinds[] = { ".cue", ".ccd", ".iso" };
+		for (int k = 0; zip && k < 3; k++) {
+			for (int i = 0; i < zipCount(zip); i++) {
+				if (hasExtension(zipName(zip, i), kinds[k])) return openSheet(zipName(zip, i), zip, i);
+			}
+		}
+		zipClose(zip);
+		return NULL;
+	}
+	return openSheet(path, NULL, 0);
 }
 
 struct Disc* discOpen(const char* path) {
@@ -458,7 +568,8 @@ void discClose(struct Disc* d) {
 		pthread_mutex_destroy(&d->lock);
 		pthread_cond_destroy(&d->changed);
 	}
-	for (int i = 0; i < d->fileCount; i++) fclose(d->files[i]);
+	for (int i = 0; i < d->fileCount; i++) srcClose(d->files[i]);
+	zipClose(d->zip);
 	if (d->chd) chd_close(d->chd);
 	if (d->chd) {
 		for (int i = 0; i < HUNK_SLOTS; i++) free(d->slots[i]);
@@ -569,12 +680,10 @@ static void readData(struct Disc* d, const struct Track* t, int32_t lba, uint8_t
 	}
 	if (t->format == FORMAT_MODE1) {
 		synthHeader(buf, lba, FORMAT_MODE1_RAW);
-		fseek(t->file, t->fileOffset + sector * 2048, SEEK_SET);
-		if (fread(buf + 16, 1, 2048, t->file) != 2048) memset(buf + 16, 0, 2048);
+		srcRead(t->file, t->fileOffset + sector * 2048, buf + 16, 2048);
 		return;
 	}
-	fseek(t->file, t->fileOffset + sector * 2352, SEEK_SET);
-	if (fread(buf, 1, 2352, t->file) != 2352) memset(buf, 0, 2352);
+	srcRead(t->file, t->fileOffset + sector * 2352, buf, 2352);
 }
 
 void discReadRaw(struct Disc* d, int32_t lba, uint8_t* buf) {

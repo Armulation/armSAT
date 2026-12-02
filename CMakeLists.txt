@@ -27,6 +27,7 @@ add_library(armsat STATIC
 	src/cart.c
 	src/cdb.c
 	src/disc.c
+	src/zsrc.c
 	src/game.c
 	src/m68k.c
 	src/sat.c
@@ -42,7 +43,8 @@ add_library(armsat STATIC
 )
 target_include_directories(armsat PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(armsat PUBLIC ${ARMSAT_CHD} m Threads::Threads)
+target_link_libraries(armsat PUBLIC ${ARMSAT_CHD} miniz m Threads::Threads)
+target_include_directories(armsat PRIVATE deps/libchdr/deps/miniz-3.1.1)
 target_compile_options(armsat PRIVATE -O2)
 set_target_properties(armsat PROPERTIES C_VISIBILITY_PRESET hidden)
 # The SMPC, VDP1 and CD block coroutines fall through case labels on purpose (as in Mednafen).

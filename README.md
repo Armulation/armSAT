@@ -10,7 +10,8 @@ speed, as armPSX has. See `docs/ROADMAP.md`.
   cartridge slot are C ports of Mednafen 1.32.1's Saturn module (GPL-2.0-or-later), with its notices
   kept. Mednafen's per-disc table (region, cartridge, workarounds) is kept by product code, without
   titles (`src/gamedb.inc`, made by `tools/gen_gamedb.py`).
-- The disc reader (`.cue/.bin`, `.chd`, `.m3u`) comes from armPSX; CHD support uses libchdr
+- The disc reader (`.cue/.bin`, `.ccd/.img`, `.iso`, a `.zip` of any of those read in place, `.chd`,
+  `.m3u`) comes from armPSX; CHD support uses libchdr
   (BSD-3-Clause) in `deps/libchdr`.
 
 ## Building
