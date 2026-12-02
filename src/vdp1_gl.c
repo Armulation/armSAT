@@ -21,7 +21,7 @@ enum {
 	GL_RGBA = 0x1908, GL_RGBA8 = 0x8058, GL_UNSIGNED_BYTE = 0x1401, GL_FLOAT = 0x1406, GL_FALSE = 0,
 	GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9, GL_COLOR_ATTACHMENT0 = 0x8CE0,
 	GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_COLOR_BUFFER_BIT = 0x4000, GL_SCISSOR_TEST = 0x0C11, GL_BLEND = 0x0BE2,
-	GL_ARRAY_BUFFER = 0x8892, GL_STREAM_DRAW = 0x88E0, GL_TRIANGLES = 0x0004, GL_VERTEX_SHADER = 0x8B31,
+	GL_ARRAY_BUFFER = 0x8892, GL_STREAM_DRAW = 0x88E0, GL_STATIC_DRAW = 0x88E4, GL_TRIANGLES = 0x0004, GL_VERTEX_SHADER = 0x8B31,
 	GL_FRAGMENT_SHADER = 0x8B30, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82, GL_DEPTH_TEST = 0x0B71,
 	GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5,
 };
@@ -200,6 +200,89 @@ static GLuint framebuffer(GLuint t)
 	return f;
 }
 
+// The finished picture into a frame buffer (the frontend's): its own texture and program.
+static struct {
+	bool loaded;
+	GLuint tex, program, vao, vbo;
+	int w, h;
+} P;
+
+static const char* const showVertexText =
+	"#version 300 es\n"
+	"layout(location = 0) in vec2 aPos;\n"
+	"out vec2 vUv;\n"
+	"uniform float uFlip;\n"
+	"void main() {\n"
+	"	vUv = vec2(aPos.x, uFlip > 0.5 ? 1.0 - aPos.y : aPos.y);\n"
+	"	gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.0);\n"
+	"}\n";
+
+// (The picture's pixels are 0xRRGGBB words: blue first in memory.)
+static const char* const showFragmentText =
+	"#version 300 es\n"
+	"precision mediump float;\n"
+	"uniform sampler2D uTex;\n"
+	"in vec2 vUv;\n"
+	"out vec4 o;\n"
+	"void main() { o = vec4(texture(uTex, vUv).bgr, 1.0); }\n";
+
+bool vdp1GlShow(const uint32_t* pixels, int w, int h, unsigned frameBuffer, bool bottomLeft)
+{
+	if (!P.loaded) {
+		return false;
+	}
+	if (!P.program) {
+		char error[256];
+		GLuint vs = shader(GL_VERTEX_SHADER, showVertexText, error, sizeof error);
+		GLuint fs = vs ? shader(GL_FRAGMENT_SHADER, showFragmentText, error, sizeof error) : 0;
+		if (!fs) {
+			return false;
+		}
+		P.program = gl.CreateProgram();
+		gl.AttachShader(P.program, vs);
+		gl.AttachShader(P.program, fs);
+		gl.LinkProgram(P.program);
+		gl.DeleteShader(vs);
+		gl.DeleteShader(fs);
+		static const float quad[12] = { 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1 };
+		gl.GenVertexArrays(1, &P.vao);
+		gl.GenBuffers(1, &P.vbo);
+		gl.BindVertexArray(P.vao);
+		gl.BindBuffer(GL_ARRAY_BUFFER, P.vbo);
+		gl.BufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+		gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void*) 0);
+		gl.EnableVertexAttribArray(0);
+	}
+	gl.ActiveTexture(GL_TEXTURE0);
+	gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	if (w != P.w || h != P.h) {
+		if (P.tex) {
+			gl.DeleteTextures(1, &P.tex);
+		}
+		P.tex = texture(w, h);
+		P.w = w;
+		P.h = h;
+	}
+	gl.BindTexture(GL_TEXTURE_2D, P.tex);
+	gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	gl.BindFramebuffer(GL_FRAMEBUFFER, frameBuffer);
+	gl.Viewport(0, 0, w, h);
+	gl.Disable(GL_SCISSOR_TEST);
+	gl.Disable(GL_BLEND);
+	gl.Disable(GL_DEPTH_TEST);
+	gl.UseProgram(P.program);
+	gl.Uniform1i(gl.GetUniformLocation(P.program, "uTex"), 0);
+	gl.Uniform1f(gl.GetUniformLocation(P.program, "uFlip"), bottomLeft ? 1.0f : 0.0f);
+	gl.BindVertexArray(P.vao);
+	gl.DrawArrays(GL_TRIANGLES, 0, 6);
+	// The frontend's context left tidy.
+	gl.BindVertexArray(0);
+	gl.BindBuffer(GL_ARRAY_BUFFER, 0);
+	gl.UseProgram(0);
+	gl.BindTexture(GL_TEXTURE_2D, 0);
+	return true;
+}
+
 bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t errorSize)
 {
 	vdp1GlShutdown();
@@ -218,6 +301,7 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 		return false;
 	}
 #undef LOAD
+	P.loaded = true;
 	G.scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
 	const int w = FB_W * G.scale, h = FB_H * G.scale;
 	GLuint vs = shader(GL_VERTEX_SHADER, vertexText, error, errorSize);
@@ -286,6 +370,15 @@ void vdp1GlShutdown(void)
 		gl.DeleteVertexArrays(1, &G.vao);
 		gl.DeleteBuffers(1, &G.vbo);
 	}
+	if (P.program) {
+		gl.DeleteProgram(P.program);
+		gl.DeleteVertexArrays(1, &P.vao);
+		gl.DeleteBuffers(1, &P.vbo);
+	}
+	if (P.tex) {
+		gl.DeleteTextures(1, &P.tex);
+	}
+	memset(&P, 0, sizeof P);
 	free(G.read);
 	free(G.line);
 	free(G.spriteRgba);
@@ -365,7 +458,7 @@ void vdp1GlPoke(int which, int x, int y, uint16_t word)
 	vdp1GlErase(which, x, y, x + 1, y, word);
 }
 
-void vdp1GlShow(int which)
+void vdp1GlDisplay(int which)
 {
 	G.shown = which;
 	G.readStale = true;

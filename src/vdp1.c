@@ -1426,7 +1426,7 @@ void VDP1_GpuSync(void)
 	if (vdp1GlOn()) {
 		vdp1GlUpload(0, FB[0]);
 		vdp1GlUpload(1, FB[1]);
-		vdp1GlShow(!FBDrawWhich);
+		vdp1GlDisplay(!FBDrawWhich);
 		GpuErasePending = false;
 	}
 }
@@ -1513,7 +1513,7 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 				}
 				FBDrawWhich = !FBDrawWhich;
 				FBDrawWhichPtr = FB[FBDrawWhich];
-				vdp1GlShow(!FBDrawWhich);
+				vdp1GlDisplay(!FBDrawWhich);
 				SS_DBG(SS_DBG_VDP1, "[VDP1] Displayed framebuffer changed to %d.\n", !FBDrawWhich);
 
 				// The swap copies CEF to BEF, clears CEF and copies COPR to LOPR.

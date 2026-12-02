@@ -13,6 +13,7 @@
 #include "game.h"
 #include "libretro.h"
 #include "options.h"
+#include "vdp1_gl.h"
 #include "parts.h"
 #include "vdp2_render.h"
 
@@ -34,11 +35,13 @@ static struct SatGame game;
 static int cartFlushCountdown;
 
 // The emulator draws into this (up to 704x576), the frontend gets out (lines widened to one width).
-static uint32_t pixels[704 * 576];
-static int32_t lineWidths[576];
-static uint32_t out[704 * 576];
+static uint32_t* pixels;
+static int32_t* lineWidths;
+static uint32_t* out;
 static int16_t sound[2 * 4096];
 static int lastW, lastH;
+// The OpenGL renderer's resolution (1 with the software renderer).
+static int glScale = 1;
 
 static void logNone(enum retro_log_level level, const char* fmt, ...)
 {
@@ -64,8 +67,8 @@ void retro_get_system_av_info(struct retro_system_av_info* info)
 {
 	info->geometry.base_width = 330;
 	info->geometry.base_height = pal ? 288 : 240;
-	info->geometry.max_width = 704;
-	info->geometry.max_height = 576;
+	info->geometry.max_width = 704 * glScale;
+	info->geometry.max_height = 576 * glScale;
 	// As Beetle Saturn shows it: 352 dots over 6/7 of a 4:3 screen's width.
 	info->geometry.aspect_ratio = 352.0f / (pal ? 256.0f : 240.0f) * 6.0f / 7.0f;
 	// Mednafen's frame rates (Beetle Saturn's notes explain the NTSC one).
@@ -144,6 +147,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "system", CHOICES({ "Auto", NULL }, { "None", NULL }, { "Backup Memory", NULL }, { "1 MB RAM", NULL }, { "4 MB RAM", NULL }), "Auto" },
 	{ "armsat_language", "BIOS Language", NULL, "Set with the clock, from the host's, when a game starts.",
 		NULL, "system", CHOICES({ "English", NULL }, { "German", NULL }, { "French", NULL }, { "Spanish", NULL }, { "Italian", NULL }, { "Japanese", NULL }), "English" },
+	{ "armsat_renderer", "Renderer", NULL,
+		"Software draws everything on the CPU. OpenGL draws the sprites and polygons on the GPU too, at the "
+		"Resolution below; backgrounds keep their own. Applies when a game next starts.",
+		NULL, "video", CHOICES({ "Software", NULL }, { "OpenGL", NULL }), "Software" },
+	{ "armsat_resolution", "Resolution", NULL, "How many times the console's the OpenGL renderer's picture is. Applies when a game next starts.",
+		NULL, "video", CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }), "2x" },
 	{ "armsat_h_overscan", "Horizontal Overscan", NULL, "Show keeps the picture's side borders; Crop cuts them.",
 		NULL, "video", CHOICES({ "Show", NULL }, { "Crop", NULL }), "Show" },
 	{ "armsat_h_blend", "Horizontal Blend", NULL, "Softens dithering by blending neighbouring pixels.",
@@ -302,6 +311,59 @@ static void cartBackupSave(void)
 	}
 }
 
+// ---- The OpenGL renderer: the frontend's context, the VDP1 drawn in it (vdp1_gl.c) and the picture
+// drawn into its frame buffer
+
+static struct retro_hw_render_callback hw;
+
+static void* glProc(const char* name)
+{
+	return (void*) hw.get_proc_address(name);
+}
+
+static void hwReset(void)
+{
+	char error[256] = "";
+	if (!vdp1GlInit(glProc, glScale, error, sizeof(error))) {
+		struct retro_log_callback log;
+		if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) && log.log) {
+			log.log(RETRO_LOG_ERROR, "armSAT: OpenGL renderer: %s; the software renderer's picture is shown\n", error);
+		}
+		return;
+	}
+	VDP1_GpuSync();
+}
+
+static void hwDestroy(void)
+{
+	vdp1GlShutdown();
+}
+
+// A context like the frontend's: GLES 3.0, or a 3.3 core profile (it runs GLSL ES 3.00 shaders).
+static bool askContext(void)
+{
+	unsigned preferred = RETRO_HW_CONTEXT_NONE;
+	environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
+	const bool core = preferred == RETRO_HW_CONTEXT_OPENGL_CORE || preferred == RETRO_HW_CONTEXT_OPENGL;
+	hw = (struct retro_hw_render_callback) { 0 };
+	hw.context_type = core ? RETRO_HW_CONTEXT_OPENGL_CORE : RETRO_HW_CONTEXT_OPENGLES3;
+	hw.version_major = 3;
+	hw.version_minor = core ? 3 : 0;
+	hw.context_reset = hwReset;
+	hw.context_destroy = hwDestroy;
+	hw.bottom_left_origin = true;
+	if (environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		return true;
+	}
+	hw.context_type = core ? RETRO_HW_CONTEXT_OPENGLES3 : RETRO_HW_CONTEXT_OPENGL_CORE;
+	hw.version_minor = core ? 0 : 3;
+	if (environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		return true;
+	}
+	hw.context_type = RETRO_HW_CONTEXT_NONE;
+	return false;
+}
+
 bool retro_load_game(const struct retro_game_info* info)
 {
 	if (!info || !info->path) {
@@ -397,6 +459,24 @@ bool retro_load_game(const struct retro_game_info* info)
 	cartBackupPath();
 	cartBackupLoad();
 	applyVideoOptions();
+	// The picture's buffers, for the OpenGL renderer's resolution when the frontend gives a context.
+	glScale = 1;
+	hw.context_type = RETRO_HW_CONTEXT_NONE;
+	if (optionOn("armsat_renderer", "OpenGL")) {
+		const char* r = option("armsat_resolution");
+		glScale = r ? atoi(r) : 2;
+		glScale = glScale < 1 ? 1 : glScale > 4 ? 4 : glScale;
+		if (!askContext()) {
+			glScale = 1;
+		}
+	}
+	free(pixels);
+	free(out);
+	free(lineWidths);
+	pixels = calloc((size_t) 704 * 576 * glScale * glScale, sizeof(uint32_t));
+	out = calloc((size_t) 704 * 576 * glScale * glScale, sizeof(uint32_t));
+	lineWidths = calloc((size_t) 576 * glScale, sizeof(int32_t));
+	lastW = lastH = 0;
 	loaded = true;
 	return true;
 }
@@ -479,17 +559,23 @@ void retro_run(void)
 	input_poll_cb();
 	SMPC_SetPad(0, readPad(0));
 	SMPC_SetPad(1, readPad(1));
-	struct SatFrame f = { pixels, 704, lineWidths, 0, 0, 0, 0, sound, 4096, 0, false, false, 1 };
+	// (The larger picture only while the GPU's VDP1 is up; the buffers are sized for it either way.)
+	const int scale = vdp1GlOn() ? vdp1GlScale() : 1;
+	struct SatFrame f = { pixels, 704 * scale, lineWidths, 0, 0, 0, 0, sound, 4096, 0, false, false, scale };
 	satEmulateFrame(&f);
 	int w, h;
 	picture(&f, &w, &h);
 	if (w != lastW || h != lastH) {
-		struct retro_game_geometry g = { w, h, 704, 576, 352.0f / (pal ? 256.0f : 240.0f) * 6.0f / 7.0f * (pal ? 288.0f : 240.0f) / (f.interlaced ? h / 2 : h) };
+		struct retro_game_geometry g = { w, h, 704 * glScale, 576 * glScale, 352.0f / (pal ? 256.0f : 240.0f) * 6.0f / 7.0f * (pal ? 288.0f : 240.0f) / ((f.interlaced ? h / 2 : h) / scale) };
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
 		lastW = w;
 		lastH = h;
 	}
-	video_cb(out, w, h, w * sizeof(uint32_t));
+	if (hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlShow(out, w, h, (unsigned) hw.get_current_framebuffer(), true)) {
+		video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
+	} else {
+		video_cb(out, w, h, w * sizeof(uint32_t));
+	}
 	if (f.soundFrames > 0) {
 		audio_batch_cb(sound, f.soundFrames);
 	}
@@ -526,7 +612,11 @@ bool retro_serialize(void* data, size_t size)
 bool retro_unserialize(const void* data, size_t size)
 {
 	struct StateMem sm = { (uint8_t*) data, size, 0, false };
-	return loaded && satStateAction(&sm, true);
+	if (!loaded || !satStateAction(&sm, true)) {
+		return false;
+	}
+	VDP1_GpuSync();
+	return true;
 }
 
 void retro_cheat_reset(void) {}
