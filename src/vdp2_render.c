@@ -2323,7 +2323,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 // ---- The render thread and its command queue (Mednafen's RThreadEntry, WWQ)
 
 enum {
-	COMMAND_WRITE8 = 0,
+	COMMAND_WRITE8 = 0,  // (the writes first: WWQ)
 	COMMAND_WRITE16,
 	COMMAND_DRAW_LINE,
 	COMMAND_SET_LEM,
@@ -2339,8 +2339,15 @@ struct WQ_Entry {
 
 #define WQ_SIZE 0x80000
 static struct WQ_Entry WQ[WQ_SIZE];
-static size_t WQ_ReadPos, WQ_WritePos;
-static atomic_uint_least32_t WQ_InCount;
+// The emulation's: entries written, and the thread's count as it last looked. The thread's: entries
+// run (WQ_ReadPos), told to the emulation in WQ_Head. Written entries reach the thread (WQ_Tail) with
+// the next command that isn't a write, so a line's writes cost the two no shared memory until its
+// DRAW_LINE. The counts run on; an entry's place is its count's low bits.
+static uint32_t WQ_WritePos, WQ_HeadSeen;
+static uint32_t WQ_ReadPos;
+static _Alignas(64) atomic_uint_least32_t WQ_Tail;
+static _Alignas(64) atomic_uint_least32_t WQ_Head;
+_Static_assert(!(WQ_SIZE & (WQ_SIZE - 1)), "WQ_SIZE a power of two");
 static atomic_int_least32_t DrawCounter;
 static bool DoBusyWait;
 static sem_t WakeupSem;
@@ -2364,15 +2371,20 @@ static INLINE void WWQ(uint16_t command, uint32_t arg32, uint16_t arg16)
 		RunCommand(&e);
 		return;
 	}
-	while (UNLIKELY(atomic_load_explicit(&WQ_InCount, memory_order_acquire) == WQ_SIZE)) {
-		SleepMS(1);
+	if (UNLIKELY(WQ_WritePos - WQ_HeadSeen == WQ_SIZE)) {
+		atomic_store_explicit(&WQ_Tail, WQ_WritePos, memory_order_release);
+		while (WQ_HeadSeen = atomic_load_explicit(&WQ_Head, memory_order_acquire), WQ_WritePos - WQ_HeadSeen == WQ_SIZE) {
+			SleepMS(1);
+		}
 	}
-	struct WQ_Entry* wqe = &WQ[WQ_WritePos];
+	struct WQ_Entry* wqe = &WQ[WQ_WritePos & (WQ_SIZE - 1)];
 	wqe->Command = command;
 	wqe->Arg16 = arg16;
 	wqe->Arg32 = arg32;
-	WQ_WritePos = (WQ_WritePos + 1) % WQ_SIZE;
-	atomic_fetch_add_explicit(&WQ_InCount, 1, memory_order_release);
+	WQ_WritePos++;
+	if (command > COMMAND_WRITE16) {
+		atomic_store_explicit(&WQ_Tail, WQ_WritePos, memory_order_release);
+	}
 }
 
 static void RunCommand(const struct WQ_Entry* wqe);
@@ -2381,7 +2393,8 @@ static void* RThreadEntry(void* data)
 {
 	(void) data;
 	for (;;) {
-		while (UNLIKELY(atomic_load_explicit(&WQ_InCount, memory_order_acquire) == 0)) {
+		uint32_t tail;
+		while (UNLIKELY((tail = atomic_load_explicit(&WQ_Tail, memory_order_acquire)) == WQ_ReadPos)) {
 			if (!DoBusyWait || !Threaded) {
 				struct timespec t;
 				clock_gettime(CLOCK_REALTIME, &t);
@@ -2397,9 +2410,10 @@ static void* RThreadEntry(void* data)
 				}
 			}
 		}
-		RunCommand(&WQ[WQ_ReadPos]);
-		WQ_ReadPos = (WQ_ReadPos + 1) % WQ_SIZE;
-		atomic_fetch_sub_explicit(&WQ_InCount, 1, memory_order_release);
+		do {
+			RunCommand(&WQ[WQ_ReadPos & (WQ_SIZE - 1)]);
+		} while (++WQ_ReadPos != tail);
+		atomic_store_explicit(&WQ_Head, WQ_ReadPos, memory_order_release);
 	}
 	return NULL;
 }
@@ -2435,7 +2449,8 @@ static void WaitIdle(void)
 	if (!Threaded) {
 		return;
 	}
-	while (UNLIKELY(atomic_load_explicit(&WQ_InCount, memory_order_acquire) != 0)) {
+	atomic_store_explicit(&WQ_Tail, WQ_WritePos, memory_order_release);
+	while (UNLIKELY(atomic_load_explicit(&WQ_Head, memory_order_acquire) != WQ_WritePos)) {
 		SleepMS(1);
 	}
 }
@@ -2465,9 +2480,6 @@ void VDP2REND_Init(bool IsPAL)
 	DoHBlend = false;
 	LineVisFirst = 0;
 	LineVisLast = PAL ? 287 : 239;
-	WQ_ReadPos = 0;
-	WQ_WritePos = 0;
-	atomic_store_explicit(&WQ_InCount, 0, memory_order_release);
 	atomic_store_explicit(&DrawCounter, 0, memory_order_release);
 	if (!RThreadStarted) {
 		sem_init(&WakeupSem, 0, 0);
