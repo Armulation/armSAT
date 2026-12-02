@@ -610,6 +610,9 @@ struct Ctx {
 	uint32_t* memExits[BLOCK_MAX * 8 + 16];  // to the block's one ExitMem trampoline
 	uint32_t* memTramp;
 	unsigned nmemExits;
+	// Registers whose WB_until the timestamp is known to have reached on this path through the block
+	// (the timestamp never goes back; only a load into the register moves its WB_until on).
+	uint16_t wbDone;
 };
 
 static void stat(struct Ctx* x, unsigned what)
@@ -705,6 +708,10 @@ static void callHelper(struct Ctx* x, const void* fn)
 // timestamp = max(timestamp, WB_until[r])
 static void wbCheck(struct Ctx* x, unsigned r)
 {
+	if (x->wbDone & (1u << r)) {
+		return;
+	}
+	x->wbDone |= 1u << r;
 	ld(x, 9, OFF_WB(r));
 	a64_cmp_w(&x->e, RTS, 9);
 	a64_csel_w(&x->e, RTS, 9, RTS, A64_LT);
@@ -974,6 +981,7 @@ static void emitWbRead(struct Ctx* x, unsigned n, unsigned size)
 	st(x, 0, OFF_R(n));
 	a64_add_w_imm(&x->e, 9, RMA, 1);
 	st(x, 9, OFF_WB(n));
+	x->wbDone &= ~(1u << n);
 }
 
 // MemWriteN(ea in w1, value in w2)
@@ -1619,6 +1627,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				ld(&x, 10, OFF(SR));
 				const bool onFalse = op == OP_BF || op == OP_BF_S;
 				uint32_t* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
+				const uint16_t wbDone = x.wbDone;
 				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
 				if (op == OP_BF || op == OP_BT) {
 					// Branch(): the fetch at the target, PC on, DoIDIF at target + 2; the state into memory.
@@ -1653,6 +1662,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 					emitSlotAndOn(&x, constTarget, w1);
 				}
 				a64_patch(notTaken, e->p);
+				x.wbDone = wbDone;
 			} else if (op == OP_MOV_W_PCREL_REG) {
 				imm(&x, 1, (A + 4) + ((w & 0xFF) << 1));
 				callHelper(&x, (const void*) sh2JitRead16I);
@@ -1660,12 +1670,14 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				st(&x, 0, OFF_R(n));
 				a64_add_w_imm(e, 9, RMA, 1);
 				st(&x, 9, OFF_WB(n));
+				x.wbDone &= ~(1u << n);
 			} else if (op == OP_MOV_L_PCREL_REG) {
 				imm(&x, 1, ((A + 4) & ~3u) + ((w & 0xFF) << 2));
 				callHelper(&x, (const void*) sh2JitRead32I);
 				st(&x, 0, OFF_R(n));
 				a64_add_w_imm(e, 9, RMA, 1);
 				st(&x, 9, OFF_WB(n));
+				x.wbDone &= ~(1u << n);
 			} else if (op == OP_MOVA_PCREL_REG0) {
 				wbCheck(&x, 0);
 				imm(&x, 10, ((A + 4) & ~3u) + ((w & 0xFF) << 2));
