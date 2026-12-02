@@ -22,6 +22,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <stdio.h>
 #include <time.h>
 
@@ -1723,12 +1726,12 @@ void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line, int width)
 		lib->vdp1_scale = 1;
 		return;
 	}
-	const uint16_t* rows = VDP1_GetLineHi(line, width, &scale);
 	lib->vdp1_hi = NULL;
-	lib->vdp1_scale = scale;
-	if (!rows) {
+	lib->vdp1_scale = 1;
+	if (!VDP1_GetLineHi(line, width, &scale, NULL)) {
 		return;
 	}
+	lib->vdp1_scale = scale;
 	const size_t per = (size_t) 512 * scale * scale;
 	if (Vdp1HiScale != scale) {
 		free(Vdp1Hi);
@@ -1736,8 +1739,8 @@ void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line, int width)
 		Vdp1HiScale = scale;
 	}
 	uint16_t* to = Vdp1Hi + (size_t) (line & 0xFF) * per;
-	for (int r = 0; r < scale; r++) {
-		memcpy(to + (size_t) r * 512 * scale, rows + (size_t) r * 512 * scale, (size_t) width * scale * sizeof(uint16_t));
+	if (!VDP1_GetLineHi(line, width, &scale, to)) {
+		return;
 	}
 	lib->vdp1_hi = to;
 }
@@ -2096,6 +2099,59 @@ enum {
 
 #define LZ64(v) ((unsigned) __builtin_clzll(v))
 
+#if defined(__aarch64__)
+// The mixer for four pixels at once where none of them blends or is a sprite shadow (most pixels):
+// the topmost layer's color, its color offset and shadow. False, with nothing written, when one of
+// the four needs more.
+struct MixNeon {
+	uint32x4_t backFlags, backRgb;
+	uint8x16_t offsUp[2], offsDown[2];
+};
+
+static INLINE void MixNeonSetup(struct MixNeon* n, const uint64_t back_pix)
+{
+	n->backFlags = vdupq_n_u32((uint32_t) back_pix);
+	n->backRgb = vdupq_n_u32((uint32_t) (back_pix >> PIX_RGB_SHIFT));
+	for (unsigned sel = 0; sel < 2; sel++) {
+		uint32_t up = 0, down = 0;
+		for (unsigned c = 0; c < 3; c++) {
+			const int32_t v = ColorOffs[sel][c] >> (c << 3);
+			up |= (uint32_t) (v > 255 ? 255 : v > 0 ? v : 0) << (c << 3);
+			down |= (uint32_t) (v < -255 ? 255 : v < 0 ? -v : 0) << (c << 3);
+		}
+		n->offsUp[sel] = vreinterpretq_u8_u32(vdupq_n_u32(up));
+		n->offsDown[sel] = vreinterpretq_u8_u32(vdupq_n_u32(down));
+	}
+}
+
+static INLINE bool MixNeon4(const struct MixNeon* n, const bool rbgdualen, const uint64_t* const* src, const uint32_t i, uint32_t* target)
+{
+	uint32x4_t rank = vdupq_n_u32(7), flags = n->backFlags, rgb = n->backRgb;
+	for (unsigned k = rbgdualen ? 3 : 0; k < 6; k++) {
+		const uint32x4_t a = vreinterpretq_u32_u64(vld1q_u64(src[k] + i)), b = vreinterpretq_u32_u64(vld1q_u64(src[k] + i + 2));
+		const uint32x4_t f = vuzp1q_u32(a, b), c = vuzp2q_u32(a, b);
+		const uint32x4_t r = vaddq_u32(vandq_u32(vshrq_n_u32(f, PIX_PRIO_TEST_SHIFT), vdupq_n_u32(0xFF)), vdupq_n_u32(k));
+		const uint32x4_t over = vcgtq_u32(r, rank);
+		rank = vmaxq_u32(rank, r);
+		flags = vbslq_u32(over, f, flags);
+		rgb = vbslq_u32(over, c, rgb);
+	}
+	if (vmaxvq_u32(vtstq_u32(flags, vdupq_n_u32((1u << PIX_CCE_SHIFT) | (1u << PIX_DOSHAD_SHIFT))))) {
+		return false;
+	}
+	// The color offset (a channel goes up or down, to its end at most).
+	const uint32x4_t coe = vtstq_u32(flags, vdupq_n_u32(1u << PIX_COE_SHIFT)), sel = vtstq_u32(flags, vdupq_n_u32(1u << PIX_COSEL_SHIFT));
+	const uint8x16_t up = vandq_u8(vbslq_u8(vreinterpretq_u8_u32(sel), n->offsUp[1], n->offsUp[0]), vreinterpretq_u8_u32(coe));
+	const uint8x16_t down = vandq_u8(vbslq_u8(vreinterpretq_u8_u32(sel), n->offsDown[1], n->offsDown[0]), vreinterpretq_u8_u32(coe));
+	rgb = vreinterpretq_u32_u8(vqsubq_u8(vqaddq_u8(vreinterpretq_u8_u32(rgb), up), down));
+	// The sprite shadow.
+	const uint32x4_t shadow = vcgeq_u32(vandq_u32(flags, vdupq_n_u32(0xFF)), vdupq_n_u32(PIX_SHADHALVTEST8_VAL));
+	rgb = vbslq_u32(shadow, vandq_u32(vshrq_n_u32(rgb, 1), vdupq_n_u32(0x7F7F7F)), rgb);
+	vst1q_u32(target + i, rgb);
+	return true;
+}
+#endif
+
 static INLINE void T_MixIt(const bool TA_rbgdualen, const unsigned TA_Special, const bool TA_CCRTMD, const bool TA_CCMD, uint32_t* target, const unsigned vdp2_line, const unsigned w, const uint32_t back_rgb24, const uint64_t* blursrc)
 {
 	(void) vdp2_line;
@@ -2125,7 +2181,21 @@ static INLINE void T_MixIt(const bool TA_rbgdualen, const unsigned TA_Special, c
 	back_pix |= ((SDCTL >> 5) & 1) << PIX_SHADEN_SHIFT;
 	back_pix |= (uint64_t) BackCCRatio << PIX_CCRATIO_SHIFT;
 
+#if defined(__aarch64__)
+	struct MixNeon neon;
+	const uint64_t* const neonSrc[6] = { s3, s2, s1, s0, sr, ss };
+	if (TA_Special != MIXIT_SPECIAL_GRAD) {
+		MixNeonSetup(&neon, back_pix);
+	}
+#endif
 	for (uint32_t i = 0; LIKELY(i < w); i++) {
+#if defined(__aarch64__)
+		// (Not with the gradation, whose blur runs from pixel to pixel.)
+		if (TA_Special != MIXIT_SPECIAL_GRAD && !(i & 3) && i + 4 <= w && MixNeon4(&neon, TA_rbgdualen, neonSrc, i, target)) {
+			i += 3;
+			continue;
+		}
+#endif
 		uint64_t pix = back_pix;
 		uint32_t blurcake = 0;
 		// Lowest to highest when priority levels are equal (the back pixel has level 0 and shows on top
@@ -2321,7 +2391,15 @@ static int32_t ApplyHBlend(uint32_t* const target, int32_t w)
 static void ReorderRGB(uint32_t* target, const unsigned w)
 {
 	// From 0x00BBGGRR to XRGB8888.
-	for (unsigned i = 0; i < w; i++) {
+	unsigned i = 0;
+#if defined(__aarch64__)
+	static const uint8_t order[16] = { 2, 1, 0, 0xFF, 6, 5, 4, 0xFF, 10, 9, 8, 0xFF, 14, 13, 12, 0xFF };
+	const uint8x16_t shuffle = vld1q_u8(order);
+	for (; i + 4 <= w; i += 4) {
+		vst1q_u8((uint8_t*) (target + i), vqtbl1q_u8(vld1q_u8((const uint8_t*) (target + i)), shuffle));
+	}
+#endif
+	for (; i < w; i++) {
 		const uint32_t t = target[i];
 		target[i] = ((t & 0xFF) << 16) | (t & 0xFF00) | ((t >> 16) & 0xFF);
 	}
@@ -2727,7 +2805,15 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 					uint64_t* to = Hi[k];
 					for (unsigned i = 0; i < w; i++) {
 						const uint64_t v = from[i];
-						for (int c = 0; c < scale; c++) {
+						int c = 0;
+#if defined(__aarch64__)
+						const uint64x2_t two = vdupq_n_u64(v);
+						for (; c + 2 <= scale; c += 2) {
+							vst1q_u64(to, two);
+							to += 2;
+						}
+#endif
+						for (; c < scale; c++) {
 							*to++ = v;
 						}
 					}

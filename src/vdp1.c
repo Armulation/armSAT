@@ -1472,15 +1472,15 @@ bool VDP1_GpuDraws(void)
 	return GpuDraws();
 }
 
-// The displayed frame buffer's line from the GPU: *scale rows of 512 * *scale words, or NULL when the
-// software's line is the one to show.
-const uint16_t* VDP1_GetLineHi(int line, int width, int* scale)
+// The displayed frame buffer's line from the GPU into rows (*scale rows 512 * *scale words apart; with
+// rows NULL only *scale is told). False when the software's line is the one to show.
+bool VDP1_GetLineHi(int line, int width, int* scale, uint16_t* rows)
 {
 	if (!GpuDraws()) {
-		return NULL;
+		return false;
 	}
 	*scale = vdp1GlScale();
-	return vdp1GlLine(line, width);
+	return !rows || vdp1GlLine(line, width, rows);
 }
 
 void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool new_vb_status)

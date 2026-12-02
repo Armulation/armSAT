@@ -7,6 +7,9 @@
 #include <string.h>
 #include "vdp1_gl.h"
 #include "vdp2_render.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 typedef unsigned GLenum;
 typedef unsigned GLuint;
@@ -103,7 +106,6 @@ static struct {
 	int shown, readWidth;
 	bool readStale;
 	uint8_t* read;      // the displayed frame buffer as read back (RGBA)
-	uint16_t* line;     // a line's words for vdp1GlLine
 } G = { .shown = 1 };
 
 // A vertex: its place in the frame buffer, its texel in the atlas, its shading, then what its command
@@ -381,12 +383,11 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 		gl.EnableVertexAttribArray(a);
 	}
 	G.read = calloc((size_t) w * h, 4);
-	G.line = calloc((size_t) w * G.scale, sizeof(uint16_t));
 	G.verts = malloc((size_t) VERTS_MOST * VERTEX_FLOATS * sizeof(float));
 	G.atlas = malloc((size_t) ATLAS_W * ATLAS_H * 4);
 	G.dirty0 = ATLAS_H;
 	G.readStale = true;
-	G.on = G.read && G.line && G.verts && G.atlas;
+	G.on = G.read && G.verts && G.atlas;
 	return G.on;
 }
 
@@ -423,7 +424,6 @@ void vdp1GlShutdown(void)
 	}
 	memset(&P, 0, sizeof P);
 	free(G.read);
-	free(G.line);
 	free(G.verts);
 	free(G.atlas);
 	memset(&G, 0, sizeof G);
@@ -558,10 +558,10 @@ void vdp1GlDisplay(int which)
 	G.readStale = true;
 }
 
-const uint16_t* vdp1GlLine(int line, int width)
+bool vdp1GlLine(int line, int width, uint16_t* rows)
 {
 	if (!G.on) {
-		return NULL;
+		return false;
 	}
 	const int s = G.scale, w = FB_W * s;
 	width = width > FB_W ? FB_W : width;
@@ -578,12 +578,21 @@ const uint16_t* vdp1GlLine(int line, int width)
 	}
 	for (int r = 0; r < s; r++) {
 		const uint8_t* p = G.read + ((size_t) (line & 0xFF) * s + r) * w * 4;
-		uint16_t* to = G.line + (size_t) r * w;
-		for (int i = 0; i < width * s; i++) {
+		uint16_t* to = rows + (size_t) r * w;
+		int i = 0;
+#if defined(__aarch64__)
+		// A word from each pixel's red and green bytes, sixteen at a time.
+		for (; i + 16 <= width * s; i += 16) {
+			const uint8x16x4_t px = vld4q_u8(p + i * 4);
+			uint8x16x2_t word = { { px.val[0], px.val[1] } };
+			vst2q_u8((uint8_t*) (to + i), word);
+		}
+#endif
+		for (; i < width * s; i++) {
 			to[i] = p[i * 4] | p[i * 4 + 1] << 8;
 		}
 	}
-	return G.line;
+	return true;
 }
 
 // A corner pushed out to its pixel's far edge when it lies on the far side of the shape (a pixel at

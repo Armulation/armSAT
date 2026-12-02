@@ -114,7 +114,7 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 bool VDP1_GetLine(int line, uint16_t* buf, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc);
 void VDP1_StateAction(struct StateMem* sm, bool load);
 void VDP1_GpuSync(void);
-const uint16_t* VDP1_GetLineHi(int line, int width, int* scale);
+bool VDP1_GetLineHi(int line, int width, int* scale, uint16_t* rows);
 // Whether the GPU is drawing the frame buffer mode that's on.
 bool VDP1_GpuDraws(void);
 

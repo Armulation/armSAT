@@ -51,7 +51,7 @@ static void gpuCompare(const char* prefix)
 {
 	static uint16_t sw[256][512];
 	int scale = 1;
-	if (!VDP1_GetLineHi(0, 512, &scale)) {
+	if (!VDP1_GetLineHi(0, 512, &scale, NULL)) {
 		printf("GPU: this frame buffer mode is the software's\n");
 		return;
 	}
@@ -59,7 +59,11 @@ static void gpuCompare(const char* prefix)
 	uint8_t* hi = malloc((size_t) W * 256 * scale * 3);
 	long same = 0, drawn = 0, drawnSame = 0;
 	for (int y = 0; y < 256; y++) {
-		const uint16_t* g = VDP1_GetLineHi(y, 512, &scale);
+		static uint16_t* g;
+		if (!g) {
+			g = malloc((size_t) W * scale * sizeof(uint16_t));
+		}
+		VDP1_GetLineHi(y, 512, &scale, g);
 		for (int i = 0; i < W * scale; i++) {
 			ppmWord(hi + ((size_t) y * scale * W + i) * 3, g[i]);
 		}
