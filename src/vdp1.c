@@ -1467,6 +1467,11 @@ void VDP1_GpuSync(void)
 	}
 }
 
+bool VDP1_GpuDraws(void)
+{
+	return GpuDraws();
+}
+
 // The displayed frame buffer's line from the GPU: *scale rows of 512 * *scale words, or NULL when the
 // software's line is the one to show.
 const uint16_t* VDP1_GetLineHi(int line, int width, int* scale)

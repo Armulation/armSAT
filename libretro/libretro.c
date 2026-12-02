@@ -470,6 +470,14 @@ bool retro_load_game(const struct retro_game_info* info)
 			glScale = 1;
 		}
 	}
+	// The VDP2's mixing: on the GPU from 3x up, where mixing that many pixels on the CPU costs more than
+	// the GPU's pass does (ARMSAT_GPUMIX=1 or 0 says which, for testing).
+	{
+		const char* const mix = getenv("ARMSAT_GPUMIX");
+		VDP2REND_SetCompose(hw.context_type != RETRO_HW_CONTEXT_NONE && (mix ? atoi(mix) != 0 : glScale >= 3));
+	}
+	{
+	}
 	free(pixels);
 	free(out);
 	free(lineWidths);
@@ -523,7 +531,8 @@ static uint16_t readPad(unsigned port)
 }
 
 // The lines of the displayed rectangle at one width (the widest; narrower ones stretched).
-static void picture(const struct SatFrame* f, int* w, int* h)
+// (copy false: only its size.)
+static void picture(const struct SatFrame* f, int* w, int* h, bool copy)
 {
 	int width = 0;
 	for (int y = f->y; y < f->y + f->h; y++) {
@@ -531,6 +540,11 @@ static void picture(const struct SatFrame* f, int* w, int* h)
 	}
 	if (width <= 4) {
 		width = 330;
+	}
+	*w = width;
+	*h = f->h;
+	if (!copy) {
+		return;
 	}
 	for (int y = 0; y < f->h; y++) {
 		const uint32_t* src = pixels + (f->y + y) * f->pitch + f->x;
@@ -563,15 +577,34 @@ void retro_run(void)
 	const int scale = vdp1GlOn() ? vdp1GlScale() : 1;
 	struct SatFrame f = { pixels, 704 * scale, lineWidths, 0, 0, 0, 0, sound, 4096, 0, false, false, scale };
 	satEmulateFrame(&f);
+	// Which of its lines the GPU mixes (all of them, most often: then nothing is copied or uploaded).
+	const struct Vdp2Compose* const comp = hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlOn() ? VDP2REND_Compose() : NULL;
+	bool onCpu = !comp, onGpu = false;
+	for (int line = f.y / scale; comp && line < (f.y + f.h) / scale; line++) {
+		if (line < COMPOSE_LINES && comp->kind[line] == 1) {
+			onGpu = true;
+		} else {
+			onCpu = true;
+		}
+	}
 	int w, h;
-	picture(&f, &w, &h);
+	picture(&f, &w, &h, onCpu);
 	if (w != lastW || h != lastH) {
 		struct retro_game_geometry g = { w, h, 704 * glScale, 576 * glScale, 352.0f / (pal ? 256.0f : 240.0f) * 6.0f / 7.0f * (pal ? 288.0f : 240.0f) / ((f.interlaced ? h / 2 : h) / scale) };
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
 		lastW = w;
 		lastH = h;
 	}
-	if (hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlShow(out, w, h, (unsigned) hw.get_current_framebuffer(), true)) {
+	if (hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlOn()) {
+		const unsigned fb = (unsigned) hw.get_current_framebuffer();
+		if (onCpu) {
+			vdp1GlShow(out, w, h, fb, true);
+		}
+		if (onGpu) {
+			vdp2GlCompose(comp, w, h, fb, true, onCpu);
+		}
+		video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
+	} else if (hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlShow(out, w, h, (unsigned) hw.get_current_framebuffer(), true)) {
 		video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
 	} else {
 		video_cb(out, w, h, w * sizeof(uint32_t));

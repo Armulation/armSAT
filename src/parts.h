@@ -115,6 +115,8 @@ bool VDP1_GetLine(int line, uint16_t* buf, unsigned w, uint32_t rot_x, uint32_t 
 void VDP1_StateAction(struct StateMem* sm, bool load);
 void VDP1_GpuSync(void);
 const uint16_t* VDP1_GetLineHi(int line, int width, int* scale);
+// Whether the GPU is drawing the frame buffer mode that's on.
+bool VDP1_GpuDraws(void);
 
 // VDP2
 uint32_t VDP2_Write8_DB(uint32_t A, uint16_t DB);

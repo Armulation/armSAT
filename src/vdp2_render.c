@@ -378,8 +378,11 @@ enum {
 };
 
 static uint32_t ColorCache[2048];
+static bool PalDirty = true;
+
 static void CacheCRE(const unsigned cri)
 {
+	PalDirty = true;
 	if (CRAM_Mode & CRAM_MODE_RGB888_1024) {
 		(ColorCache + 0x000)[cri >> 1] = (ColorCache + 0x400)[cri >> 1] = (((CRAM + 0x000)[(cri >> 1) & 0x3FF] & 0x80FF) << 16) | ((CRAM + 0x400)[(cri >> 1) & 0x3FF] << 0);
 	} else {
@@ -1549,9 +1552,177 @@ static void MixNative(void)
 	SprOut = LB.spr;
 }
 
+// ---- Lines left for the GPU to mix
+
+static void MixItDispatch(bool rbgdualen, unsigned special, bool ccrtmd, bool ccmd, uint32_t* target, unsigned vdp2_line, unsigned w, uint32_t back_rgb24, const uint64_t* blursrc);
+
+static struct Vdp2Compose Comp;
+static bool ComposeOn;
+
+void VDP2REND_SetCompose(bool on)
+{
+	if (on && !Comp.a) {
+		Comp.a = calloc(5, sizeof(*Comp.a));
+		Comp.b = calloc(5, sizeof(*Comp.b));
+		Comp.palettes = calloc(COMPOSE_PALETTES, sizeof(*Comp.palettes));
+		Comp.mix = calloc(COMPOSE_LINES, sizeof(*Comp.mix));
+	}
+	ComposeOn = on && Comp.a && Comp.b && Comp.palettes && Comp.mix;
+}
+
+const struct Vdp2Compose* VDP2REND_Compose(void)
+{
+	return ComposeOn ? &Comp : NULL;
+}
+
+// The line's layers and registers kept for the GPU; false when it has to be mixed here (too many
+// changes of the color RAM in the frame, or line colors that differ along the line).
+static bool ComposeLine(const unsigned out_line, const unsigned vdp2_line, const unsigned w, const int32_t tvxo, const int32_t xoff, const int lineTop,
+	const bool rbgdualen, const unsigned special, const bool CCRTMD, const bool CCMD, const uint32_t back_rgb24, const uint32_t border_rgb)
+{
+	for (unsigned i = 1; i < w; i++) {
+		if (LB.lc[i] != LB.lc[0]) {
+			return false;
+		}
+	}
+	if (PalDirty || !Comp.paletteRows) {
+		if (Comp.paletteRows >= COMPOSE_PALETTES) {
+			return false;
+		}
+		// (As the GPU reads them: red in the low byte, the top bit as alpha.)
+		uint32_t* row = Comp.palettes[Comp.paletteRows++];
+		for (unsigned i = 0; i < 2048; i++) {
+			row[i] = (ColorCache[i] & 0xFFFFFF) | ((ColorCache[i] >> 31) ? 0xFF000000u : 0);
+		}
+		PalDirty = false;
+	}
+	const uint64_t* const src[5] = { LB.nbg[3] + 8, LB.nbg[2] + 8, LB.nbg[1] + 8, LB.nbg[0] + 8, LB.rbg0 };
+	unsigned layersNeeded = SpriteCC3Mask != 0;
+	for (unsigned i = 0; i < 8; i++) {
+		layersNeeded |= SpriteCCLUT[i] != 0;
+	}
+	// The line mixed without its sprites (most of the picture's pixels need no more), and what a
+	// sprite pixel has to beat at each place.
+	{
+		static uint64_t noSprites[COMPOSE_WIDTH];
+		static uint32_t mixed[COMPOSE_WIDTH];
+		MixSrc[5] = noSprites;
+		MixItDispatch(rbgdualen, special, CCRTMD, CCMD, mixed, vdp2_line, w, back_rgb24, noSprites);
+		MixSrc[5] = LB.spr;
+		uint8_t (*m)[4] = Comp.mix[out_line];
+		const unsigned backShad = (SDCTL >> 5) & 1;
+		for (unsigned i = 0; i < w; i++) {
+			unsigned top = 7, cce = 0, shad = backShad;
+			for (unsigned k = rbgdualen ? 3 : 0; k < 5; k++) {
+				const uint32_t low = (uint32_t) src[k][i];
+				const unsigned rank = ((low >> PIX_PRIO_TEST_SHIFT) & 0xFF) + k;
+				if (rank > top) {
+					top = rank;
+					cce = (low >> PIX_CCE_SHIFT) & 1;
+					shad = (low >> PIX_SHADEN_SHIFT) & 1;
+				}
+			}
+			layersNeeded |= cce;
+			m[i][0] = mixed[i];
+			m[i][1] = mixed[i] >> 8;
+			m[i][2] = mixed[i] >> 16;
+			m[i][3] = top | cce << 6 | shad << 7;
+		}
+	}
+	// The layers themselves only where a sprite pixel can blend with them, or they with it.
+	Comp.layers[out_line] = layersNeeded;
+	if (layersNeeded) {
+		for (unsigned k = 0; k < 5; k++) {
+			uint8_t (*a)[4] = Comp.a[k][out_line];
+			uint8_t (*b)[4] = Comp.b[k][out_line];
+			const uint64_t* from = src[k];
+			for (unsigned i = 0; i < w; i++) {
+				const uint64_t pix = from[i];
+				const uint32_t rgb = pix >> PIX_RGB_SHIFT, low = (uint32_t) pix;
+				a[i][0] = rgb;
+				a[i][1] = rgb >> 8;
+				a[i][2] = rgb >> 16;
+				a[i][3] = low;
+				b[i][0] = low >> 8;
+				b[i][1] = low >> 16;
+				b[i][2] = low >> 24;
+				b[i][3] = 0;
+			}
+		}
+	}
+	// A sprite word's fields by the sprite type: priority, color calculation, color.
+	static const struct { uint8_t prShift, prMask, ccShift, ccMask; uint16_t dcMask; } fields[16] = {
+		{ 14, 3, 11, 7, 0x7FF }, { 13, 7, 11, 3, 0x7FF }, { 14, 1, 11, 7, 0x7FF }, { 13, 3, 11, 3, 0x7FF },
+		{ 13, 3, 10, 7, 0x3FF }, { 12, 7, 11, 1, 0x7FF }, { 12, 7, 10, 3, 0x3FF }, { 12, 7, 9, 7, 0x1FF },
+		{ 7, 1, 0, 0, 0x7F }, { 7, 1, 6, 1, 0x3F }, { 6, 3, 0, 0, 0x3F }, { 0, 0, 6, 3, 0x3F },
+		{ 7, 1, 0, 0, 0xFF }, { 7, 1, 6, 1, 0xFF }, { 6, 3, 0, 0, 0xFF }, { 0, 0, 6, 3, 0xFF },
+	};
+	const unsigned type = SPCTL_Low & 0xF;
+	const bool spriteOn = UserLayerEnableMask & (1u << 6);
+	uint32_t spix_base_or = 0;
+	spix_base_or |= ((ColorOffsEn >> 6) & 1) << PIX_COE_SHIFT;
+	spix_base_or |= ((ColorOffsSel >> 6) & 1) << PIX_COSEL_SHIFT;
+	spix_base_or |= ((LineColorEn >> 5) & 1) << PIX_LCE_SHIFT;
+	spix_base_or |= (((CCCTL >> 12) & 0x7) == 0x0) << PIX_GRAD_SHIFT;
+	spix_base_or |= ((CCCTL >> 6) & 1) << PIX_LAYER_CCE_SHIFT;
+	uint32_t back_low = 1u << PIX_ISRGB_SHIFT;
+	back_low |= ((ColorOffsEn >> 5) & 1) << PIX_COE_SHIFT;
+	back_low |= ((ColorOffsSel >> 5) & 1) << PIX_COSEL_SHIFT;
+	back_low |= ((SDCTL >> 5) & 1) << PIX_SHADEN_SHIFT;
+	uint32_t prio = 0, lut = 0, ratio[2] = { 0, 0 };
+	for (unsigned i = 0; i < 8; i++) {
+		prio |= (uint32_t) (SpritePrioNum[i] & 7) << (i * 3);
+		lut |= (uint32_t) (SpriteCCLUT[i] ? 1 : 0) << i;
+		ratio[i >> 2] |= (uint32_t) (SpriteCCRatio[i] & 0x1F) << ((i & 3) * 5);
+	}
+	float* p = Comp.params[out_line];
+	p[0] = (float) tvxo;
+	p[1] = (float) w;
+	p[2] = (float) (vdp2_line & 0xFF);
+	p[3] = (float) ((unsigned) rbgdualen | special << 1 | (unsigned) CCRTMD << 4 | (unsigned) CCMD << 5 | ((HRes & 0x2) >> 1) << 6 | ((SDCTL >> 8) & 1) << 7 |
+		(unsigned) spriteOn << 8 | ((SPCTL_Low >> 4) & 1) << 9 | ((SPCTL_Low >> 5) & 1) << 10 | ((type >> 3) & 1) << 11 | (unsigned) (type >= 2 && type <= 7) << 12 |
+		(unsigned) (SpriteCC3Mask != 0) << 13);
+	p[4] = (float) ((unsigned) CRAMAddrOffs_Sprite << 8);
+	p[5] = (float) spix_base_or;
+	p[6] = (float) (fields[type].prShift | fields[type].prMask << 8 | fields[type].ccShift << 12 | fields[type].ccMask << 16);
+	p[7] = (float) fields[type].dcMask;
+	p[8] = (float) prio;
+	p[9] = (float) ratio[0];
+	p[10] = (float) ratio[1];
+	p[11] = (float) lut;
+	p[12] = (float) (back_rgb24 & 0xFFFFFF);
+	p[13] = (float) (back_low | (uint32_t) BackCCRatio << 8);
+	p[14] = (float) (ColorCache[(CurLCColor & ~0x7F) + LB.lc[0]] & 0xFFFFFF);
+	p[15] = (float) (((CCCTL >> 5) & 1) | (uint32_t) LineColorCCRatio << 8);
+	for (unsigned ab = 0; ab < 2; ab++) {
+		for (unsigned c = 0; c < 3; c++) {
+			p[16 + ab * 3 + c] = (float) (ColorOffs[ab][c] >> (c << 3));
+		}
+	}
+	p[22] = (float) (Comp.paletteRows - 1);
+	p[23] = (float) (border_rgb & 0xFFFFFF);
+	p[24] = (float) xoff;
+	p[25] = (float) lineTop;
+	p[26] = (float) out_line;
+	p[27] = (float) Window[0].CurXStart;
+	p[28] = (float) Window[0].CurXEnd;
+	p[29] = (float) Window[1].CurXStart;
+	p[30] = (float) Window[1].CurXEnd;
+	p[31] = (float) ((unsigned) Window[0].YMet | (unsigned) Window[1].YMet << 1 | (unsigned) WinControl[WINLAYER_SPRITE] << 8 | (unsigned) WinControl[WINLAYER_CC] << 16);
+	Comp.kind[out_line] = 1;
+	return true;
+}
+
 void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line, int width)
 {
 	int scale = 1;
+	lib->vdp1_gpu = VDP1_GpuDraws();
+	if (ComposeOn) {
+		// (The GPU mixes from its own frame buffer: nothing is read back.)
+		lib->vdp1_hi = NULL;
+		lib->vdp1_scale = 1;
+		return;
+	}
 	const uint16_t* rows = VDP1_GetLineHi(line, width, &scale);
 	lib->vdp1_hi = NULL;
 	lib->vdp1_scale = scale;
@@ -2196,11 +2367,17 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 	const int scale = frame->scale > 1 ? frame->scale : 1;
 	target = frame->pixels + out_line * scale * frame->pitch;
 	int32_t lineWidth = tvdw * scale;
+	// (For the GPU's mixing: the line's pixel at the picture's left edge.)
+	int32_t xoffCompose = 0;
 	if (!ShowHOverscan) {
 		const int32_t ntdw = tvdw * 1024 / 1056;
 		const int32_t tadj = MAX(0, frame->x / scale - ((tvdw - ntdw) >> 1));
 		target += tadj * scale;
 		lineWidth = ntdw * scale;
+		xoffCompose = frame->x / scale - tadj;
+	}
+	if (out_line < COMPOSE_LINES) {
+		Comp.kind[out_line] = 0;
 	}
 	for (int r = 0; r < scale; r++) {
 		frame->lineWidths[out_line * scale + r] = lineWidth;
@@ -2250,7 +2427,14 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 		border_ncf = MakeColor(0, 0, 0);
 	}
 
-	if (vdp2_line == 0xFFFF) {
+	if (vdp2_line == 0xFFFF && ComposeOn && !frame->interlaced && out_line < COMPOSE_LINES) {
+		// A border line, for the GPU with the rest: nothing between its borders.
+		float* p = Comp.params[out_line];
+		memset(p, 0, sizeof(Comp.params[out_line]));
+		p[23] = (float) (((border_ncf >> 16) & 0xFF) | (border_ncf & 0xFF00) | ((border_ncf & 0xFF) << 16));
+		p[25] = (float) ((int) out_line * scale - frame->y);
+		Comp.kind[out_line] = 1;
+	} else if (vdp2_line == 0xFFFF) {
 		for (int r = 0; r < scale; r++) {
 			for (int32_t i = 0; i < tvdw * scale; i++) {
 				target[r * frame->pitch + i] = border_ncf;
@@ -2522,7 +2706,12 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 					special = MIXIT_SPECIAL_HIRES_CRAM12;
 				}
 			}
-			if (scale == 1) {
+			const bool composed = ComposeOn && !frame->interlaced && special != MIXIT_SPECIAL_GRAD && LIB[vdp2_line].vdp1_gpu && out_line < COMPOSE_LINES && w <= COMPOSE_WIDTH &&
+				ComposeLine(out_line, vdp2_line, w, tvxo, xoffCompose, (int) out_line * scale - frame->y, rbgdualen, special, CCRTMD, CCMD, back_rgb24,
+					((border_ncf >> 16) & 0xFF) | (border_ncf & 0xFF00) | ((border_ncf & 0xFF) << 16));
+			if (composed) {
+				// (The GPU mixes it.)
+			} else if (scale == 1) {
 				MixItDispatch(rbgdualen, special, CCRTMD, CCMD, target + tvxo, vdp2_line, w, back_rgb24, blursrc);
 				ReorderRGB(target + tvxo, w);
 			} else {
@@ -2787,6 +2976,9 @@ void VDP2REND_StartFrame(struct SatFrame* f, bool clock28m, int SurfInterlaceFie
 		frame->interlaced = false;
 	}
 	const int scale = frame->scale > 1 ? frame->scale : 1;
+	memset(Comp.kind, 0, sizeof(Comp.kind));
+	Comp.paletteRows = 0;
+	Comp.lines = 0;
 	frame->x = (ShowHOverscan ? 0 : 10) * scale;
 	frame->y = (LineVisFirst << frame->interlaced) * scale;
 	frame->w = 0;

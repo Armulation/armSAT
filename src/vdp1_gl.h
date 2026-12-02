@@ -56,4 +56,10 @@ const uint16_t* vdp1GlLine(int line, int width);
 // of it succeeded.
 bool vdp1GlShow(const uint32_t* pixels, int w, int h, unsigned frameBuffer, bool bottomLeft);
 
+struct Vdp2Compose;
+// The frame's lines left for the GPU (vdp2_render.h) mixed with the displayed frame buffer's sprites
+// into a frame buffer, at the picture's size: w x h pixels, its lines scale rows each. over: the lines
+// mixed on the CPU were drawn there first (vdp1GlShow) and are kept.
+bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuffer, bool bottomLeft, bool over);
+
 #endif

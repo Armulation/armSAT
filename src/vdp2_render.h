@@ -47,7 +47,37 @@ struct VDP2Rend_LIB {
 	// The GPU's rows for the line (vdp1_scale of them, 512 * vdp1_scale words each), or NULL.
 	const uint16_t* vdp1_hi;
 	int vdp1_scale;
+	// The GPU has the line's sprites in its frame buffer (for its mixing).
+	bool vdp1_gpu;
 };
+
+// A frame's lines left for the GPU to mix (vdp1_gl.c's vdp2GlCompose): each such line's five layer
+// lines as the mixer would read them, and the registers its mixing and its sprite pixels depend on.
+enum { COMPOSE_PARAMS = 32, COMPOSE_LINES = 256, COMPOSE_WIDTH = 704, COMPOSE_PALETTES = 32 };
+struct Vdp2Compose {
+	// By output line: 0 mixed here (in the frame's pixels), 1 for the GPU.
+	uint8_t kind[COMPOSE_LINES];
+	// By output line: its layers are in a and b (a sprite or a layer there can blend; other lines
+	// need only mix).
+	uint8_t layers[COMPOSE_LINES];
+	int lines;
+	float params[COMPOSE_LINES][COMPOSE_PARAMS];
+	// [layer NBG3, NBG2, NBG1, NBG0, RBG0][line][x]: a pixel's color and flags (its low byte) in a,
+	// its priority, bits 16 to 23 and color calculation ratio in b.
+	uint8_t (*a)[COMPOSE_LINES][COMPOSE_WIDTH][4];
+	uint8_t (*b)[COMPOSE_LINES][COMPOSE_WIDTH][4];
+	// [line][x]: the line mixed without its sprites, and in its fourth byte what a sprite pixel has to
+	// beat: the topmost layer's priority * 8 + its place, 64 when that layer blends with what's under
+	// it, and 128 when sprite shadows fall on it.
+	uint8_t (*mix)[COMPOSE_WIDTH][4];
+	// The color RAM as colors, each time it changed: rows of 2048, alpha the color's top bit.
+	uint32_t (*palettes)[2048];
+	int paletteRows;
+};
+// On: lines the GPU can mix are left for it (no sprite rows are read back).
+void VDP2REND_SetCompose(bool on);
+// The frame's, once VDP2REND_EndFrame() has run.
+const struct Vdp2Compose* VDP2REND_Compose(void);
 
 void VDP2REND_Init(bool IsPAL);
 // The GPU's rows of the VDP1's line taken for the line's drawing (on the emulation's thread).

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vdp1_gl.h"
+#include "vdp2_render.h"
 
 typedef unsigned GLenum;
 typedef unsigned GLuint;
@@ -63,6 +64,7 @@ static struct {
 	void (*Uniform1i)(GLint, GLint);
 	void (*Uniform1f)(GLint, float);
 	void (*Uniform4i)(GLint, GLint, GLint, GLint, GLint);
+	void (*Uniform2f)(GLint, float, float);
 	void (*GenVertexArrays)(GLsizei, GLuint*);
 	void (*DeleteVertexArrays)(GLsizei, const GLuint*);
 	void (*BindVertexArray)(GLuint);
@@ -223,6 +225,15 @@ static GLuint framebuffer(GLuint t)
 	return f;
 }
 
+// The VDP2's mixing on the GPU (at the end of this file).
+enum { C_VEC4S = COMPOSE_PARAMS / 4, C_FLOATS = 2 + COMPOSE_PARAMS };
+
+static struct {
+	GLuint program, vao, vbo, texA, texB, texPal, texMix;
+	GLint uA, uB, uPal, uSpr, uMix, uScale, uSize, uFlip;
+	float* verts;
+} C;
+
 // The finished picture into a frame buffer (the frontend's): its own texture and program.
 static struct {
 	bool loaded;
@@ -317,7 +328,7 @@ bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t 
 	      LOAD(CreateShader) && LOAD(ShaderSource) && LOAD(CompileShader) && LOAD(GetShaderiv) && LOAD(GetShaderInfoLog) &&
 	      LOAD(DeleteShader) && LOAD(CreateProgram) && LOAD(AttachShader) && LOAD(LinkProgram) && LOAD(GetProgramiv) &&
 	      LOAD(GetProgramInfoLog) && LOAD(UseProgram) && LOAD(DeleteProgram) && LOAD(GetUniformLocation) && LOAD(Uniform1i) &&
-	      LOAD(Uniform1f) && LOAD(Uniform4i) && LOAD(GenVertexArrays) && LOAD(DeleteVertexArrays) && LOAD(BindVertexArray) &&
+	      LOAD(Uniform1f) && LOAD(Uniform4i) && LOAD(Uniform2f) && LOAD(GenVertexArrays) && LOAD(DeleteVertexArrays) && LOAD(BindVertexArray) &&
 	      LOAD(GenBuffers) && LOAD(DeleteBuffers) && LOAD(BindBuffer) && LOAD(BufferData) && LOAD(VertexAttribPointer) &&
 	      LOAD(EnableVertexAttribArray) && LOAD(DrawArrays) && LOAD(PixelStorei) && LOAD(ReadPixels))) {
 		snprintf(error, errorSize, "a GL function is missing");
@@ -391,6 +402,17 @@ void vdp1GlShutdown(void)
 		gl.DeleteVertexArrays(1, &G.vao);
 		gl.DeleteBuffers(1, &G.vbo);
 	}
+	if (C.program) {
+		gl.DeleteProgram(C.program);
+		gl.DeleteVertexArrays(1, &C.vao);
+		gl.DeleteBuffers(1, &C.vbo);
+		gl.DeleteTextures(1, &C.texA);
+		gl.DeleteTextures(1, &C.texB);
+		gl.DeleteTextures(1, &C.texPal);
+		gl.DeleteTextures(1, &C.texMix);
+		free(C.verts);
+	}
+	memset(&C, 0, sizeof C);
 	if (P.program) {
 		gl.DeleteProgram(P.program);
 		gl.DeleteVertexArrays(1, &P.vao);
@@ -752,4 +774,327 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 	if (backdrop) {
 		flush();
 	}
+}
+
+// ---- The VDP2's mixing on the GPU: T_DrawSpriteData() and T_MixIt() of vdp2_render.c for the lines
+// it left (struct Vdp2Compose), a quad a line, the line's registers as its vertices' attributes
+
+static const char* const composeVertexText =
+	"#version 300 es\n"
+	"layout(location = 0) in vec2 aPos;\n"
+	"layout(location = 1) in vec4 a0;\n"
+	"layout(location = 2) in vec4 a1;\n"
+	"layout(location = 3) in vec4 a2;\n"
+	"layout(location = 4) in vec4 a3;\n"
+	"layout(location = 5) in vec4 a4;\n"
+	"layout(location = 6) in vec4 a5;\n"
+	"layout(location = 7) in vec4 a6;\n"
+	"layout(location = 8) in vec4 a7;\n"
+	"uniform vec2 uSize;\n"
+	"uniform float uFlip;\n"
+	"out vec2 vPix;\n"
+	"flat out vec4 p0, p1, p2, p3, p4, p5, p6, p7;\n"
+	"void main() {\n"
+	"	vPix = aPos;\n"
+	"	p0 = a0; p1 = a1; p2 = a2; p3 = a3; p4 = a4; p5 = a5; p6 = a6; p7 = a7;\n"
+	"	vec2 n = aPos / uSize * 2.0 - 1.0;\n"
+	"	gl_Position = vec4(n.x, uFlip > 0.5 ? -n.y : n.y, 0.0, 1.0);\n"
+	"}\n";
+
+static const char* const composeFragmentText =
+	"#version 300 es\n"
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform sampler2D uA;\n"
+	"uniform sampler2D uB;\n"
+	"uniform sampler2D uPal;\n"
+	"uniform sampler2D uSpr;\n"
+	"uniform sampler2D uMix;\n"
+	"uniform int uScale;\n"
+	"in vec2 vPix;\n"
+	"flat in vec4 p0, p1, p2, p3, p4, p5, p6, p7;\n"
+	"out vec4 o;\n"
+	// The pixels as the mixer has them: flags (the 64-bit pixel's low word) and color.
+	"int fl[8];\n"
+	"ivec3 col[8];\n"
+	"bool used[8];\n"
+	"int rank(int k) { return ((fl[k] >> 8) & 255) + k; }\n"
+	// The topmost one not taken yet (the null pixel, 6, stays).
+	"int take() {\n"
+	"	int best = 6, bestRank = -1;\n"
+	"	for (int k = 0; k < 8; k++) {\n"
+	"		if (!used[k]) { int r = rank(k); if (r > bestRank) { bestRank = r; best = k; } }\n"
+	"	}\n"
+	"	if (best != 6) used[best] = true;\n"
+	"	return best;\n"
+	"}\n"
+	"ivec3 rgb24(int v) { return ivec3(v & 255, (v >> 8) & 255, (v >> 16) & 255); }\n"
+	// GetCWV() for one value of the sprite window bit.
+	"bool cwv(int ctrl, bool x0, bool x1, bool y0, bool y1, bool sw) {\n"
+	"	bool logic = (ctrl & 128) != 0;\n"
+	"	bool w0 = (ctrl & 2) != 0 ? ((x0 && y0) != ((ctrl & 1) != 0)) : logic;\n"
+	"	bool w1 = (ctrl & 8) != 0 ? ((x1 && y1) != ((ctrl & 4) != 0)) : logic;\n"
+	"	bool s = (ctrl & 32) != 0 ? (sw != ((ctrl & 16) != 0)) : logic;\n"
+	"	return logic ? (w0 && w1 && s) : (w0 || w1 || s);\n"
+	"}\n"
+	"void main() {\n"
+	"	int X = int(vPix.x), Y = int(vPix.y);\n"
+	"	int tvxo = int(p0.x), w = int(p0.y), bits = int(p0.w);\n"
+	"	int nx = X / uScale + int(p6.x);\n"
+	"	if (nx < tvxo || nx >= tvxo + w) { o = vec4(vec3(rgb24(int(p5.w))) / 255.0, 1.0); return; }\n"
+	"	int i = nx - tvxo, row = int(p6.z);\n"
+	"	bool dual = (bits & 1) != 0;\n"
+	"	int special = (bits >> 1) & 7;\n"
+	// The line as mixed without sprites: the pixel as it is where there's no sprite to see.
+	"	vec4 base = texelFetch(uMix, ivec2(i, row), 0);\n"
+	"	o = vec4(base.rgb, 1.0);\n"
+	"	if ((bits & 256) == 0) return;\n"
+	// The sprite pixel (T_DrawSpriteData).
+	"	fl[5] = 0; col[5] = ivec3(0); used[5] = false;\n"
+	"	{\n"
+	"		int sx = ((X + (int(p6.x) - tvxo) * uScale) >> ((bits >> 6) & 1));\n"
+	"		int sy = int(p0.z) * uScale + (Y - int(p6.y));\n"
+	"		vec4 t = texelFetch(uSpr, ivec2(sx, sy), 0);\n"
+	"		int src = int(t.r * 255.0 + 0.5) | (int(t.g * 255.0 + 0.5) << 8);\n"	"		if (src == 0) return;\n"
+	"		bool winEn = (bits & 512) != 0, type8 = (bits & 2048) != 0, winTypes = (bits & 4096) != 0;\n"
+	"		int f = int(p1.y), pr = 0, cc = 0;\n"
+	"		bool tp = false, sw = false;\n"
+	"		ivec3 c;\n"
+	"		if ((bits & 1024) != 0 && (src & 0x8000) != 0) {\n"
+	"			c = ivec3((src << 3) & 0xF8, (src >> 2) & 0xF8, (src >> 7) & 0xF8);\n"
+	"			f |= 1;\n"
+	"			if ((bits & 8192) != 0) f |= 16;\n"
+	"			if (type8) tp = (src & 255) == 0; else if (winEn && winTypes) tp = (src & 0x7FFF) == 0;\n"
+	"		} else {\n"
+	"			if (type8) src &= 255;\n"
+	"			tp = src == 0;\n"
+	"			int fields = int(p1.z), dcMask = int(p1.w);\n"
+	"			int prMask = (fields >> 8) & 15, ccMask = (fields >> 16) & 15;\n"
+	"			pr = (src >> (fields & 255)) & prMask;\n"
+	"			cc = (src >> ((fields >> 12) & 15)) & ccMask;\n"
+	"			int dc = src & dcMask;\n"
+	"			bool nshad = dc == dcMask - 1;\n"
+	"			bool sd = winTypes && (src & 0x8000) != 0;\n"
+	"			vec4 pc = texelFetch(uPal, ivec2((int(p1.x) + dc) & 2047, int(p5.z)), 0);\n"
+	"			c = ivec3(pc.rgb * 255.0 + 0.5);\n"
+	"			if (pc.a > 0.5 && (bits & 8192) != 0) f |= 16;\n"
+	"			if (winEn) sw = sd;\n"
+	"			if (nshad) {\n"
+	"				f |= 64;\n"
+	"			} else if (winEn) {\n"
+	"				if (winTypes) tp = (src & 0x7FFF) == 0;\n"
+	"			} else if (sd) {\n"
+	"				if ((src & 0x7FFF) != 0) f |= 128; else if ((bits & 128) != 0) f |= 64; else tp = true;\n"
+	"			}\n"
+	"		}\n"
+	"		int prio = tp ? 0 : ((int(p2.x) >> (pr * 3)) & 7);\n"
+	"		int ratio = ((cc < 4 ? int(p2.y) : int(p2.z)) >> ((cc & 3) * 5)) & 31;\n"
+	"		f |= (prio << 11) | (ratio << 24) | (((int(p2.w) >> pr) & 1) << 4);\n"
+	// Its window (ApplyWin).
+	"		int win = int(p7.w);\n"
+	"		bool x0 = i >= int(p6.w) && i <= int(p7.x), x1 = i >= int(p7.y) && i <= int(p7.z);\n"
+	"		bool y0 = (win & 1) != 0, y1 = (win & 2) != 0;\n"
+	"		if (cwv((win >> 8) & 255, x0, x1, y0, y1, sw)) f = 0;\n"
+	"		else if (cwv((win >> 16) & 255, x0, x1, y0, y1, sw)) f &= ~16;\n"
+	"		fl[5] = f; col[5] = c;\n"
+	"	}\n"
+	// Where the sprite pixel can't be seen, or is all that's seen, there's no more to mix.
+	"	int spriteRank = ((fl[5] >> 8) & 255) + 5, top = int(base.a * 255.0 + 0.5);\n"
+	"	if (spriteRank < 8) return;\n"
+	"	int pix = fl[5]; ivec3 rgb = col[5];\n"
+	"	bool whole = false;\n"
+	"	if (spriteRank > (top & 63)) {\n"
+	// (A shadow sprite on top: what's under it as mixed, halved where shadows fall.)
+	"		if ((pix & 64) != 0) { if (top >= 128) o = vec4(vec3(ivec3(base.rgb * 255.0 + 0.5) >> 1) / 255.0, 1.0); return; }\n"
+	"		whole = (pix & 16) != 0;\n"
+	"	} else {\n"
+	"		if ((top & 64) == 0) return;\n"
+	"		whole = true;\n"
+	"	}\n"
+	"	if (whole) {\n"
+	"	for (int k = 0; k < 5; k++) {\n"
+	"		vec4 a = texelFetch(uA, ivec2(i, k * 256 + row), 0);\n"
+	"		vec4 b = texelFetch(uB, ivec2(i, k * 256 + row), 0);\n"
+	"		col[k] = ivec3(a.rgb * 255.0 + 0.5);\n"
+	"		fl[k] = int(a.a * 255.0 + 0.5) | (int(b.r * 255.0 + 0.5) << 8) | (int(b.g * 255.0 + 0.5) << 16) | (int(b.b * 255.0 + 0.5) << 24);\n"
+	"		if (dual && k < 3) { fl[k] = 0; col[k] = ivec3(0); }\n"
+	"		used[k] = false;\n"
+	"	}\n"
+	"	fl[6] = 0; col[6] = ivec3(0); used[6] = false;\n"
+	"	fl[7] = int(p3.y) & 255; fl[7] |= ((int(p3.y) >> 8) & 31) << 24; col[7] = rgb24(int(p3.x)); used[7] = false;\n"
+	// T_MixIt.
+	"	int st = take();\n"
+	"	pix = fl[st]; rgb = col[st];\n"
+	"	if ((pix & 64) != 0) { st = take(); pix = fl[st] | 64; rgb = col[st]; }\n"
+	"	if ((fl[5] & 64) != 0) used[5] = true;\n"
+	"	if ((pix & 16) != 0) {\n"
+	"		int s2 = take(), s3 = take();\n"
+	"		int pix2 = fl[s2], pix3 = fl[s3];\n"
+	"		ivec3 c2 = col[s2], c3 = col[s3];\n"
+	"		bool cram0 = special == 2 || special == 4, excc = special >= 2 && special <= 5;\n"
+	"		if ((pix & 2) != 0) {\n"
+	"			int pix4 = pix3; ivec3 c4 = c3;\n"
+	"			ivec3 lineRgb = rgb24(int(p3.z));\n"
+	"			pix3 = pix2; c3 = c2;\n"
+	"			int lf = int(p3.w);\n"
+	"			pix2 = ((lf & 1) << 4) | ((lf & 1) << 17) | (((lf >> 8) & 31) << 24);\n"
+	"			c2 = lineRgb;\n"
+	"			if (special == 4) {\n"
+	"				ivec3 third = c3;\n"
+	"				if ((pix3 & 0x20000) != 0) third = third >> 1;\n"
+	"				c2 = (lineRgb + third) >> 1;\n"
+	"			} else if (special == 5) {\n"
+	"				if ((pix3 & 1) != 0) {\n"
+	"					ivec3 third = c3;\n"
+	"					if ((pix3 & 0x20000) != 0 && (pix4 & 1) != 0) third = (third + c4) >> 1;\n"
+	"					c2 = (lineRgb + third) >> 1;\n"
+	"				}\n"
+	"			}\n"
+	"		} else if (excc && (pix2 & 0x20000) != 0 && (cram0 || (pix3 & 1) != 0)) {\n"
+	"			c2 = (c2 + c3) >> 1;\n"
+	"		}\n"
+	"		if (special == 6 && (pix2 & 1) == 0) c2 = rgb;\n"
+	"		if ((bits & 32) != 0) {\n"
+	"			rgb = min(rgb + c2, ivec3(255));\n"
+	"		} else {\n"
+	"			int fore = ((((bits & 16) != 0 ? pix2 : pix) >> 24) & 255) ^ 31;\n"
+	"			rgb = (rgb * fore + c2 * (32 - fore)) >> 5;\n"
+	"		}\n"
+	"	}\n"	"	}\n"
+	"	if ((pix & 4) != 0) {\n"
+	"		vec3 offs = (pix & 8) != 0 ? vec3(p4.w, p5.x, p5.y) : vec3(p4.x, p4.y, p4.z);\n"
+	"		rgb = clamp(rgb + ivec3(offs), 0, 255);\n"
+	"	}\n"
+	"	if ((pix & 255) >= 96) rgb = rgb >> 1;\n"
+	"	o = vec4(vec3(rgb) / 255.0, 1.0);\n"
+	"}\n";
+
+bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuffer, bool bottomLeft, bool over)
+{
+	if (!G.on || !c) {
+		return false;
+	}
+	flush();
+	if (!C.program) {
+		char error[512] = "";
+		GLuint vs = shader(GL_VERTEX_SHADER, composeVertexText, error, sizeof error);
+		GLuint fs = vs ? shader(GL_FRAGMENT_SHADER, composeFragmentText, error, sizeof error) : 0;
+		if (!fs) {
+			fprintf(stderr, "armSAT: the mixing shader: %s\n", error);
+			return false;
+		}
+		C.program = gl.CreateProgram();
+		gl.AttachShader(C.program, vs);
+		gl.AttachShader(C.program, fs);
+		gl.LinkProgram(C.program);
+		gl.DeleteShader(vs);
+		gl.DeleteShader(fs);
+		GLint ok = 0;
+		gl.GetProgramiv(C.program, GL_LINK_STATUS, &ok);
+		if (!ok) {
+			gl.GetProgramInfoLog(C.program, sizeof error, NULL, error);
+			fprintf(stderr, "armSAT: the mixing program: %s\n", error);
+			gl.DeleteProgram(C.program);
+			C.program = 0;
+			return false;
+		}
+		C.uA = gl.GetUniformLocation(C.program, "uA");
+		C.uB = gl.GetUniformLocation(C.program, "uB");
+		C.uPal = gl.GetUniformLocation(C.program, "uPal");
+		C.uSpr = gl.GetUniformLocation(C.program, "uSpr");
+		C.uMix = gl.GetUniformLocation(C.program, "uMix");
+		C.uScale = gl.GetUniformLocation(C.program, "uScale");
+		C.uSize = gl.GetUniformLocation(C.program, "uSize");
+		C.uFlip = gl.GetUniformLocation(C.program, "uFlip");
+		C.texA = texture(COMPOSE_WIDTH, 5 * COMPOSE_LINES);
+		C.texB = texture(COMPOSE_WIDTH, 5 * COMPOSE_LINES);
+		C.texPal = texture(2048, COMPOSE_PALETTES);
+		C.texMix = texture(COMPOSE_WIDTH, COMPOSE_LINES);
+		gl.GenVertexArrays(1, &C.vao);
+		gl.GenBuffers(1, &C.vbo);
+		gl.BindVertexArray(C.vao);
+		gl.BindBuffer(GL_ARRAY_BUFFER, C.vbo);
+		gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, C_FLOATS * sizeof(float), (void*) 0);
+		gl.EnableVertexAttribArray(0);
+		for (int a = 0; a < C_VEC4S; a++) {
+			gl.VertexAttribPointer(1 + a, 4, GL_FLOAT, GL_FALSE, C_FLOATS * sizeof(float), (void*) ((2 + a * 4) * sizeof(float)));
+			gl.EnableVertexAttribArray(1 + a);
+		}
+		C.verts = malloc((size_t) COMPOSE_LINES * 6 * C_FLOATS * sizeof(float));
+	}
+	// The lines' quads, and which rows of the layers and palettes they need.
+	const int s = G.scale;
+	int n = 0, first = COMPOSE_LINES, last = -1, firstLayers = COMPOSE_LINES, lastLayers = -1;
+	for (int line = 0; line < COMPOSE_LINES; line++) {
+		if (c->kind[line] != 1) {
+			continue;
+		}
+		first = line < first ? line : first;
+		last = line;
+		if (c->layers[line]) {
+			firstLayers = line < firstLayers ? line : firstLayers;
+			lastLayers = line;
+		}
+		const float* p = c->params[line];
+		const float y0 = p[25], y1 = y0 + (float) s;
+		const float quad[6][2] = { { 0, y0 }, { (float) w, y0 }, { (float) w, y1 }, { 0, y0 }, { (float) w, y1 }, { 0, y1 } };
+		for (int k = 0; k < 6; k++) {
+			float* v = C.verts + (size_t) n++ * C_FLOATS;
+			v[0] = quad[k][0];
+			v[1] = quad[k][1];
+			memcpy(v + 2, p, COMPOSE_PARAMS * sizeof(float));
+		}
+	}
+	if (!n) {
+		return false;
+	}
+	gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	gl.ActiveTexture(GL_TEXTURE0);
+	gl.BindTexture(GL_TEXTURE_2D, C.texA);
+	for (int k = 0; k < 5 && lastLayers >= 0; k++) {
+		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, k * COMPOSE_LINES + firstLayers, COMPOSE_WIDTH, lastLayers - firstLayers + 1, GL_RGBA, GL_UNSIGNED_BYTE, c->a[k][firstLayers]);
+	}
+	gl.ActiveTexture(GL_TEXTURE0 + 1);
+	gl.BindTexture(GL_TEXTURE_2D, C.texB);
+	for (int k = 0; k < 5 && lastLayers >= 0; k++) {
+		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, k * COMPOSE_LINES + firstLayers, COMPOSE_WIDTH, lastLayers - firstLayers + 1, GL_RGBA, GL_UNSIGNED_BYTE, c->b[k][firstLayers]);
+	}
+	gl.ActiveTexture(GL_TEXTURE0 + 2);
+	gl.BindTexture(GL_TEXTURE_2D, C.texPal);
+	gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2048, c->paletteRows, GL_RGBA, GL_UNSIGNED_BYTE, c->palettes);
+	gl.ActiveTexture(GL_TEXTURE0 + 4);
+	gl.BindTexture(GL_TEXTURE_2D, C.texMix);
+	gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, first, COMPOSE_WIDTH, last - first + 1, GL_RGBA, GL_UNSIGNED_BYTE, c->mix[first]);
+	gl.ActiveTexture(GL_TEXTURE0 + 3);
+	gl.BindTexture(GL_TEXTURE_2D, G.fbTex[G.shown]);
+	gl.BindFramebuffer(GL_FRAMEBUFFER, frameBuffer);
+	gl.Viewport(0, 0, w, h);
+	gl.Disable(GL_SCISSOR_TEST);
+	gl.Disable(GL_BLEND);
+	gl.Disable(GL_DEPTH_TEST);
+	if (!over) {
+		gl.ClearColor(0, 0, 0, 1);
+		gl.Clear(GL_COLOR_BUFFER_BIT);
+	}
+	gl.UseProgram(C.program);
+	gl.Uniform1i(C.uA, 0);
+	gl.Uniform1i(C.uB, 1);
+	gl.Uniform1i(C.uPal, 2);
+	gl.Uniform1i(C.uSpr, 3);
+	gl.Uniform1i(C.uMix, 4);
+	gl.Uniform1i(C.uScale, s);
+	gl.Uniform2f(C.uSize, (float) w, (float) h);
+	gl.Uniform1f(C.uFlip, bottomLeft ? 1.0f : 0.0f);
+	gl.BindVertexArray(C.vao);
+	gl.BindBuffer(GL_ARRAY_BUFFER, C.vbo);
+	gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr) ((size_t) n * C_FLOATS * sizeof(float)), C.verts, GL_STREAM_DRAW);
+	gl.DrawArrays(GL_TRIANGLES, 0, n);
+	gl.BindVertexArray(0);
+	gl.BindBuffer(GL_ARRAY_BUFFER, 0);
+	gl.UseProgram(0);
+	for (int u = 4; u >= 0; u--) {
+		gl.ActiveTexture(GL_TEXTURE0 + u);
+		gl.BindTexture(GL_TEXTURE_2D, 0);
+	}
+	return true;
 }
