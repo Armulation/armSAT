@@ -1269,7 +1269,7 @@ static INLINE void CheckForceDMAFinish(void)
 
 // ---- DSP
 
-// ARMSAT_DSPJIT=2: every run of compiled code is run again by the interpreter and compared.
+// MAGSAT_DSPJIT=2: every run of compiled code is run again by the interpreter and compared.
 static bool DSP_RunJit(void)
 {
 	if (dspJitOn != 2) {

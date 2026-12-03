@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * A GLES 3.0 context, from armN64's gles.c: libEGL/libGLESv2 loaded at run time (dlopen), without a
+ * A GLES 3.0 context, from magN64's gles.c: libEGL/libGLESv2 loaded at run time (dlopen), without a
  * window, or the frontend's context (libretro's hardware context). */
 #pragma once
 

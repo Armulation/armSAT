@@ -1003,7 +1003,7 @@ bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuff
 		GLuint vs = shader(GL_VERTEX_SHADER, composeVertexText, error, sizeof error);
 		GLuint fs = vs ? shader(GL_FRAGMENT_SHADER, composeFragmentText, error, sizeof error) : 0;
 		if (!fs) {
-			fprintf(stderr, "armSAT: the mixing shader: %s\n", error);
+			fprintf(stderr, "magSAT: the mixing shader: %s\n", error);
 			return false;
 		}
 		C.program = gl.CreateProgram();
@@ -1016,7 +1016,7 @@ bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuff
 		gl.GetProgramiv(C.program, GL_LINK_STATUS, &ok);
 		if (!ok) {
 			gl.GetProgramInfoLog(C.program, sizeof error, NULL, error);
-			fprintf(stderr, "armSAT: the mixing program: %s\n", error);
+			fprintf(stderr, "magSAT: the mixing program: %s\n", error);
 			gl.DeleteProgram(C.program);
 			C.program = 0;
 			return false;

@@ -1672,8 +1672,8 @@ void SOUND_Init(void)
 {
 	SndWait();
 	SndAsync = false;
-	// (ARMSAT_SOUNDTHREAD=0 keeps the sound side on the emulation's thread.)
-	SndAllowed = satMode <= SAT_MODE_FAST && sysconf(_SC_NPROCESSORS_ONLN) >= 3 && !(getenv("ARMSAT_SOUNDTHREAD") && !atoi(getenv("ARMSAT_SOUNDTHREAD")));
+	// (MAGSAT_SOUNDTHREAD=0 keeps the sound side on the emulation's thread.)
+	SndAllowed = satMode <= SAT_MODE_FAST && sysconf(_SC_NPROCESSORS_ONLN) >= 3 && !(getenv("MAGSAT_SOUNDTHREAD") && !atoi(getenv("MAGSAT_SOUNDTHREAD")));
 	memset(IBuffer, 0, sizeof(IBuffer));
 	IBufferCount = 0;
 	run_until_time = 0;

@@ -1,25 +1,25 @@
-# armSAT roadmap
+# magSAT roadmap
 
-armSAT is a Sega Saturn emulator for ARM and x86 handhelds and desktops, built the way armPSX is:
+magSAT is a Sega Saturn emulator for ARM and x86 handhelds and desktops, built the way magPSX is:
 Mednafen's accuracy as the reference, our own CPU core and scheduler, and modes that trade accuracy
 for speed on low-end ARM devices.
 
 ## Approach
 
 - **Reference:** Mednafen 1.32.1's Saturn module (`src/ss`, GPL-2.0-or-later). Its parts are ported to
-  C with their notices kept, as armPSX does with Mednafen's PS1 module.
+  C with their notices kept, as magPSX does with Mednafen's PS1 module.
 - **SH-2 (SH7095) x2:** a C port of Mednafen's SH7095 (instructions, cache, bus state controller,
   interrupt controller, DMA controller, divider, free-running and watchdog timers). Later, a
   recompiler for x86-64 and AArch64 that gives the same results as the interpreter in Exact mode.
-- **Scheduler and bus:** armSAT's own, following Mednafen's timing model (event list, CPU timestamps,
+- **Scheduler and bus:** magSAT's own, following Mednafen's timing model (event list, CPU timestamps,
   the memory map in `ss.cpp`).
 - **SCU** (interrupts, DMA, DSP), **SMPC** (reset, INTBACK, RTC, pads), **VDP1**, **VDP2**, **SCSP**
   with its 68000, **CD block**: C ports of Mednafen's.
-- **Discs:** armPSX's reader (`.cue/.bin`, `.chd`, `.m3u`), with `.ccd/.img`, `.iso` and `.zip` added here.
-- **Modes**, as in armPSX: Exact (Mednafen's results), then Balanced and Fast, which relax timing and
+- **Discs:** magPSX's reader (`.cue/.bin`, `.chd`, `.m3u`), with `.ccd/.img`, `.iso` and `.zip` added here.
+- **Modes**, as in magPSX: Exact (Mednafen's results), then Balanced and Fast, which relax timing and
   skip the SH-2 data cache (Fast). Fast is the one for handhelds. What each does is in the README.
 - **Renderers:** software first (VDP1 into its framebuffers, VDP2 by line, as Mednafen does), then GL
-  and Vulkan from armPSX/armN64 for higher resolutions.
+  and Vulkan from magPSX/magN64 for higher resolutions.
 
 ## Milestones
 
