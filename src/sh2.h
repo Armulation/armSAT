@@ -245,6 +245,7 @@ extern bool sh2IdleOn;
 // does this itself).
 void sh2ParkSync(void);
 void sh2IdleStats(uint64_t found[2], uint64_t turns[2], uint64_t* steps);
+void sh2SlaveSettle(void);
 void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load);
 
 #endif

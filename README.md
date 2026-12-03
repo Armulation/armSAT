@@ -33,7 +33,9 @@ a ROM cartridge need its dump (`mpr-18811-mx.ic1` or `mpr-19367-mx.ic1`) in the 
 
 The core's Mode option (it takes effect on the next start; `SATRUN_MODE` for `satrun`):
 
-- **Exact:** Mednafen's results.
+- **Exact:** Mednafen's results with its instruction-cache emulation, which Mednafen turns on only
+  for a list of games, on for every game: instruction fetches go through the SH-2s' cache, and the
+  slave catches up with the master before each bus access (on a coroutine). The interpreter only.
 - **Balanced:** DMA that isn't running doesn't tick, the sound CPU and chip catch up every 512 cycles
   instead of 128, and the slave SH-2 runs in turns of 64 cycles behind the master, on its own bus
   time. About a fifth faster than Exact on a Raspberry Pi 5.

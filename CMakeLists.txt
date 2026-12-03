@@ -34,6 +34,7 @@ add_library(armsat STATIC
 	src/scsp.c
 	src/scu.c
 	src/scudsp_jit.c
+	deps/libco/libco.c
 	src/sh2.c
 	src/sh2jit.c
 	src/smpc.c
@@ -47,12 +48,13 @@ add_library(armsat STATIC
 target_include_directories(armsat PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(armsat PUBLIC ${ARMSAT_CHD} miniz m Threads::Threads ${CMAKE_DL_LIBS})
-target_include_directories(armsat PRIVATE deps/libchdr/deps/miniz-3.1.1)
+target_include_directories(armsat PRIVATE deps/libchdr/deps/miniz-3.1.1 deps/libco)
 target_compile_options(armsat PRIVATE -O2)
 set_target_properties(armsat PROPERTIES C_VISIBILITY_PRESET hidden)
 # The SMPC, VDP1 and CD block coroutines fall through case labels on purpose (as in Mednafen).
 set_source_files_properties(src/cdb.c PROPERTIES COMPILE_OPTIONS "-Wno-implicit-fallthrough;-Wno-type-limits;-Wno-sign-compare")
 set_source_files_properties(src/smpc.c src/vdp1.c PROPERTIES COMPILE_OPTIONS -Wno-implicit-fallthrough)
+set_source_files_properties(deps/libco/libco.c PROPERTIES COMPILE_OPTIONS -Wno-parentheses)
 
 # Vulkan: the GL renderer's GL done with Vulkan (Armulators' vkgl), its shaders compiled by glslang,
 # built in from deps/glslang. Needs the armulators submodule.

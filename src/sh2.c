@@ -13,17 +13,29 @@
  *
  * Mednafen's notes on what it leaves approximate apply here too: overall timing, DMA timing and
  * bus priority, misaligned accesses, address errors one instruction early, SCI/UBC/BSC mostly
- * unemulated. armSAT runs without Mednafen's slave instruction-cache emulation (its resumable
- * slave loop), which Mednafen turns on only for a few games; the data cache is emulated. */
+ * unemulated. The data cache is emulated in every mode but Fast and Fastest's work RAM reads. In
+ * Exact, instruction fetches go through the cache too and the slave catches up with the master at
+ * its bus accesses (Mednafen's instruction-cache emulation, which it turns on only for a few games),
+ * here for every game, with the slave as a coroutine instead of Mednafen's resumable loop. */
 #include "sh2.h"
 #include "sh2jit.h"
 
 #include <assert.h>
 
+#include "libco.h"
+
 struct Sh2 CPU[2];
 int32_t SH7095_mem_timestamp;
 uint32_t SH7095_BusLock;
 uint32_t SH7095_DB;
+
+// Exact: the slave runs on its own coroutine up to a bound (the master's timestamp). It hands back
+// before a bus access at or past the bound (Mid), or after an instruction that reaches it. Fresh: its
+// coroutine starts over at its next run (after a reset or a state load: no instruction is half done).
+static bool Sync;
+static cothread_t MainCo, SlaveCo;
+static int32_t SlaveBound;
+static bool SlaveFresh = true, SlaveInside, SlaveMid, SlaveFinish;
 
 static void RecalcPendingIntPEX(struct Sh2* c);
 static void FRT_WDT_Recalc_NET(struct Sh2* c);
@@ -370,6 +382,27 @@ static NO_INLINE void ExtBusWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigne
 	c->DMA_PenaltyKludgeAccum += c->DMA_PenaltyKludgeAmount;
 	BSC_BusWrite(c, A, V, size, false, NULL);
 	c->write_finish_timestamp = SH7095_mem_timestamp;
+}
+
+// Exact, before an external bus access: the master lets the slave catch up to it first; the slave
+// hands back when it has reached the master (Mednafen's CHECK_EXIT_RESUME).
+void sh2RunSlaveUntil(int32_t bound);
+static INLINE void ExitResume(struct Sh2* c)
+{
+	if (LIKELY(!Sync)) {
+		return;
+	}
+	if (c == &CPU[0]) {
+		if (!SlaveInside) {
+			sh2RunSlaveUntil(c->timestamp);
+		}
+	} else if (c->timestamp >= SlaveBound && !SlaveFinish) {
+		SlaveMid = true;
+		SlaveInside = false;
+		co_switch(MainCo);
+		SlaveInside = true;
+		SlaveMid = false;
+	}
 }
 
 // RecalcPendingIntPEX() is called higher up, at the end of DMA_Update(). SH7095_Bus* directly
@@ -1532,19 +1565,24 @@ static INLINE uint32_t typeMask(unsigned size)
 	return size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF;
 }
 
-// A data read (isInstr 0) or a PC-relative one (MOV.W/MOV.L @(disp,PC), isInstr -1, which replaces
-// cache lines as instruction reads do).
+// A data read (isInstr 0), a PC-relative one (MOV.W/MOV.L @(disp,PC), isInstr -1, which replaces
+// cache lines as instruction reads do), or an instruction fetch through the cache (1, Exact: it waits
+// for the bus itself, where the others only mark when their data is there).
 static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isInstr)
 {
 	uint32_t retval = 0;
 	const uint32_t unmasked_A = A;
 	const unsigned region = A >> 29;
 
-	if (UNLIKELY(A & (size - 1))) {
-		A &= ~(size - 1);
-		SetPEX(c, PEX_CPUADDR);
+	if (isInstr > 0) {
+		c->timestamp = MAX(c->MA_until, c->timestamp);
+	} else {
+		if (UNLIKELY(A & (size - 1))) {
+			A &= ~(size - 1);
+			SetPEX(c, PEX_CPUADDR);
+		}
+		c->MA_until = MAX(c->MA_until, c->timestamp + 1);
 	}
-	c->MA_until = MAX(c->MA_until, c->timestamp + 1);
 
 	switch (region) {
 	case 0:
@@ -1567,6 +1605,7 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 				}
 				// Load the cache line.
 				cent->Tag[way_match] = ATM;
+				ExitResume(c);
 				{
 					unsigned di = (A + 4 + 0) & 0xC;
 					uint32_t w = ExtBusRead(c, (A & ~0xF) + di, 4, false);
@@ -1577,7 +1616,11 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 					uint32_t w = ExtBusRead(c, (A & ~0xF) + di, 4, true);
 					memcpy(&cent->Data[way_match][di], &w, 4);
 				}
-				c->MA_until = MAX(c->MA_until, SH7095_mem_timestamp + 1);
+				if (isInstr > 0) {
+					c->timestamp = SH7095_mem_timestamp;
+				} else {
+					c->MA_until = MAX(c->MA_until, SH7095_mem_timestamp + 1);
+				}
 			}
 			c->Cache_LRU[(A >> 4) & 0x3F] = (c->Cache_LRU[(A >> 4) & 0x3F] & LRU_Update_Tab[way_match].AND) | LRU_Update_Tab[way_match].OR;
 			retval = lineRead(cent->Data[way_match], A, size);
@@ -1586,8 +1629,14 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 		// Fall through
 	case 1:
 	EBRCase:
+		ExitResume(c);
 		retval = ExtBusRead(c, A, size, false);
-		c->MA_until = MAX(c->MA_until, SH7095_mem_timestamp + 1);
+		if (isInstr > 0) {
+			c->timestamp = SH7095_mem_timestamp;
+			c->UCRead_IF_Kludge = true;
+		} else {
+			c->MA_until = MAX(c->MA_until, SH7095_mem_timestamp + 1);
+		}
 		break;
 	case 2:
 	case 5:
@@ -1633,6 +1682,9 @@ static INLINE void MemWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned size
 		// Fall through
 	case 1:
 		c->MA_until = MAX(c->MA_until, c->write_finish_timestamp + 1);
+		if (!SH7095_BusLock) {
+			ExitResume(c);
+		}
 		ExtBusWrite(c, A, V, size);
 		break;
 	case 2:
@@ -1693,6 +1745,9 @@ static NO_INLINE void INTC_Reset(struct Sh2* c)
 void sh2Reset(struct Sh2* c, bool power_on_reset, bool from_internal_wdt)
 {
 	IDLE_HOOK(c);
+	if (c == &CPU[1] && !SlaveInside) {
+		SlaveFresh = true;
+	}
 	if (c->timestamp == SS_EVENT_DISABLED_TS) {
 		return;
 	}
@@ -1911,7 +1966,7 @@ static const uint8_t InstrDecodeTab[65536] = {
 #define SS_DBGTI(...) ((void) 0)
 #define DBG_AddBranchTrace(...) ((void) 0)
 #define DebugMode 0
-#define EmulateICache 0
+#define EmulateICache eic
 #define sign_x_to_s32(bits, v) ((int32_t) ((uint32_t) (v) << (32 - (bits))) >> (32 - (bits)))
 
 typedef uint8_t uint8;
@@ -1936,25 +1991,41 @@ typedef int64_t int64;
 #define CONST_VAR(T, n) const T n
 #define RESUME_VAR(T, n) T n
 
-// Without instruction-cache emulation, fetches read memory directly through the fast map (the
-// cache data array for addresses with bit 31 set).
+// With instruction-cache emulation (Exact), a 32-bit fetch through the cache every other
+// instruction, into IBuffer. Without, fetches read memory directly through the fast map (the cache
+// data array for addresses with bit 31 set).
 #define FetchIF() \
 	{ \
-		if (timestamp < (MA_until - ((int32_t) (PC & 0x2) << 28))) \
-			timestamp = MA_until; \
-		Pipe_IF = *(uint16_t*) (SH7095_FastMap[PC >> SH7095_EXT_MAP_GRAN_BITS] + PC); \
-		if (UNLIKELY((int32_t) PC < 0)) \
-			Pipe_IF = lineRead(c->Cache[(PC >> 4) & 0x3F].Data[(PC >> 10) & 0x3], PC, 2); \
+		if (EmulateICache) { \
+			Pipe_IF = (uint16_t) c->IBuffer; \
+			if (!(PC & 0x2)) { \
+				c->IBuffer = MemRead(c, PC, 4, 1); \
+				Pipe_IF = c->IBuffer >> 16; \
+			} \
+		} else { \
+			if (timestamp < (MA_until - ((int32_t) (PC & 0x2) << 28))) \
+				timestamp = MA_until; \
+			Pipe_IF = *(uint16_t*) (SH7095_FastMap[PC >> SH7095_EXT_MAP_GRAN_BITS] + PC); \
+			if (UNLIKELY((int32_t) PC < 0)) \
+				Pipe_IF = lineRead(c->Cache[(PC >> 4) & 0x3F].Data[(PC >> 10) & 0x3], PC, 2); \
+		} \
 		timestamp++; \
 	}
 
 #define FetchIF_ForceIBufferFill() \
 	{ \
-		if (timestamp < MA_until) \
-			timestamp = MA_until; \
-		Pipe_IF = *(uint16_t*) (SH7095_FastMap[PC >> SH7095_EXT_MAP_GRAN_BITS] + PC); \
-		if (UNLIKELY((int32_t) PC < 0)) \
-			Pipe_IF = lineRead(c->Cache[(PC >> 4) & 0x3F].Data[(PC >> 10) & 0x3], PC, 2); \
+		if (EmulateICache) { \
+			c->IBuffer = MemRead(c, PC & ~2u, 4, 1); \
+			Pipe_IF = (uint16_t) c->IBuffer; \
+			if (!(PC & 0x2)) \
+				Pipe_IF = c->IBuffer >> 16; \
+		} else { \
+			if (timestamp < MA_until) \
+				timestamp = MA_until; \
+			Pipe_IF = *(uint16_t*) (SH7095_FastMap[PC >> SH7095_EXT_MAP_GRAN_BITS] + PC); \
+			if (UNLIKELY((int32_t) PC < 0)) \
+				Pipe_IF = lineRead(c->Cache[(PC >> 4) & 0x3F].Data[(PC >> 10) & 0x3], PC, 2); \
+		} \
 		timestamp++; \
 	}
 
@@ -1987,7 +2058,11 @@ typedef int64_t int64;
 		if (UNLIKELY(PC & 1)) { \
 			SetPEX(PEX_CPUADDR); \
 		} else { \
+			if (EmulateICache) \
+				UCRead_IF_Kludge = false; \
 			FetchIF_ForceIBufferFill() \
+			if (EmulateICache) \
+				timestamp -= (PC >> 1) & UCRead_IF_Kludge; \
 		} \
 	}
 
@@ -1998,7 +2073,11 @@ typedef int64_t int64;
 			SetPEX(PEX_CPUADDR); \
 			DoID(false); \
 		} else { \
+			if (EmulateICache) \
+				UCRead_IF_Kludge = false; \
 			FetchIF_ForceIBufferFill(); \
+			if (EmulateICache) \
+				timestamp -= (PC >> 1) & UCRead_IF_Kludge; \
 			PC += 2; \
 			DoIDIF(false); \
 		} \
@@ -2056,7 +2135,7 @@ typedef int64_t int64;
 // One step; sel: the op to run (a constant, for the recompiler's per-op handlers), or 0x100 for the
 // one in Pipe_ID (the interpreter; it looks again after a spurious exception, SPEPRecover).
 #define SH2_OPSEL (sel == 0x100 ? (Pipe_ID >> 24) : sel)
-static INLINE void sh2StepSel(struct Sh2* const c, const unsigned sel)
+static INLINE void sh2StepSel(struct Sh2* const c, const unsigned sel, const bool eic)
 {
 SPEPRecover:
 	if (UNLIKELY(timestamp >= c->FRT_WDT_NextTS)) {
@@ -2076,10 +2155,14 @@ SPEPRecover:
 
 static INLINE void sh2Step(struct Sh2* const c)
 {
-	sh2StepSel(c, 0x100);
+	sh2StepSel(c, 0x100, false);
 }
 
-
+// Exact's step: instruction fetches through the cache.
+static NO_INLINE void sh2StepIc(struct Sh2* const c)
+{
+	sh2StepSel(c, 0x100, true);
+}
 
 void sh2StepMaster(void)
 {
@@ -2124,6 +2207,51 @@ NO_INLINE void sh2StepCpu(struct Sh2* c)
 #undef SBYCR
 #undef WDT
 
+static void slaveEntry(void)
+{
+	for (;;) {
+		SlaveInside = true;
+		while (CPU[1].timestamp < SlaveBound) {
+			sh2StepIc(&CPU[1]);
+		}
+		SlaveInside = false;
+		co_switch(MainCo);
+	}
+}
+
+// Exact: the slave on until its timestamp reaches bound (it may stop before a bus access).
+void sh2RunSlaveUntil(int32_t bound)
+{
+	if (CPU[1].timestamp >= bound) {
+		return;
+	}
+	if (SlaveFresh) {
+		if (SlaveCo) {
+			co_delete(SlaveCo);
+		}
+		SlaveCo = co_create(1 << 20, slaveEntry);
+		SlaveFresh = false;
+		SlaveMid = false;
+	}
+	MainCo = co_active();
+	SlaveBound = bound;
+	co_switch(SlaveCo);
+}
+
+// Before a state is saved: a slave stopped before a bus access finishes its instruction, so the state
+// holds whole instructions (as ares synchronizes its threads to save).
+void sh2SlaveSettle(void)
+{
+	if (!SlaveMid || SlaveFresh) {
+		return;
+	}
+	SlaveFinish = true;
+	SlaveBound = CPU[1].timestamp;
+	MainCo = co_active();
+	co_switch(SlaveCo);
+	SlaveFinish = false;
+}
+
 // ---- Save states
 
 void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load)
@@ -2133,6 +2261,9 @@ void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load)
 	stateBytes(sm, load, c, offsetof(struct Sh2, which));
 	if (load) {
 		SetCCR(c, c->CCR);
+		if (c == &CPU[1]) {
+			SlaveFresh = true;
+		}
 	}
 }
 
@@ -2909,68 +3040,22 @@ static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t tu
 int32_t sh2RunSlice(const int32_t* next_event_ts)
 {
 	int32_t eff_ts;
-	if (sh2JitOn && satMode != SAT_MODE_EXACT) {
-		return jitTurns(next_event_ts, satTurn());
+	Sync = satMode == SAT_MODE_EXACT;
+	if (!Sync) {
+		return sh2JitOn ? jitTurns(next_event_ts, satTurn()) : runTurns(next_event_ts, satTurn());
 	}
-	if (sh2JitOn) {
-		do {
-			if (!sh2JitRun(&CPU[0], 0)) {
-				sh2StepCpu(&CPU[0]);
-			}
-			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
-				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
-				CPU[0].DMA_PenaltyKludgeAccum = 0;
-			}
-			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
-				if (!sh2JitRun(&CPU[1], 1)) {
-					sh2StepCpu(&CPU[1]);
-				}
-			}
-			eff_ts = CPU[0].timestamp;
-			if (SH7095_mem_timestamp > eff_ts) {
-				eff_ts = SH7095_mem_timestamp;
-			} else {
-				SH7095_mem_timestamp = eff_ts;
-			}
-		} while (LIKELY(eff_ts < *next_event_ts));
-		return eff_ts;
-	}
-	if (satMode != SAT_MODE_EXACT) {
-		return runTurns(next_event_ts, satTurn());
-	}
-	IdleDirty = 3;
-	MasterTried = false;
+	// Exact (Mednafen's loop with instruction-cache emulation): a master step, then the slave up to
+	// it; inside the step the slave catches up before each of the master's bus accesses.
 	do {
 #ifdef SH2_PCPROF
 		sh2PcProf(0, CPU[0].PC);
 #endif
-		sh2Step(&CPU[0]);
+		sh2StepIc(&CPU[0]);
 		if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
-			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
-				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
-				CPU[0].DMA_PenaltyKludgeAccum = 0;
-			}
+			CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
+			CPU[0].DMA_PenaltyKludgeAccum = 0;
 		}
-		if (LIKELY(!IdleMode[1])) {
-			while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
-#ifdef SH2_PCPROF
-				sh2PcProf(1, CPU[1].PC);
-#endif
-				sh2Step(&CPU[1]);
-			}
-		} else if (LIKELY(IdleMode[1] == IDLE_ON && !(IdleDirty & 2) && CPU[0].timestamp < Park.limit)) {
-			Park.target = CPU[0].timestamp;
-		} else {
-			parkAfterMaster();
-		}
-		if (UNLIKELY(IdleMode[0])) {
-			if (IdleMode[0] == IDLE_DETECT || (CPU[0].PC == Idle[0].head && !MasterTried)) {
-				masterIdle(*next_event_ts);
-			}
-		}
-		if (UNLIKELY(!--IdleTick)) {
-			idleTick();
-		}
+		sh2RunSlaveUntil(CPU[0].timestamp);
 		eff_ts = CPU[0].timestamp;
 		if (SH7095_mem_timestamp > eff_ts) {
 			eff_ts = SH7095_mem_timestamp;
