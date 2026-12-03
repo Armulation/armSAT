@@ -106,7 +106,7 @@ static void gpuCompare(const char* prefix)
 	printf("GPU at %dx: %.2f%% of the frame buffer matches the software's, %.2f%% of its %ld drawn pixels\n", scale, 100.0 * same / (512 * 256), drawn ? 100.0 * drawnSame / drawn : 100.0, drawn);
 }
 
-// SATRUN_PROF=file: the program counter every 100 us of CPU time, for a profile without perf.
+// SATRUN_PROF=file: the program counter every 100 us of the emulation thread's CPU time, for a profile without perf.
 static uintptr_t profPC[1 << 22];
 static unsigned profN;
 
@@ -122,10 +122,19 @@ static void profSample(int sig, siginfo_t* si, void* uc)
 	}
 }
 
+// (The emulation's thread only: the others run beside it.)
+static timer_t profTimer;
 static void profStart(void)
 {
-	struct itimerval it = { { 0, 100 }, { 0, 100 } };
-	setitimer(ITIMER_PROF, &it, NULL);
+	struct sigevent ev;
+	memset(&ev, 0, sizeof(ev));
+	ev.sigev_notify = SIGEV_THREAD_ID;
+	ev.sigev_signo = SIGPROF;
+	ev._sigev_un._tid = gettid();
+	if (timer_create(CLOCK_THREAD_CPUTIME_ID, &ev, &profTimer) == 0) {
+		const struct itimerspec it = { { 0, 100000 }, { 0, 100000 } };
+		timer_settime(profTimer, 0, &it, NULL);
+	}
 }
 
 // A crash: where, for debugging native code.
@@ -471,8 +480,7 @@ int main(int argc, char** argv)
 	}
 #endif
 	if (getenv("SATRUN_PROF")) {
-		struct itimerval off = { { 0, 0 }, { 0, 0 } };
-		setitimer(ITIMER_PROF, &off, NULL);
+		timer_delete(profTimer);
 		FILE* pf = fopen(getenv("SATRUN_PROF"), "w");
 		if (pf) {
 			uintptr_t cs, cb, ce;
