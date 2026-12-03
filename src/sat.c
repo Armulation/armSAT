@@ -185,15 +185,23 @@ void satBusCs12(uint32_t A, uint32_t* DB, unsigned size, bool IsWrite, bool Burs
 // CS3: high work RAM/SDRAM. Its timing is in the SH-2's bus controller.
 void satBusCs3(uint32_t A, uint32_t* DB, unsigned size, bool IsWrite, bool BurstHax, int32_t* SH2DMAHax)
 {
-	(void) BurstHax, (void) SH2DMAHax;
+	(void) BurstHax;
 	if (!IsWrite) {
 		*DB = ne16_rbo_be32(WorkRAMH, A & 0xFFFFC);
 	} else if (size == 4) {
-		satCodeWrite(A & 0xFFFFC, 4);
+		if (SH2DMAHax) {
+			satCodeWrite(A & 0xFFFFC, 4);
+		} else {
+			satCodeWriteCpu(A & 0xFFFFC, 4);
+		}
 		ne16_wbo_be32(WorkRAMH, A & 0xFFFFC, *DB);
 	} else {
 		const uint32_t v = *DB >> (((A & 3) ^ (4 - size)) << 3);
-		satCodeWrite(A, size);
+		if (SH2DMAHax) {
+			satCodeWrite(A, size);
+		} else {
+			satCodeWriteCpu(A, size);
+		}
 		if (size == 1) {
 			ne16_wbo_be8(WorkRAMH, A & 0xFFFFF, v);
 		} else {
@@ -238,6 +246,7 @@ void SS_SetPhysMemMap(uint32_t Astart, uint32_t Aend, uint16_t* ptr, uint32_t le
 int satMode = SAT_MODE_EXACT;
 
 uint8_t satCodeMap[0x80000];
+uint8_t satCodeSmc[0x1000];
 void (*satCodeDrop)(void);
 
 void satCodeChanged(void)
@@ -246,6 +255,13 @@ void satCodeChanged(void)
 	if (satCodeDrop) {
 		satCodeDrop();
 	}
+}
+
+void satCodeHit(uint32_t A)
+{
+	uint8_t* const n = &satCodeSmc[(A & 0xFFFFF) >> 8];
+	*n += *n < 255;
+	satCodeChanged();
 }
 
 int satModeNamed(const char* name)

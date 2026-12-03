@@ -113,14 +113,25 @@ int satTurn(void);
 extern int satMode;
 
 // Where the recompiler's code came from in the high work RAM (a byte per word, nonzero where a
-// compiled block took its instructions), so a write there drops the code.
+// compiled block took its instructions), so a write there drops the code; and, by 256 bytes, how
+// often an SH-2 has written over its code there (code that changes itself is compiled to compare
+// its instructions with memory as it runs instead).
 extern uint8_t satCodeMap[0x80000];
+extern uint8_t satCodeSmc[0x1000];
+enum { SAT_CODE_SMC = 3 };
 extern void (*satCodeDrop)(void);
 void satCodeChanged(void);
+void satCodeHit(uint32_t A);
 static INLINE void satCodeWrite(uint32_t A, unsigned size)
 {
 	if (UNLIKELY(satCodeMap[(A & 0xFFFFF) >> 1] | satCodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
 		satCodeChanged();
+	}
+}
+static INLINE void satCodeWriteCpu(uint32_t A, unsigned size)
+{
+	if (UNLIKELY(satCodeMap[(A & 0xFFFFF) >> 1] | satCodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
+		satCodeHit(A);
 	}
 }
 int satModeNamed(const char* name);

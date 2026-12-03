@@ -627,6 +627,7 @@ void sh2JitInit(const int32_t* next_event_ts)
 	Lean = satMode == SAT_MODE_FASTEST;
 	satCodeDrop = dropCode;
 	memset(satCodeMap, 0, sizeof(satCodeMap));
+	memset(satCodeSmc, 0, sizeof(satCodeSmc));
 	makeStubs();
 	chunkAt(CodeBlocks);
 	memset(Table, 0, sizeof(Table));
@@ -754,6 +755,17 @@ struct Ctx {
 	uint32_t marks[2 * BLOCK_MAX + 8];
 	unsigned nmarks;
 };
+
+// Whether the work RAM's code from A to A + n changes itself (sat.h satCodeSmc).
+static bool smcNear(uint32_t A, uint32_t n)
+{
+	for (uint32_t r = (A & 0xFFFFF) >> 8; r <= ((A + n) & 0xFFFFF) >> 8; r++) {
+		if (satCodeSmc[r] >= SAT_CODE_SMC) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void tsStep(struct Ctx* x)
 {
@@ -990,7 +1002,7 @@ static void emitChainOrExit(struct Ctx* x, uint32_t pc, unsigned what, const str
 	struct A64* e = &x->e;
 	stat(x, what);
 	// (A state in memory may carry pending exceptions, which only Fastest's link looks past.)
-	if (x->noFetch && (lazy || Lean) && (pc & 0x07F00000) == 0x06000000 && !(pc & 1)) {
+	if (x->noFetch && (lazy || Lean) && (pc & 0x07F00000) == 0x06000000 && !(pc & 1) && !smcNear(pc - 4, 2)) {
 		const uint16_t w = *(const uint16_t*) (SH7095_FastMap[(pc - 4) >> SH7095_EXT_MAP_GRAN_BITS] + (pc - 4));
 		const uint32_t pid = w | (uint32_t) Decode[w] << 24;
 		const uint32_t pif = *(const uint16_t*) (SH7095_FastMap[(pc - 2) >> SH7095_EXT_MAP_GRAN_BITS] + (pc - 2));
@@ -1907,7 +1919,7 @@ static uint32_t braTarget(uint32_t A, uint16_t w)
 // into memory: the place's block is branched to, and the state written only where it has to be.
 static bool lazyTarget(const struct Ctx* x, uint32_t T)
 {
-	return x->noFetch && T != ~0u && !(T & 1) && (T & 0x07F00000) == 0x06000000 && ((T + 2) & 0x07F00000) == 0x06000000 &&
+	return x->noFetch && T != ~0u && !(T & 1) && (T & 0x07F00000) == 0x06000000 && ((T + 2) & 0x07F00000) == 0x06000000 && !smcNear(T, 2) &&
 	       x->nmarks + 2 <= sizeof(x->marks) / sizeof(x->marks[0]);
 }
 
@@ -1965,7 +1977,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.cold.p = ColdNext;
 	x.cold.end = ColdEnd;
 	// (A game that keeps writing over its code gets the compare back.)
-	x.noFetch = StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000;
+	x.noFetch = StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000 && !smcNear(A0, BLOCK_MAX * 2 + 8);
 	const int32_t link0 = LinkCount;
 	uint32_t* const start = CodeNext;
 	struct A64* e = &x.e;
