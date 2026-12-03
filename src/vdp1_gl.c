@@ -14,6 +14,11 @@
 #include "show.vert.h"
 #include "vdp1.frag.h"
 #include "vdp1.vert.h"
+#include "vdp1lines.comp.h"
+#include "vdp1points.frag.h"
+#include "vdp1points.vert.h"
+#include "fetch_vdp1points.frag.h"
+#include "vdp1resolve.frag.h"
 
 enum { FB_W = 512, FB_H = 256, ATLAS_W = 2048, ATLAS_H = 1024, GRID_MOST = 16, VERTS_MOST = 24576, KEPT = 4096 };
 // vdp1.frag's flags.
@@ -48,6 +53,41 @@ static struct {
 	GfxReadback* readback;
 	const uint16_t* read;  // the displayed frame buffer as read back: readWidth * scale words a row
 } G = { .shown = 1, .open = -1 };
+
+// At 1x, the commands' own lines (vdp1GlDrawLines): vdp1lines.comp steps each into a list of the pixels
+// it draws, in the VDP1's order, and vdp1points draws them as points in that order. A batch's lines and
+// commands are kept here until it's drawn, 8 words each (the layouts are vdp1lines.comp's).
+enum { LINES_MOST = 32768, COMMANDS_MOST = 8192, PIXELS_MOST = 1 << 20 };
+
+static struct {
+	bool on, off;  // on: the programs are made and the scale is 1; off: vdp1GlSetExact(false)
+	GfxProgram *stepper, *points, *fetching, *resolve;
+	// A batch of commands that don't read the frame buffer is drawn without points where the GPU can read
+	// storage buffers in fragment programs: vdp1lines.comp leaves the last word drawn at each pixel in
+	// winners (tagged, so they needn't be cleared between batches), and vdp1resolve writes those. A batch
+	// holds only commands that read the frame buffer, or only ones that don't.
+	GfxBuffer* winners;
+	uint32_t tag;
+	bool batchReads;
+	GfxBuffer* pixels;
+	uint32_t pixelRoom;
+	// (LINES_MOST and COMMANDS_MOST of them, made only when the path is on.)
+	uint32_t *lineWords, *commandWords;
+	// Each command's first pixel (and the batch's end after the last), and whether it reads the frame buffer.
+	uint32_t* first;
+	bool* reads;
+	// The pixels of the lines vdp1.c made itself, two words each, written into the list after the dispatch.
+	uint32_t* madeWords;
+	uint32_t madeCount, madeRoom;
+	int lines, commands, which;
+	uint32_t pixelCount;
+} X;
+
+static const struct GfxState pointsState = {
+	.topology = GFX_POINTS,
+	.stride = 2 * sizeof(uint32_t),
+	.attributes = { { GFX_UINT2, 0, 0 } },
+};
 
 // A vertex: its place in the frame buffer, its texel in the atlas, its shading, then what its command
 // draws with (the same at each of its vertices): the flags, an untextured one's word, the system clip's
@@ -139,8 +179,43 @@ bool vdp1GlInit(GfxDevice* device, int scale, char* error, size_t errorSize)
 	G.program = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(vdp1_vert), .fragment = GFX_CODE(vdp1_frag),
 	                                                          .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                          .constantBytes = sizeof(float), .name = "armSAT VDP1" });
+	// At 1x, the lines' path, where there's compute (it's left out if its programs can't be made).
+	if (G.scale == 1) {
+		X.stepper = gfxCreateProgram(D, &(struct GfxProgramInfo) { .compute = GFX_CODE(vdp1lines_comp),
+		                                                         .bindings = { GFX_BIND_STORAGE, GFX_BIND_STORAGE, GFX_BIND_STORAGE, GFX_BIND_TEXTURE,
+		                                                                       GFX_BIND_STORAGE },
+		                                                         .constantBytes = 2 * sizeof(uint32_t), .name = "armSAT VDP1 lines" });
+		X.winners = gfxCreateBuffer(D, &(struct GfxBufferInfo) { (size_t) FB_W * FB_H * sizeof(uint32_t), GFX_BUFFER_STORAGE, GFX_MEMORY_GPU });
+		if (X.stepper && X.winners && gfxCaps(D)->fragmentStores) {
+			X.resolve = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(show_vert), .fragment = GFX_CODE(vdp1resolve_frag),
+			                                                           .bindings = { GFX_BIND_STORAGE, GFX_BIND_STORAGE },
+			                                                           .constantBytes = sizeof(uint32_t), .name = "armSAT VDP1 last words" });
+		}
+		if (X.winners) {
+			void* zeros = calloc((size_t) FB_W * FB_H, sizeof(uint32_t));
+			if (zeros) {
+				gfxUpdateBuffer(D, X.winners, 0, zeros, (size_t) FB_W * FB_H * sizeof(uint32_t));
+				free(zeros);
+			}
+		}
+		X.points = X.stepper ? gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(vdp1points_vert), .fragment = GFX_CODE(vdp1points_frag),
+		                                                                    .bindings = { GFX_BIND_TEXTURE }, .specs = 1, .name = "armSAT VDP1 pixels" })
+		                   : NULL;
+		if (X.points && gfxCaps(D)->framebufferFetch) {
+			X.fetching = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(vdp1points_vert), .fragment = GFX_CODE(fetch_vdp1points_frag),
+			                                                            .bindings = { GFX_BIND_TARGET }, .specs = 1, .name = "armSAT VDP1 pixels reading" });
+		}
+		if (X.stepper && X.points) {
+			X.lineWords = malloc((size_t) LINES_MOST * 8 * sizeof *X.lineWords);
+			X.commandWords = malloc((size_t) COMMANDS_MOST * 8 * sizeof *X.commandWords);
+			X.first = malloc((size_t) (COMMANDS_MOST + 1) * sizeof *X.first);
+			X.reads = malloc((size_t) COMMANDS_MOST * sizeof *X.reads);
+		}
+		// (Without them the smooth path draws at 1x too.)
+		X.on = X.stepper && X.points && X.winners && X.lineWords && X.commandWords && X.first && X.reads;
+	}
 	for (int i = 0; i < 2; i++) {
-		G.fb[i] = texture(w, h, GFX_FORMAT_R16UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+		G.fb[i] = texture(w, h, GFX_FORMAT_R16UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | (X.fetching ? GFX_TEXTURE_FETCHED : 0));
 	}
 	G.back = texture(w, h, GFX_FORMAT_R16UI, GFX_TEXTURE_SAMPLED);
 	G.atlasTex = texture(ATLAS_W, ATLAS_H, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
@@ -174,7 +249,7 @@ void vdp1GlShutdown(void)
 				gfxDestroyTexture(D, textures[i]);
 			}
 		}
-		GfxProgram* programs[] = { G.program, C.program, P.program };
+		GfxProgram* programs[] = { G.program, C.program, P.program, X.stepper, X.points, X.fetching, X.resolve };
 		for (size_t i = 0; i < sizeof programs / sizeof *programs; i++) {
 			if (programs[i]) {
 				gfxDestroyProgram(D, programs[i]);
@@ -183,10 +258,24 @@ void vdp1GlShutdown(void)
 		if (G.readback) {
 			gfxDestroyReadback(D, G.readback);
 		}
+		if (X.pixels) {
+			gfxDestroyBuffer(D, X.pixels);
+		}
+		if (X.winners) {
+			gfxDestroyBuffer(D, X.winners);
+		}
 		if (T.readback) {
 			gfxDestroyReadback(D, T.readback);
 		}
 	}
+	free(X.lineWords);
+	free(X.commandWords);
+	free(X.first);
+	free(X.reads);
+	free(X.madeWords);
+	const bool off = X.off;
+	memset(&X, 0, sizeof X);
+	X.off = off;
 	free(C.verts);
 	memset(&C, 0, sizeof C);
 	memset(&P, 0, sizeof P);
@@ -235,17 +324,25 @@ static void passOff(void)
 	}
 }
 
-// The waiting commands drawn, in their order, in one go.
-static void flush(void)
+static void atlasUpload(void)
 {
-	if (!G.nverts) {
-		return;
-	}
 	if (G.dirty1 > G.dirty0) {
 		gfxUploadTexture(D, G.atlasTex, 0, G.dirty0, ATLAS_W, G.dirty1 - G.dirty0, G.atlas + (size_t) G.dirty0 * ATLAS_W, 0);
 		G.dirty0 = ATLAS_H;
 		G.dirty1 = 0;
 	}
+}
+
+static void flushLines(void);
+
+// The waiting commands drawn, in their order, in one go.
+static void flush(void)
+{
+	flushLines();
+	if (!G.nverts) {
+		return;
+	}
+	atlasUpload();
 	passOn(G.batchWhich);
 	GfxRef ref;
 	size_t const bytes = (size_t) G.nverts * VERTEX_FLOATS * sizeof(float);
@@ -363,6 +460,47 @@ static float edge(int32_t v, float centre, bool farByDefault)
 	return (float) v + (v > centre || (v == centre && farByDefault) ? 1.0f : 0.0f);
 }
 
+// A sprite's texture's place in the atlas: where it's kept, or a new place (the atlas started again when
+// it or the list is full, once what uses it is drawn). False when it isn't kept and q has no texels.
+static bool atlasPlace(const struct Vdp1GlQuad* q, int* x, int* y)
+{
+	const int tw = q->w > 512 ? 512 : q->w, th = q->h > 256 ? 256 : q->h;
+	const uint64_t key = q->textureKey ? q->textureKey : 1;
+	struct Kept* k = keptFind(key);
+	if (k->key != key) {
+		if (!q->texels) {
+			return false;
+		}
+		if (G.atlasX + tw > ATLAS_W) {
+			G.atlasX = 0;
+			G.atlasY += G.atlasRow;
+			G.atlasRow = 0;
+		}
+		if (G.atlasY + th > ATLAS_H || G.keptCount >= KEPT * 3 / 4) {
+			flush();
+			memset(G.kept, 0, sizeof G.kept);
+			G.keptCount = 0;
+			G.atlasX = G.atlasY = G.atlasRow = 0;
+			k = keptFind(key);
+		}
+		// (The texels as they come: the word, and the flags vdp1.c's GpuSprite() gives it.)
+		for (int r = 0; r < th; r++) {
+			memcpy(G.atlas + (size_t) (G.atlasY + r) * ATLAS_W + G.atlasX, q->texels + (size_t) r * q->w, (size_t) tw * sizeof *G.atlas);
+		}
+		k->key = key;
+		k->x = G.atlasX;
+		k->y = G.atlasY;
+		G.keptCount++;
+		G.dirty0 = G.atlasY < G.dirty0 ? G.atlasY : G.dirty0;
+		G.dirty1 = G.atlasY + th > G.dirty1 ? G.atlasY + th : G.dirty1;
+		G.atlasX += tw;
+		G.atlasRow = th > G.atlasRow ? th : G.atlasRow;
+	}
+	*x = k->x;
+	*y = k->y;
+	return true;
+}
+
 void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 {
 	if (!G.on) {
@@ -442,43 +580,15 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 	}
 	G.batchWhich = which;
 
-	// Its texture's place in the atlas: where it's kept, or a new place (the atlas started again when
-	// it or the list is full, once what uses it is drawn). u across A to B, v down A to D.
+	// Its texture's place in the atlas. u across A to B, v down A to D.
 	float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
 	if (textured) {
-		const uint64_t key = q->textureKey ? q->textureKey : 1;
-		struct Kept* k = keptFind(key);
-		if (k->key != key) {
-			if (!q->texels) {
-				return;
-			}
-			if (G.atlasX + tw > ATLAS_W) {
-				G.atlasX = 0;
-				G.atlasY += G.atlasRow;
-				G.atlasRow = 0;
-			}
-			if (G.atlasY + th > ATLAS_H || G.keptCount >= KEPT * 3 / 4) {
-				flush();
-				memset(G.kept, 0, sizeof G.kept);
-				G.keptCount = 0;
-				G.atlasX = G.atlasY = G.atlasRow = 0;
-				k = keptFind(key);
-			}
-			// (The texels as they come: the word, and 0x10000 where it's transparent.)
-			for (int y = 0; y < th; y++) {
-				memcpy(G.atlas + (size_t) (G.atlasY + y) * ATLAS_W + G.atlasX, q->texels + (size_t) y * q->w, (size_t) tw * sizeof *G.atlas);
-			}
-			k->key = key;
-			k->x = G.atlasX;
-			k->y = G.atlasY;
-			G.keptCount++;
-			G.dirty0 = G.atlasY < G.dirty0 ? G.atlasY : G.dirty0;
-			G.dirty1 = G.atlasY + th > G.dirty1 ? G.atlasY + th : G.dirty1;
-			G.atlasX += tw;
-			G.atlasRow = th > G.atlasRow ? th : G.atlasRow;
+		int kx, ky;
+		if (!atlasPlace(q, &kx, &ky)) {
+			return;
 		}
 		// (Just short of its far edges, so a texel of its neighbour's is never fetched.)
-		const float ax = (float) k->x, ay = (float) k->y, fw = (float) tw - 0.01f, fh = (float) th - 0.01f;
+		const float ax = (float) kx, ay = (float) ky, fw = (float) tw - 0.01f, fh = (float) th - 0.01f;
 		u0 = ax + (q->flipH ? fw : 0);
 		u1 = ax + (q->flipH ? 0 : fw);
 		v0 = ay + (q->flipV ? fh : 0);
@@ -537,6 +647,206 @@ void vdp1GlDraw(int which, const struct Vdp1GlQuad* q)
 	}
 	if (backdrop) {
 		flush();
+	}
+}
+
+// ---- At 1x: the commands' own lines
+
+bool vdp1GlExact(void)
+{
+	return G.on && X.on && !X.off;
+}
+
+void vdp1GlSetExact(bool on)
+{
+	flush();
+	X.off = !on;
+}
+
+void vdp1GlDrawLines(int which, const struct Vdp1GlQuad* q, const struct Vdp1GlLine* lines, int count, const uint32_t* made)
+{
+	if (!vdp1GlExact() || count <= 0) {
+		return;
+	}
+	if (G.nverts) {
+		flush();
+	}
+	const uint16_t mode = q->mode;
+	const bool reads = (mode & 0x8000) || (mode & 1);
+	if (X.lines && (which != X.which || (X.resolve && reads != X.batchReads))) {
+		flushLines();
+	}
+	const bool aa = !q->line, textured = q->w > 0 && q->h > 0;
+	int ax = 0, ay = 0;
+	if (textured && !atlasPlace(q, &ax, &ay)) {
+		return;
+	}
+	X.which = which;
+	const uint32_t words[8] = { mode | (uint32_t) q->color << 16,
+		                        (uint32_t) ax | (uint32_t) ay << 16,
+		                        (uint32_t) q->sysClipX | (uint32_t) q->sysClipY << 16,
+		                        (aa ? 1u : 0u) | (textured ? 2u : 0u) | (q->eos ? 4u : 0u),
+		                        (uint32_t) q->userClip[0] | (uint32_t) q->userClip[1] << 16,
+		                        (uint32_t) q->userClip[2] | (uint32_t) q->userClip[3] << 16,
+		                        0,
+		                        0 };
+	// A command too big for what's left of the batch goes on in the next.
+	int c = -1;
+	for (int i = 0; i < count; i++) {
+		const struct Vdp1GlLine* l = &lines[i];
+		const uint32_t n = l->pixels < PIXELS_MOST ? l->pixels : PIXELS_MOST;
+		if (X.lines == LINES_MOST || X.pixelCount + n > PIXELS_MOST || (c < 0 && X.commands == COMMANDS_MOST)) {
+			flushLines();
+			c = -1;
+		}
+		if (c < 0) {
+			if (!X.commands) {
+				X.batchReads = reads;
+			}
+			c = X.commands++;
+			memcpy(X.commandWords + (size_t) c * 8, words, sizeof words);
+			X.first[c] = X.pixelCount;
+			X.reads[c] = reads;
+		}
+		uint32_t* v = X.lineWords + (size_t) X.lines++ * 8;
+		v[0] = l->x0 | (uint32_t) l->y0 << 16;
+		v[1] = l->x1 | (uint32_t) l->y1 << 16;
+		v[2] = l->g0 | (uint32_t) l->g1 << 16;
+		v[3] = l->t0 | (uint32_t) l->t1 << 16;
+		v[4] = l->row;
+		// (One whose pixels vdp1.c made: where they are in madeWords instead of its texel columns, and the top
+		// bit of its row set, so the compute pass only counts them for the winners.)
+		if (l->made >= 0 && made) {
+			if (X.madeCount + n > X.madeRoom) {
+				uint32_t room = X.madeRoom ? X.madeRoom : 4096;
+				while (room < X.madeCount + n) {
+					room *= 2;
+				}
+				uint32_t* more = realloc(X.madeWords, (size_t) room * 2 * sizeof *X.madeWords);
+				if (!more) {
+					X.lines--;
+					continue;
+				}
+				X.madeWords = more;
+				X.madeRoom = room;
+			}
+			memcpy(X.madeWords + (size_t) X.madeCount * 2, made + (size_t) l->made * 2, (size_t) n * 2 * sizeof *made);
+			v[3] = X.madeCount;
+			v[4] |= 0x80000000u;
+			X.madeCount += n;
+		}
+		v[5] = (uint32_t) c;
+		v[6] = X.pixelCount;
+		v[7] = n;
+		X.pixelCount += n;
+	}
+}
+
+// The batch's lines stepped into the list of pixels, then drawn. A batch that doesn't read the frame buffer
+// has the last word at each pixel written (vdp1resolve). Otherwise the pixels are drawn as points in order,
+// a draw for each run of commands that do or don't read the frame buffer; where the GPU can't read the pixel
+// it draws over, each command that reads it reads a copy made just before it, which differs only where it
+// draws a pixel twice.
+static void flushLines(void)
+{
+	if (!X.lines) {
+		return;
+	}
+	const int lines = X.lines, commands = X.commands;
+	X.lines = X.commands = 0;
+	const uint32_t pixels = X.pixelCount, made = X.madeCount;
+	X.pixelCount = X.madeCount = 0;
+	X.first[commands] = pixels;
+	if (!pixels) {
+		return;
+	}
+	atlasUpload();
+	passOff();
+	if (pixels > X.pixelRoom) {
+		if (X.pixels) {
+			gfxDestroyBuffer(D, X.pixels);
+		}
+		uint32_t room = X.pixelRoom ? X.pixelRoom : 65536;
+		while (room < pixels) {
+			room *= 2;
+		}
+		X.pixels = gfxCreateBuffer(D, &(struct GfxBufferInfo) { (size_t) room * 8, GFX_BUFFER_STORAGE | GFX_BUFFER_VERTEX, GFX_MEMORY_GPU });
+		X.pixelRoom = X.pixels ? room : 0;
+		if (!X.pixels) {
+			return;
+		}
+	}
+	GfxRef lineRef, commandRef;
+	void* lineTo = gfxStream(D, (size_t) lines * 32, 256, &lineRef);
+	void* commandTo = gfxStream(D, (size_t) commands * 32, 256, &commandRef);
+	if (!lineTo || !commandTo) {
+		return;
+	}
+	memcpy(lineTo, X.lineWords, (size_t) lines * 32);
+	memcpy(commandTo, X.commandWords, (size_t) commands * 32);
+	// A batch's tag: 12 bits, going round to 1 with the winners cleared.
+	const bool resolve = X.resolve && !X.batchReads;
+	uint32_t tag = 0;
+	if (resolve) {
+		X.tag = (X.tag + 1) & 0xFFF;
+		if (!X.tag) {
+			void* zeros = calloc((size_t) FB_W * FB_H, sizeof(uint32_t));
+			if (zeros) {
+				gfxUpdateBuffer(D, X.winners, 0, zeros, (size_t) FB_W * FB_H * sizeof(uint32_t));
+				free(zeros);
+			}
+			X.tag = 1;
+		}
+		tag = X.tag << 20;
+	}
+	// (The lines vdp1.c made go into their places first, for the compute pass to count.)
+	for (int l = 0; made && l < lines; l++) {
+		const uint32_t* v = X.lineWords + (size_t) l * 8;
+		if (v[4] & 0x80000000u) {
+			gfxUpdateBuffer(D, X.pixels, (size_t) v[6] * 8, X.madeWords + (size_t) v[3] * 2, (size_t) v[7] * 8);
+		}
+	}
+	gfxUse(D, X.stepper, &(struct GfxState) { 0 });
+	gfxBindBuffer(D, 0, lineRef, (size_t) lines * 32);
+	gfxBindBuffer(D, 1, commandRef, (size_t) commands * 32);
+	gfxBindBuffer(D, 2, (GfxRef) { X.pixels, 0 }, (size_t) pixels * 8);
+	gfxBindTexture(D, 3, G.atlasTex, (struct GfxSampler) { 0 });
+	gfxBindBuffer(D, 4, (GfxRef) { X.winners, 0 }, (size_t) FB_W * FB_H * sizeof(uint32_t));
+	const uint32_t constants[2] = { (uint32_t) lines, tag };
+	gfxConstants(D, constants, sizeof constants);
+	gfxDispatch(D, ((uint32_t) lines + 63) / 64, 1, 1);
+
+	const int which = X.which;
+	if (resolve) {
+		passOn(which);
+		gfxUse(D, X.resolve, &(struct GfxState) { 0 });
+		gfxBindBuffer(D, 0, (GfxRef) { X.pixels, 0 }, (size_t) pixels * 8);
+		gfxBindBuffer(D, 1, (GfxRef) { X.winners, 0 }, (size_t) FB_W * FB_H * sizeof(uint32_t));
+		gfxConstants(D, &tag, sizeof tag);
+		gfxDraw(D, 3, 0);
+	}
+	for (int c = 0; !resolve && c < commands;) {
+		const bool reads = X.reads[c];
+		int e = c + 1;
+		while (e < commands && X.reads[e] == reads && (!reads || X.fetching)) {
+			e++;
+		}
+		if (X.first[e] > X.first[c]) {
+			if (reads && !X.fetching) {
+				passOff();
+				gfxCopyTexture(D, G.back, 0, 0, G.fb[which], 0, 0, FB_W, FB_H);
+			}
+			passOn(which);
+			struct GfxState state = pointsState;
+			state.specs[0] = reads;
+			gfxUse(D, reads && X.fetching ? X.fetching : X.points, &state);
+			if (!(reads && X.fetching)) {
+				gfxBindTexture(D, 0, G.back, (struct GfxSampler) { 0 });
+			}
+			gfxBindVertices(D, (GfxRef) { X.pixels, (size_t) X.first[c] * 8 });
+			gfxDraw(D, (int) (X.first[e] - X.first[c]), 0);
+		}
+		c = e;
 	}
 }
 

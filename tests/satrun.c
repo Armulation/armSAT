@@ -415,7 +415,9 @@ int main(int argc, char** argv)
 		if (!gpuDevice || !vdp1GlInit(gpuDevice, atoi(getenv("SATRUN_GPU")), error, sizeof(error))) {
 			fprintf(stderr, "no GPU drawing: %s\n", error);
 		} else {
-			fprintf(stderr, "GPU: %s\n", gfxCaps(gpuDevice)->renderer);
+			// SATRUN_SMOOTH=1: at 1x too, the quads of the path for higher scales instead of the VDP1's own lines.
+			vdp1GlSetExact(!(getenv("SATRUN_SMOOTH") && atoi(getenv("SATRUN_SMOOTH"))));
+			fprintf(stderr, "GPU: %s%s\n", gfxCaps(gpuDevice)->renderer, vdp1GlExact() ? ", the VDP1's lines" : "");
 			VDP1_GpuSync();
 			// The picture at the GPU's scale.
 			f.scale = vdp1GlScale();

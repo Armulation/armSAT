@@ -1,0 +1,350 @@
+#version 450
+// DrawLine() of vdp1.c, an invocation for each line of a batch (vdp1_gl.c's vdp1GlDrawLines): the line set
+// up as SetupDrawLine() sets it up after its pre-clip (which vdp1.c does), then stepped pixel by pixel. From
+// its first pixel inside the clip, each it plots goes into the list in the order it plots them, for
+// vdp1points to draw in that order. A pixel that isn't drawn (transparent, clipped or meshed), and any left
+// after the line stops early, leaves its place empty. The texels come from the sprite atlas as vdp1.c's
+// GpuSprite() leaves them.
+layout(local_size_x = 64) in;
+
+// A line, two uvec4s: its ends (x | y << 16, 13 bits each), their gouraud words (g0 | g1 << 16), a sprite's
+// texel columns at its ends (t0 | t1 << 16); its texture row (the top bit set: one vdp1.c made), its
+// command, its first place in the list and how many places it has.
+layout(set = 0, binding = 0) readonly buffer Lines {
+	uvec4 lines[];
+};
+// A command, two uvec4s: CMDPMOD | its color << 16, its texture's place in the atlas (x | y << 16), the
+// system clip's far corner (x | y << 16), flags (1 a polygon's or sprite's lines, with their diagonal
+// pixels, 2 textured, 4 FBCR's EOS); the user clip's corners (x | y << 16).
+layout(set = 0, binding = 1) readonly buffer Commands {
+	uvec4 commands[];
+};
+// A pixel, two words: x | y << 9 | its color calculation << 24 (1 half the foreground, 2 half the
+// background, 4 MSB on, 8 gouraud; all ones: none drawn), and its word after gouraud (and halved, where
+// it's halved without reading the frame buffer).
+layout(set = 0, binding = 2) buffer Pixels {
+	uvec2 pixels[];
+};
+// The texels: the word, 0x20000 transparent, 0x40000 an end code.
+layout(set = 0, binding = 3) uniform usampler2D atlas;
+// For a batch of commands that don't read the frame buffer (tag not 0): each pixel of the frame buffer's
+// 512 x 256, the tag and the place in the list of the last word drawn there (atomicMax: the later place
+// wins), for vdp1resolve. Only the drawn pixels' words go into the list then.
+layout(set = 0, binding = 4) buffer Winners {
+	uint winners[];
+};
+layout(push_constant) uniform Batch {
+	uint lines;
+	uint tag;  // 0, or the batch's tag moved up 20 bits
+} batch;
+
+const uint XY_MASK = 0x07FF07FFu;
+const uint NOTHING = 0xFFFFFFFFu;
+
+int sx13(uint v) {
+	return int(v << 19) >> 19;
+}
+
+// ---- Gouraud shading: GouraudSetup(), GouraudStep() and GouraudApply()
+
+uint g, gIntInc;
+int gInc[3], gError[3], gErrorInc[3], gErrorAdj[3];
+
+void gouraudSetup(uint length, uint start, uint end) {
+	g = start & 0x7FFFu;
+	gIntInc = 0u;
+	for (int c = 0; c < 3; c++) {
+		int dg = int((end >> (c * 5)) & 0x1Fu) - int((start >> (c * 5)) & 0x1Fu);
+		uint absDg = uint(abs(dg));
+		gInc[c] = int(uint(dg >= 0 ? 1 : -1) << uint(c * 5));
+		if (length <= absDg) {
+			gErrorInc[c] = int((absDg + 1u) * 2u);
+			gErrorAdj[c] = int(length * 2u);
+			gError[c] = int(absDg + 1u - (length * 2u + (dg < 0 ? 1u : 0u)));
+			while (gError[c] >= 0) {
+				g += uint(gInc[c]);
+				gError[c] -= gErrorAdj[c];
+			}
+			while (gErrorInc[c] >= gErrorAdj[c]) {
+				gIntInc += uint(gInc[c]);
+				gErrorInc[c] -= gErrorAdj[c];
+			}
+		} else {
+			gErrorInc[c] = int(absDg * 2u);
+			gErrorAdj[c] = int((length - 1u) * 2u);
+			gError[c] = int(length - (length * 2u - (dg < 0 ? 1u : 0u)));
+			if (gError[c] >= 0) {
+				g += uint(gInc[c]);
+				gError[c] -= gErrorAdj[c];
+			}
+			if (gErrorInc[c] >= gErrorAdj[c]) {
+				gIntInc += uint(gInc[c]);
+				gErrorInc[c] -= gErrorAdj[c];
+			}
+		}
+		gError[c] = ~gError[c];
+	}
+}
+
+void gouraudStep() {
+	g += gIntInc;
+	for (int c = 0; c < 3; c++) {
+		gError[c] -= gErrorInc[c];
+		uint mask = uint(gError[c] >> 31);
+		g += uint(gInc[c]) & mask;
+		gError[c] += gErrorAdj[c] & int(mask);
+	}
+}
+
+// (gouraud_lut)
+uint shade(uint i) {
+	return uint(clamp(int(i) - 16, 0, 31));
+}
+
+uint gouraudApply(uint pix) {
+	return (pix & 0x8000u) | shade((pix & 0x1Fu) + (g & 0x1Fu)) | (shade(((pix & 0x3E0u) + (g & 0x3E0u)) >> 5) << 5) |
+	       (shade(((pix & 0x7C00u) + (g & 0x7C00u)) >> 10) << 10);
+}
+
+// ---- The texture: VileTexSetup() and its stepping, and the texels as TexFetch() gives them
+
+int tT, tInc, tError, tErrorInc, tErrorAdj;
+ivec2 texOrigin;
+int texRow, endCodes;
+
+void texSetup(uint length, int start, int end, int sf, int fudge) {
+	int dt = end - start;
+	uint absDt = uint(abs(dt));
+	tT = (start * sf) | fudge;
+	tInc = dt >= 0 ? sf : -sf;
+	if (length <= absDt) {
+		tErrorInc = int((absDt + 1u) * 2u);
+		tErrorAdj = int(length * 2u);
+		tError = int(absDt + 1u - (length * 2u + (dt < 0 ? 1u : 0u)));
+	} else {
+		tErrorInc = int(absDt * 2u);
+		tErrorAdj = int((length - 1u) * 2u);
+		tError = int(length - (length * 2u - (dt < 0 ? 1u : 0u)));
+	}
+}
+
+// The texel's word, with the top bit set where it's transparent; an end code counted.
+uint fetch(int x) {
+	uint t = texelFetch(atlas, texOrigin + ivec2(x, texRow), 0).r;
+	if ((t & 0x40000u) != 0u) {
+		endCodes--;
+	}
+	return (t & 0xFFFFu) | ((t & 0x20000u) != 0u ? 0x80000000u : 0u);
+}
+
+// ---- Pixels: PBODY() and what PlotPixel() decides before it reads the frame buffer
+
+uint clipo, uclipo0, uclipo1, modes, at, end, pix;
+bool userClipEn, userClipMode, meshEn, gouraudEn, drawnAc, transparent;
+
+// False when the line stops here: it has left the clip after drawing inside it.
+bool plot(uint pxy) {
+	bool clipped;
+	if (userClipEn && !userClipMode) {
+		clipped = (((uclipo1 - pxy) | (pxy - uclipo0)) & 0x80008000u) != 0u;
+	} else {
+		clipped = ((clipo - pxy) & 0x80008000u) != 0u;
+	}
+	if (clipped && !drawnAc) {
+		return false;
+	}
+	drawnAc = drawnAc && clipped;
+	// (The pixels before the first inside the clip aren't drawn, and get no place: vdp1.c counts a line's
+	// places from that one.)
+	if (drawnAc) {
+		return true;
+	}
+	if (userClipEn) {
+		if (!userClipMode) {
+			clipped = clipped || ((clipo - pxy) & 0x80008000u) != 0u;
+		} else {
+			clipped = clipped || (((uclipo1 - pxy) | (pxy - uclipo0)) & 0x80008000u) == 0u;
+		}
+	}
+	uint x = pxy & 0xFFFFu, y = pxy >> 16;
+	bool none = transparent || clipped || (meshEn && ((x ^ y) & 1u) != 0u);
+	if (at < end) {
+		if (!none) {
+			uint word = gouraudEn ? gouraudApply(pix) : pix;
+			// (Half-luminance: the foreground halved, with no background read.)
+			if ((modes & 7u) == 1u) {
+				word = ((word & 0x7BDEu) >> 1) | (word & 0x8000u);
+			}
+			if (batch.tag != 0u) {
+				pixels[at].y = word;
+				atomicMax(winners[(y & 0xFFu) * 512u + (x & 0x1FFu)], batch.tag | at);
+			} else {
+				pixels[at] = uvec2((x & 0x1FFu) | ((y & 0xFFu) << 9) | (modes << 24), word);
+			}
+		} else if (batch.tag == 0u) {
+			pixels[at] = uvec2(NOTHING, 0u);
+		}
+		at++;
+	}
+	return true;
+}
+
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= batch.lines) {
+		return;
+	}
+	uvec4 l0 = lines[i * 2u], l1 = lines[i * 2u + 1u];
+	// (A line whose pixels vdp1.c made itself has them in its places already, only the drawn ones; for the
+	// winners, each is counted here.)
+	if ((l1.x & 0x80000000u) != 0u) {
+		for (uint k = l1.z; batch.tag != 0u && k < l1.z + l1.w; k++) {
+			uint p = pixels[k].x;
+			atomicMax(winners[((p >> 9) & 0xFFu) * 512u + (p & 0x1FFu)], batch.tag | k);
+		}
+		return;
+	}
+	uvec4 c0 = commands[l1.y * 2u], c1 = commands[l1.y * 2u + 1u];
+	at = l1.z;
+	end = l1.z + l1.w;
+
+	// The modes as vdp1_tables.inc hands them to DrawLine(): CMDPMOD's bits 6-10, and the color calculation
+	// (8: MSB on).
+	uint mode = c0.x & 0xFFFFu;
+	bool aa = (c0.w & 1u) != 0u, textured = (c0.w & 2u) != 0u;
+	uint b = (mode >> 6) & 0x1Fu, cc = (mode & 0x8000u) != 0u ? 8u : mode & 7u;
+	userClipEn = (b & 0x10u) != 0u;
+	userClipMode = userClipEn && (b & 8u) != 0u;
+	meshEn = (b & 4u) != 0u;
+	bool ecd = textured && (b & 2u) != 0u;
+	// (Untextured, SPD is SPDOpaque(), and vdp1.c sends only the opaque ones.)
+	bool spd = !textured || (b & 1u) != 0u;
+	gouraudEn = (cc & 4u) != 0u;
+	modes = ((cc & 2u) != 0u ? 1u : 0u) | ((cc & 1u) != 0u ? 2u : 0u) | (cc == 8u ? 4u : 0u) | (gouraudEn ? 8u : 0u);
+	clipo = c0.z;
+	uclipo0 = c1.x;
+	uclipo1 = c1.y;
+
+	// SetupDrawLine(), from its pre-clip on.
+	uint p0x = l0.x & 0x1FFFu, p0y = l0.x >> 16, p1x = l0.y & 0x1FFFu, p1y = l0.y >> 16;
+	int dx = sx13(p1x - p0x), dy = sx13(p1y - p0y);
+	int adx = abs(dx), ady = abs(dy), most = max(adx, ady);
+	int xInc = dx >= 0 ? 1 : -1, yInc = dy >= 0 ? 1 : -1;
+	uint xStep = uint(xInc) & 0x7FFu, yStep = (uint(yInc) & 0x7FFu) << 16;
+	uint xy = (p0x & 0x7FFu) + ((p0y & 0x7FFu) << 16);
+	uint term = (p1x & 0x7FFu) + ((p1y & 0x7FFu) << 16);
+	drawnAc = true;
+	pix = c0.x >> 16;
+	transparent = !spd;
+	if (gouraudEn) {
+		gouraudSetup(uint(most + 1), l0.z & 0xFFFFu, l0.z >> 16);
+	}
+	uint texel = 0u;
+	if (textured) {
+		texOrigin = ivec2(c0.y & 0xFFFFu, c0.y >> 16);
+		texRow = int(l1.x);
+		int t0 = int(l0.w & 0xFFFFu), t1 = int(l0.w >> 16);
+		endCodes = 2;
+		// (High-speed shrink: every other texel, the even or odd ones by EOS, and no end codes.)
+		if (most < abs(t1 - t0) && (mode & 0x1000u) != 0u) {
+			endCodes = 0x7FFFFFFF;
+			texSetup(uint(most + 1), t0 >> 1, t1 >> 1, 2, (c0.w & 4u) != 0u ? 1 : 0);
+		} else {
+			texSetup(uint(most + 1), t0, t1, 1, 0);
+		}
+		texel = fetch(tT);
+	}
+	int aaX, aaY;
+	if (ady > adx) {
+		if (yInc < 0) {
+			aaX = xInc >> 31;
+			aaY = -(xInc >> 31);
+		} else {
+			aaX = -(~xInc >> 31);
+			aaY = ~xInc >> 31;
+		}
+	} else {
+		if (xInc < 0) {
+			aaX = -(~yInc >> 31);
+			aaY = -(~yInc >> 31);
+		} else {
+			aaX = yInc >> 31;
+			aaY = yInc >> 31;
+		}
+	}
+	uint aaStep = (uint(aaX) & 0x7FFu) + ((uint(aaY) & 0x7FFu) << 16);
+	uint error, errorInc, errorAdj, step0, step1;
+	int errorCmp = 0;
+	if (ady > adx) {
+		errorInc = uint(2 * adx);
+		errorAdj = uint(-(2 * ady));
+		error = uint((ady - 2 * ady) - 1);
+		if (dy < 0 && !aa) {
+			errorCmp--;
+		}
+		error -= errorInc;
+		xy = (xy + (0x8000000u - yStep)) & XY_MASK;
+		step0 = yStep;
+		step1 = xStep;
+	} else {
+		errorInc = uint(2 * ady);
+		errorAdj = uint(-(2 * adx));
+		error = uint((adx - 2 * adx) - 1);
+		if (dx < 0 && !aa) {
+			errorCmp--;
+		}
+		error -= errorInc;
+		xy = (xy + (0x800u - xStep)) & XY_MASK;
+		step0 = xStep;
+		step1 = yStep;
+	}
+	if (aa) {
+		error++;
+		errorCmp++;
+	}
+	errorInc <<= 19;
+	errorAdj <<= 19;
+	error <<= 19;
+	int errorAt = int(uint(errorCmp) << 19);
+
+	// DrawLine().
+	bool stopped = false;
+	do {
+		if (textured) {
+			while (tError >= 0) {
+				tT += tInc;
+				tError -= tErrorAdj;
+				texel = fetch(tT);
+				if (!ecd && endCodes <= 0) {
+					stopped = true;
+					break;
+				}
+			}
+			if (stopped) {
+				break;
+			}
+			tError += tErrorInc;
+			transparent = (spd && ecd) ? false : (texel >> 31) != 0u;
+			pix = texel & 0xFFFFu;
+		}
+		xy = (xy + step0) & XY_MASK;
+		error += errorInc;
+		if (int(error) >= errorAt) {
+			error += errorAdj;
+			if (aa && !plot((xy + aaStep) & XY_MASK)) {
+				break;
+			}
+			xy = (xy + step1) & XY_MASK;
+		}
+		if (!plot(xy)) {
+			break;
+		}
+		if (gouraudEn) {
+			gouraudStep();
+		}
+	} while (xy != term && at < end);
+	while (batch.tag == 0u && at < end) {
+		pixels[at] = uvec2(NOTHING, 0u);
+		at++;
+	}
+}

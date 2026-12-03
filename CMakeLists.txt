@@ -65,7 +65,9 @@ enable_language(CXX)
 include(armulators/cmake/gfx.cmake)
 armulators_gfx()
 armulators_spirv(armsat src/shaders/vdp1.vert src/shaders/vdp1.frag src/shaders/show.vert src/shaders/show.frag src/shaders/compose.vert
-	src/shaders/compose.frag)
+	src/shaders/compose.frag src/shaders/vdp1lines.comp src/shaders/vdp1points.vert src/shaders/vdp1points.frag src/shaders/vdp1resolve.frag)
+# vdp1points.frag a second time as fetch_vdp1points.frag.h, reading the pixel it draws over (framebuffer fetch)
+armulators_spirv(armsat src/shaders/vdp1points.frag DEFINES FETCH PREFIX fetch_)
 target_link_libraries(armsat PUBLIC armulators-gfx)
 set(ARMSAT_LINKER_LANGUAGE CXX)
 

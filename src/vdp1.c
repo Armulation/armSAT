@@ -800,6 +800,8 @@ static INLINE bool SPDOpaque(const uint16_t mode)
 
 // ---- The GPU's copy of the drawing (vdp1_gl.c), for the frame buffer modes it has
 
+static INLINE int32_t QuadDMax(const struct line_vertex* p);
+
 // When each 4 KiB of VRAM was last written (a count of the writes), for the textures the GPU keeps.
 static uint32_t VramWritten[128], VramWrites;
 
@@ -854,7 +856,248 @@ static void GpuQuad(struct Vdp1GlQuad* q, const uint16_t mode)
 	q->userClip[1] = UserClipY0 & 0x3FF;
 	q->userClip[2] = UserClipX1 & 0x3FF;
 	q->userClip[3] = UserClipY1 & 0x3FF;
+	q->eos = FBCR & FBCR_EOS;
 	vdp1GlDraw(FBDrawWhich, q);
+}
+
+// ---- At 1x: the command's own lines for the GPU to draw (vdp1GlDrawLines)
+
+// (A command has at most 4096 lines between its edges.)
+static struct Vdp1GlLine GpuLineList[0x1000];
+// The pixels of the lines made here (GpuLineMake()), for the command being sent.
+static uint32_t* GpuMade;
+static uint32_t GpuMadeCount, GpuMadeRoom;
+
+static void GpuDrawLines(struct Vdp1GlQuad* q, const uint16_t mode, const int count)
+{
+	q->mode = mode;
+	q->sysClipX = SysClipX & 0x3FF;
+	q->sysClipY = SysClipY & 0x3FF;
+	q->userClip[0] = UserClipX0 & 0x3FF;
+	q->userClip[1] = UserClipY0 & 0x3FF;
+	q->userClip[2] = UserClipX1 & 0x3FF;
+	q->userClip[3] = UserClipY1 & 0x3FF;
+	q->eos = FBCR & FBCR_EOS;
+	vdp1GlDrawLines(FBDrawWhich, q, GpuLineList, count, GpuMade);
+}
+
+// PBODY()'s stop: true when the line stops at this pixel, having been inside the clip before. Counts the
+// pixel once it has been inside.
+static INLINE bool GpuLinePixel(const uint32_t pxy, const bool userClipIn, bool* const drawn_ac, uint32_t* const n)
+{
+	bool clipped;
+	if (userClipIn) {
+		const uint32_t uclipo0 = ((UserClipY0 & 0x3FF) << 16) | (UserClipX0 & 0x3FF);
+		const uint32_t uclipo1 = ((UserClipY1 & 0x3FF) << 16) | (UserClipX1 & 0x3FF);
+		clipped = ((uclipo1 - pxy) | (pxy - uclipo0)) & 0x80008000;
+	} else {
+		clipped = ((((SysClipY & 0x3FF) << 16) | (SysClipX & 0x3FF)) - pxy) & 0x80008000;
+	}
+	if (clipped && !*drawn_ac) {
+		return true;
+	}
+	*drawn_ac &= clipped;
+	*n += !*drawn_ac;
+	return false;
+}
+
+// A line that doesn't end within this many steps keeps the VDP1 on it for two frames or more, so it draws
+// nothing more until the drawing starts again (or the swap ends it).
+enum { GPU_LINE_STEPS_MOST = 1 << 20 };
+static bool GpuStuck;
+
+// The pixels the line can draw, from its first one inside the clip until it stops. Its error terms are 13
+// bits, so a line whose longer side is 1366 or more can step past its end, going round until it comes on
+// it by chance: that one is stepped here as DrawLine() steps it (its end codes can only stop it sooner),
+// and *past tells whether it went past its end. UINT32_MAX for one that doesn't end.
+static uint32_t GpuLinePixels(const struct line_vertex* a, const struct line_vertex* b, const bool AA, const uint16_t mode, bool* past)
+{
+	struct line_inner_data lid;
+	const int32_t most = LineSteps(&lid, a, b, AA);
+	*past = false;
+	if (most < 1366) {
+		return (uint32_t) (most + 1 + (AA ? MIN(abs(sign_x_to_s32(13, b->x - a->x)), abs(sign_x_to_s32(13, b->y - a->y))) : 0));
+	}
+	const bool userClipIn = (mode & 0x600) == 0x400;
+	bool drawn_ac = true;
+	uint32_t n = 0;
+	for (uint32_t step = 0; step < GPU_LINE_STEPS_MOST; step++) {
+		*past = step > (uint32_t) most;
+		lid.xy = (lid.xy + lid.xy_inc[0]) & 0x07FF07FF;
+		lid.error += lid.error_inc;
+		if ((int32_t) lid.error >= lid.error_cmp) {
+			lid.error += lid.error_adj;
+			if (AA && GpuLinePixel((lid.xy + lid.aa_xy_inc) & 0x07FF07FF, userClipIn, &drawn_ac, &n)) {
+				return n;
+			}
+			lid.xy = (lid.xy + lid.xy_inc[1]) & 0x07FF07FF;
+		}
+		if (GpuLinePixel(lid.xy, userClipIn, &drawn_ac, &n) || lid.xy == lid.term_xy) {
+			return n;
+		}
+	}
+	return UINT32_MAX;
+}
+
+// A sprite's line that runs past its end walks its texture past the sprite's edge, into whatever follows
+// it in VRAM, which the GPU's copy of the texture hasn't got. Its pixels are made here instead, as
+// DrawLine() makes them up to the frame buffer: pairs of words in GpuMade, as vdp1lines.comp writes them.
+static struct {
+	bool on;  // a sprite's lines are being made
+	uint32_t base, stride;  // its texture: where its first row is, and how far apart its rows are
+} GpuSpriteLines;
+
+static bool GpuMakePixel(const uint32_t pxy, const uint16_t mode, bool* drawn_ac, const bool transparent, const uint16_t pix, const struct Gouraud* g)
+{
+	const bool UserClipEn = mode & 0x400, UserClipMode = mode & 0x200, MeshEn = mode & 0x100;
+	const uint32_t clipo = ((SysClipY & 0x3FF) << 16) | (SysClipX & 0x3FF);
+	const uint32_t uclipo0 = ((UserClipY0 & 0x3FF) << 16) | (UserClipX0 & 0x3FF);
+	const uint32_t uclipo1 = ((UserClipY1 & 0x3FF) << 16) | (UserClipX1 & 0x3FF);
+	bool clipped;
+	if (UserClipEn && !UserClipMode) {
+		clipped = ((uclipo1 - pxy) | (pxy - uclipo0)) & 0x80008000;
+	} else {
+		clipped = (clipo - pxy) & 0x80008000;
+	}
+	if (clipped && !*drawn_ac) {
+		return true;
+	}
+	*drawn_ac &= clipped;
+	if (UserClipEn) {
+		if (!UserClipMode) {
+			clipped |= (bool) ((clipo - pxy) & 0x80008000);
+		} else {
+			clipped |= !(((uclipo1 - pxy) | (pxy - uclipo0)) & 0x80008000);
+		}
+	}
+	const uint32_t px = pxy & 0xFFFF, py = pxy >> 16;
+	if (!transparent && !clipped && !(MeshEn && ((px ^ py) & 1))) {
+		if (GpuMadeCount == GpuMadeRoom) {
+			const uint32_t room = GpuMadeRoom ? GpuMadeRoom * 2 : 4096;
+			uint32_t* more = realloc(GpuMade, (size_t) room * 2 * sizeof *GpuMade);
+			if (!more) {
+				return true;
+			}
+			GpuMade = more;
+			GpuMadeRoom = room;
+		}
+		const unsigned cc = (mode & 0x8000) ? 8 : (mode & 7);
+		const uint32_t modes = ((cc & 2) ? 1 : 0) | ((cc & 1) ? 2 : 0) | (cc == 8 ? 4 : 0) | ((cc & 4) ? 8 : 0);
+		GpuMade[GpuMadeCount * 2] = (px & 0x1FF) | ((py & 0xFF) << 9) | (modes << 24);
+		uint16_t word = (cc & 4) ? GouraudApply(g, pix) : pix;
+		// (Half-luminance: the foreground halved, with no background read.)
+		if ((modes & 7) == 1) {
+			word = ((word & 0x7BDE) >> 1) | (word & 0x8000);
+		}
+		GpuMade[GpuMadeCount * 2 + 1] = word;
+		GpuMadeCount++;
+	}
+	return false;
+}
+
+static void GpuLineMake(const struct line_vertex* a, const struct line_vertex* b, const uint32_t row, const uint16_t mode)
+{
+	const bool ECD = mode & 0x80, SPD = mode & 0x40, GouraudEn = (mode & 0x8004) == 0x4;
+	struct line_inner_data lid;
+	const int32_t most = LineSteps(&lid, a, b, true);
+	if (GouraudEn) {
+		GouraudSetup(&lid.g, most + 1, a->g, b->g);
+	}
+	LineData.tex_base = GpuSpriteLines.base + row * GpuSpriteLines.stride;
+	LineData.ec_count = 2;
+	if (most < abs(b->t - a->t) && (mode & 0x1000)) {
+		LineData.ec_count = 0x7FFFFFFF;
+		VileTexSetup(&lid.t, most + 1, a->t >> 1, b->t >> 1, 2, (bool) (FBCR & FBCR_EOS));
+	} else {
+		VileTexSetup(&lid.t, most + 1, a->t, b->t, 1, 0);
+	}
+	lid.texel = LineData.tffn(lid.t.t);
+	for (uint32_t step = 0; step < GPU_LINE_STEPS_MOST; step++) {
+		while (VileTexIncPending(&lid.t)) {
+			lid.texel = LineData.tffn(VileTexDoPendingInc(&lid.t));
+			if (!ECD && LineData.ec_count <= 0) {
+				return;
+			}
+		}
+		VileTexAddError(&lid.t);
+		const bool transparent = (SPD && ECD) ? false : (lid.texel >> 31);
+		const uint16_t pix = lid.texel;
+		lid.xy = (lid.xy + lid.xy_inc[0]) & 0x07FF07FF;
+		lid.error += lid.error_inc;
+		if ((int32_t) lid.error >= lid.error_cmp) {
+			lid.error += lid.error_adj;
+			if (GpuMakePixel((lid.xy + lid.aa_xy_inc) & 0x07FF07FF, mode, &lid.drawn_ac, transparent, pix, &lid.g)) {
+				return;
+			}
+			lid.xy = (lid.xy + lid.xy_inc[1]) & 0x07FF07FF;
+		}
+		if (GpuMakePixel(lid.xy, mode, &lid.drawn_ac, transparent, pix, &lid.g)) {
+			return;
+		}
+		if (GouraudEn) {
+			GouraudStep(&lid.g);
+		}
+		if (lid.xy == lid.term_xy) {
+			return;
+		}
+	}
+}
+
+// Into GpuLineList at n, unless it draws nothing. Returns where the next goes.
+static int GpuLineOut(int n, const struct line_vertex* a, const struct line_vertex* b, const uint32_t row, const bool AA, const uint16_t mode)
+{
+	bool past;
+	uint32_t pixels = GpuLinePixels(a, b, AA, mode, &past);
+	if (pixels == UINT32_MAX) {
+		GpuStuck = true;
+		return n;
+	}
+	if (!pixels) {
+		return n;
+	}
+	int32_t made = -1;
+	if (past && GpuSpriteLines.on) {
+		made = (int32_t) GpuMadeCount;
+		GpuLineMake(a, b, row, mode);
+		pixels = GpuMadeCount - (uint32_t) made;
+		if (!pixels) {
+			return n;
+		}
+	}
+	GpuLineList[n] = (struct Vdp1GlLine) { (uint16_t) a->x, (uint16_t) a->y, (uint16_t) b->x, (uint16_t) b->y, a->g, b->g,
+	                                        (uint16_t) a->t, (uint16_t) b->t, (uint16_t) row, pixels, made };
+	return n + 1;
+}
+
+// The lines PrimResumeBase() draws from one edge to the other, into GpuLineList: each as SetupDrawLine()
+// begins it, with a sprite's texture row (rows: its row stepper, stride words a row). A line the pre-clip
+// drops isn't drawn, except the last. Returns how many there are.
+static int GpuEdgeLines(const uint16_t mode, const struct line_vertex* p, const int32_t t0, const int32_t t1, const struct VileTex* rows,
+	const uint32_t stride)
+{
+	const bool gourauden = mode & 0x4;
+	const int32_t dmax = QuadDMax(p);
+	struct EdgeStepper e0, e1;
+	struct VileTex big_t;
+	if (rows) {
+		big_t = *rows;
+	}
+	EdgeSetup(&e0, gourauden, &p[0], &p[3], dmax);
+	EdgeSetup(&e1, gourauden, &p[1], &p[2], dmax);
+	GpuMadeCount = 0;
+	int n = 0;
+	for (int32_t iter = dmax; iter >= 0 && !GpuStuck; iter--) {
+		struct line_vertex a = { 0, 0, 0, t0 }, b = { 0, 0, 0, t1 };
+		EdgeGetVertex(&e0, gourauden, &a);
+		EdgeGetVertex(&e1, gourauden, &b);
+		const uint32_t row = rows ? (uint32_t) VileTexPreStep(&big_t) / (stride ? stride : 1) : 0;
+		if (!PreClipLine(&a, &b, mode) || !iter) {
+			n = GpuLineOut(n, &a, &b, row, true, mode);
+		}
+		EdgeStep(&e0, gourauden);
+		EdgeStep(&e1, gourauden);
+	}
+	return n;
 }
 
 static void GpuLines(const uint16_t* cmd_data)
@@ -878,6 +1121,33 @@ static void GpuLines(const uint16_t* cmd_data)
 		GpuCycles = total;
 	}
 	if (!SPDOpaque(mode)) {
+		return;
+	}
+	if (vdp1GlExact()) {
+		if (GpuStuck) {
+			return;
+		}
+		// (Each drawn, clipped or not, as RESUME_Line() does.)
+		int n = 0;
+		for (unsigned iter = 0; iter < num_lines && !GpuStuck; iter++) {
+			struct line_vertex a = { 0, 0, 0, 0 }, b = { 0, 0, 0, 0 };
+			a.x = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalX;
+			a.y = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + LocalY;
+			b.x = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalX;
+			b.y = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalY;
+			if (mode & 0x4) {
+				const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+				a.g = gtb[(iter + 0) & 0x3];
+				b.g = gtb[(iter + 1) & 0x3];
+			}
+			PreClipLine(&a, &b, mode);
+			n = GpuLineOut(n, &a, &b, 0, false, mode);
+		}
+		struct Vdp1GlQuad q;
+		memset(&q, 0, sizeof(q));
+		q.line = true;
+		q.color = cmd_data[0x3];
+		GpuDrawLines(&q, mode, n);
 		return;
 	}
 	for (unsigned iter = 0; iter < num_lines; iter++) {
@@ -907,6 +1177,12 @@ static void GpuPolygon(const uint16_t* cmd_data, const struct line_vertex* p)
 	struct Vdp1GlQuad q;
 	memset(&q, 0, sizeof(q));
 	q.color = cmd_data[0x3];
+	if (vdp1GlExact()) {
+		if (!GpuStuck) {
+			GpuDrawLines(&q, mode, GpuEdgeLines(mode, p, 0, 0, NULL, 0));
+		}
+		return;
+	}
 	for (unsigned i = 0; i < 4; i++) {
 		q.x[i] = p[i].x;
 		q.y[i] = p[i].y;
@@ -920,9 +1196,12 @@ static void GpuPolygon(const uint16_t* cmd_data, const struct line_vertex* p)
 static void GpuSprite(const uint16_t* cmd_data, const struct line_vertex* p, const uint32_t w, const uint32_t h, const uint32_t tex_base)
 {
 	const uint16_t mode = cmd_data[0x2];
-	if (!GpuDraws() || !w || !h) {
+	const bool exact = vdp1GlExact();
+	if (!GpuDraws() || ((!w || !h) && !exact)) {
 		return;
 	}
+	// (A size of 0 draws its lines with the texel in column 0 of row 0, as for 1.)
+	const uint32_t tw = w ? w : 1, th = h ? h : 1;
 	static uint32_t texels[504 * 256];
 	const unsigned dir = (cmd_data[0] >> 4) & 0x3;
 	const unsigned cm = (mode >> 3) & 0x7;
@@ -945,7 +1224,7 @@ static void GpuSprite(const uint16_t* cmd_data, const struct line_vertex* p, con
 	}
 	{
 		uint32_t last = cm >= 6 ? VramWritten[0] : 0;
-		const uint32_t first = tex_base & 0x3FFFF, end = first + stride * h;
+		const uint32_t first = tex_base & 0x3FFFF, end = first + MAX(stride * h, 1u);
 		for (uint32_t page = first >> 11; page <= ((end - 1) >> 11); page++) {
 			last = MAX(last, VramWritten[page & 0x7F]);
 		}
@@ -954,22 +1233,24 @@ static void GpuSprite(const uint16_t* cmd_data, const struct line_vertex* p, con
 #undef KEY
 	key |= 1;
 	const bool kept = vdp1GlTextureKept(key);
-	for (uint32_t r = 0; r < h && !kept; r++) {
+	for (uint32_t r = 0; r < th && !kept; r++) {
 		bool ended = false;
 		LineData.tex_base = tex_base + r * stride;
 		LineData.ec_count = 2;
-		for (uint32_t k = 0; k < w; k++) {
-			const uint32_t x = (dir & 1) ? (w - 1 - k) : k;
-			uint32_t t = 0x10000;
-			if (!ended) {
-				const uint32_t texel = tffn(x);
-				if (!ECD && LineData.ec_count <= 0) {
-					ended = true;
-				} else {
-					t = (texel & 0xFFFF) | (((SPD && ECD) ? false : (texel >> 31)) ? 0x10000 : 0);
-				}
+		for (uint32_t k = 0; k < tw; k++) {
+			const uint32_t x = (dir & 1) ? (tw - 1 - k) : k;
+			const int32_t count = LineData.ec_count;
+			const uint32_t texel = tffn(x);
+			// The word, then: 0x10000 transparent to a line from the side it starts on (to the smooth path),
+			// 0x20000 transparent itself, 0x40000 an end code (to the lines' path).
+			uint32_t t = (texel & 0xFFFF) | ((texel >> 31) ? 0x20000 : 0) | (LineData.ec_count != count ? 0x40000 : 0);
+			if (!ended && !ECD && LineData.ec_count <= 0) {
+				ended = true;
 			}
-			texels[r * w + x] = t;
+			if (ended || ((SPD && ECD) ? false : (texel >> 31))) {
+				t |= 0x10000;
+			}
+			texels[r * tw + x] = t;
 		}
 	}
 	struct Vdp1GlQuad q;
@@ -981,10 +1262,29 @@ static void GpuSprite(const uint16_t* cmd_data, const struct line_vertex* p, con
 	}
 	q.textureKey = key;
 	q.texels = kept ? NULL : texels;
-	q.w = w;
-	q.h = h;
+	q.w = tw;
+	q.h = th;
 	q.flipH = dir & 1;
 	q.flipV = dir & 2;
+	if (exact) {
+		// Its rows stepped down the lines as SpriteBase() sets PrimData.big_t up, its columns across them as it
+		// sets LineData.p[].t.
+		struct VileTex rows;
+		int32_t tv[2];
+		tv[(dir & 2) ? 1 : 0] = 0;
+		tv[(dir & 2) ? 0 : 1] = (int32_t) th - 1;
+		VileTexSetup(&rows, QuadDMax(p) + 1, tv[0], tv[1], stride, 0);
+		const int32_t t0 = (dir & 1) ? (int32_t) tw - 1 : 0, t1 = (dir & 1) ? 0 : (int32_t) tw - 1;
+		if (!GpuStuck) {
+			GpuSpriteLines.on = true;
+			GpuSpriteLines.base = tex_base;
+			GpuSpriteLines.stride = stride;
+			LineData.tffn = tffn;
+			GpuDrawLines(&q, mode, GpuEdgeLines(mode, p, t0, t1, &rows, stride));
+			GpuSpriteLines.on = false;
+		}
+		return;
+	}
 	GpuQuad(&q, mode);
 }
 
@@ -1752,6 +2052,7 @@ static void StartDrawing(void)
 	SS_DBG(SS_DBG_VDP1, "[VDP1] Started drawing to framebuffer %d.\n", FBDrawWhich);
 	V1Set(V1Allowed && !vdp1GlOn());
 	EDSR &= ~0x2;  // Drawing start clears CEF.
+	GpuStuck = false;
 	CurCommandAddr = 0;
 	RetCommandAddr = -1;
 	DrawingActive = true;
@@ -1800,6 +2101,7 @@ void VDP1_GpuSync(void)
 		vdp1GlUpload(1, FB[1]);
 		vdp1GlDisplay(!FBDrawWhich);
 		GpuErasePending = false;
+		GpuStuck = false;
 	}
 }
 

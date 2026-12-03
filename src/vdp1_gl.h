@@ -32,6 +32,21 @@ struct Vdp1GlQuad {
 	int w, h;
 	bool flipH, flipV;
 	int32_t sysClipX, sysClipY, userClip[4];
+	bool eos;  // FBCR's even/odd select, for high-speed shrink
+};
+
+// One of a command's lines as vdp1.c's SetupDrawLine() begins it, after its pre-clip: the ends (13 bits
+// each), their gouraud words, a sprite's texel columns at the ends and its texture row, and the most
+// pixels it can draw from its first one inside the clip until it stops. A line whose pixels vdp1.c made
+// itself has them at made in vdp1GlDrawLines' made (pairs of words as vdp1lines.comp writes them,
+// pixels of them), else made is -1.
+struct Vdp1GlLine {
+	uint16_t x0, y0, x1, y1;
+	uint16_t g0, g1;
+	uint16_t t0, t1;
+	uint16_t row;
+	uint32_t pixels;
+	int32_t made;
 };
 
 // On the device the host made (and with every call below on the thread it draws on). scale 1 to 8.
@@ -45,6 +60,12 @@ void vdp1GlUpload(int which, const uint16_t* fb);
 bool vdp1GlTextureKept(uint64_t key);
 // Into frame buffer `which`.
 void vdp1GlDraw(int which, const struct Vdp1GlQuad* q);
+// At 1x the GPU can draw a command's own lines, pixel for pixel as the VDP1 does, where it has compute
+// (vdp1lines.comp): then the commands come here instead, q for the command (its corners unused) and its
+// lines in the order the VDP1 draws them. vdp1GlSetExact(false) keeps the smooth path at 1x too.
+bool vdp1GlExact(void);
+void vdp1GlSetExact(bool on);
+void vdp1GlDrawLines(int which, const struct Vdp1GlQuad* q, const struct Vdp1GlLine* lines, int count, const uint32_t* made);
 void vdp1GlErase(int which, int x0, int y0, int x1, int y1, uint16_t word);
 void vdp1GlPoke(int which, int x, int y, uint16_t word);
 // Frame buffer `which` is the displayed one from now on.
