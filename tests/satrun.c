@@ -7,7 +7,7 @@
  * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
  * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATRUN_PARK=0 doesn't skip through the SH-2s' wait loops;
- * SATRUN_MODE=fast|balanced|exact picks the mode (sat.h, Exact by default); SATRUN_WAV=path saves the sound; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
+ * SATRUN_FROM=frame times (and profiles) only the frames after it; SATRUN_MODE=fast|balanced|exact picks the mode (sat.h, Exact by default); SATRUN_WAV=path saves the sound; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
@@ -120,6 +120,12 @@ static void profSample(int sig, siginfo_t* si, void* uc)
 		profPC[profN++] = ((ucontext_t*) uc)->uc_mcontext.gregs[REG_RIP];
 #endif
 	}
+}
+
+static void profStart(void)
+{
+	struct itimerval it = { { 0, 100 }, { 0, 100 } };
+	setitimer(ITIMER_PROF, &it, NULL);
 }
 
 // A crash: where, for debugging native code.
@@ -338,14 +344,16 @@ int main(int argc, char** argv)
 			VDP2REND_SetCompose(getenv("SATRUN_GPUMIX") && atoi(getenv("SATRUN_GPUMIX")));
 		}
 	}
+	const int timeFrom = getenv("SATRUN_FROM") ? atoi(getenv("SATRUN_FROM")) : 0;
 	if (getenv("SATRUN_PROF")) {
 		struct sigaction sa;
 		memset(&sa, 0, sizeof(sa));
 		sa.sa_sigaction = profSample;
 		sa.sa_flags = SA_SIGINFO | SA_RESTART;
 		sigaction(SIGPROF, &sa, NULL);
-		struct itimerval it = { { 0, 100 }, { 0, 100 } };
-		setitimer(ITIMER_PROF, &it, NULL);
+		if (!timeFrom) {
+			profStart();
+		}
 	}
 	if (getenv("SATRUN_PMU")) {
 		pmuStart();
@@ -365,6 +373,12 @@ int main(int argc, char** argv)
 		fwrite("RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xAC\0\0\x10\xB1\x02\0\x04\0\x10\0data\0\0\0\0", 1, 44, wav);
 	}
 	for (int i = 1; i <= frames; i++) {
+		if (i == timeFrom + 1 && timeFrom) {
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			if (getenv("SATRUN_PROF")) {
+				profStart();
+			}
+		}
 		if (i == stateAt + 1 && stateAt) {
 			struct StateMem count = { NULL, 0, 0, false };
 			satStateAction(&count, false);
@@ -490,6 +504,6 @@ int main(int argc, char** argv)
 	if (vdp1GlOn()) {
 		gpuCompare(getenv("SATRUN_GPUSHOT") ? getenv("SATRUN_GPUSHOT") : "gpu");
 	}
-	printf("%d frames in %.2f s (%.0f fps), pc %08x\n", frames, s, frames / s, CPU[0].PC);
+	printf("%d frames in %.2f s (%.0f fps), pc %08x\n", frames - timeFrom, s, (frames - timeFrom) / s, CPU[0].PC);
 	return 0;
 }
