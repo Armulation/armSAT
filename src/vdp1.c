@@ -633,78 +633,62 @@ static const TexFetchFn TexFetchTab[0x20] = {
 	TexFetch_0x18, TexFetch_0x19, TexFetch_0x1A, TexFetch_0x1B, TexFetch_0x1C, TexFetch_0x1D, TexFetch_0x1E, TexFetch_0x1F,
 };
 
-static bool SetupDrawLine(int32_t* const cycle_counter, const bool AA, const bool Textured, const uint16_t mode)
+// The line's ends as the VDP1 starts it: 13 bits each, and unless pre-clipping is off, a line wholly
+// outside the clip made a point at its start, and a level one that starts past the clip drawn from its
+// other end. True when it was clipped.
+static bool PreClipLine(struct line_vertex* p0, struct line_vertex* p1, const uint16_t mode)
 {
-	const bool HSS = (mode & 0x1000);
 	const bool PCD = (mode & 0x800);
 	const bool UserClipEn = (mode & 0x400);
 	const bool UserClipMode = (mode & 0x200);
-	const bool GouraudEn = (mode & 0x8004) == 0x4;
-	struct line_vertex p0 = LineData.p[0];
-	struct line_vertex p1 = LineData.p[1];
-	struct line_inner_data* const lid = &LineInnerData;
 	bool clipped = false;
 
-	p0.x &= 0x1FFF;
-	p0.y &= 0x1FFF;
-	p1.x &= 0x1FFF;
-	p1.y &= 0x1FFF;
+	p0->x &= 0x1FFF;
+	p0->y &= 0x1FFF;
+	p1->x &= 0x1FFF;
+	p1->y &= 0x1FFF;
 
 	if (!PCD) {
 		bool swapped = false;
-		*cycle_counter += 4;
 		if (UserClipEn && !UserClipMode) {
 			// System clipping is ignored for the pre-clip with UserClipEn 1 and UserClipMode 0.
-			clipped |= (bool) ((((UserClipX1 - p0.x) & (UserClipX1 - p1.x)) | ((p0.x - UserClipX0) & (p1.x - UserClipX0))) & 0x1000);
-			clipped |= (bool) ((((UserClipY1 - p0.y) & (UserClipY1 - p1.y)) | ((p0.y - UserClipY0) & (p1.y - UserClipY0))) & 0x1000);
-			swapped = (p0.y == p1.y) & ((p0.x < UserClipX0) | (p0.x > UserClipX1));
+			clipped |= (bool) ((((UserClipX1 - p0->x) & (UserClipX1 - p1->x)) | ((p0->x - UserClipX0) & (p1->x - UserClipX0))) & 0x1000);
+			clipped |= (bool) ((((UserClipY1 - p0->y) & (UserClipY1 - p1->y)) | ((p0->y - UserClipY0) & (p1->y - UserClipY0))) & 0x1000);
+			swapped = (p0->y == p1->y) & ((p0->x < UserClipX0) | (p0->x > UserClipX1));
 		} else {
-			clipped |= (bool) ((((SysClipX - p0.x) & (SysClipX - p1.x)) | (p0.x & p1.x)) & 0x1000);
-			clipped |= (bool) ((((SysClipY - p0.y) & (SysClipY - p1.y)) | (p0.y & p1.y)) & 0x1000);
-			swapped = (p0.y == p1.y) & (p0.x > SysClipX);
+			clipped |= (bool) ((((SysClipX - p0->x) & (SysClipX - p1->x)) | (p0->x & p1->x)) & 0x1000);
+			clipped |= (bool) ((((SysClipY - p0->y) & (SysClipY - p1->y)) | (p0->y & p1->y)) & 0x1000);
+			swapped = (p0->y == p1->y) & (p0->x > SysClipX);
 		}
 		// The VDP1 reduces a clipped line to a point, which can show in the frame buffer under
 		// some conditions of coordinate precision.
 		if (clipped) {
-			p1 = p0;
+			*p1 = *p0;
 		} else if (swapped) {
-			struct line_vertex tmp = p0;
-			p0 = p1;
-			p1 = tmp;
+			struct line_vertex tmp = *p0;
+			*p0 = *p1;
+			*p1 = tmp;
 		}
 	}
+	return clipped;
+}
 
-	*cycle_counter += 8;
-
-	const int32_t dx = sign_x_to_s32(13, p1.x - p0.x);
-	const int32_t dy = sign_x_to_s32(13, p1.y - p0.y);
+// A line's stepping from p0 to p1 (after its pre-clip): where it starts and ends, and its error terms.
+// Returns its longer side.
+static int32_t LineSteps(struct line_inner_data* const lid, const struct line_vertex* const p0, const struct line_vertex* const p1, const bool AA)
+{
+	const int32_t dx = sign_x_to_s32(13, p1->x - p0->x);
+	const int32_t dy = sign_x_to_s32(13, p1->y - p0->y);
 	const int32_t abs_dx = abs(dx);
 	const int32_t abs_dy = abs(dy);
-	const int32_t max_adx_ady = MAX(abs_dx, abs_dy);
 	const int32_t x_inc = (dx >= 0) ? 1 : -1;
 	const int32_t y_inc = (dy >= 0) ? 1 : -1;
 	const int32_t lid_x_inc = (x_inc & 0x7FF) << 0;
 	const int32_t lid_y_inc = (y_inc & 0x7FF) << 16;
 
-	lid->xy = (p0.x & 0x7FF) + ((p0.y & 0x7FF) << 16);
-	lid->term_xy = (p1.x & 0x7FF) + ((p1.y & 0x7FF) << 16);
+	lid->xy = (p0->x & 0x7FF) + ((p0->y & 0x7FF) << 16);
+	lid->term_xy = (p1->x & 0x7FF) + ((p1->y & 0x7FF) << 16);
 	lid->drawn_ac = true;  // Drawn all-clipped
-	lid->color = LineData.color;
-
-	if (GouraudEn) {
-		GouraudSetup(&lid->g, max_adx_ady + 1, p0.g, p1.g);
-	}
-
-	if (Textured) {
-		LineData.ec_count = 2;  // Before tffn()
-		if (UNLIKELY(max_adx_ady < abs(p1.t - p0.t) && HSS)) {
-			LineData.ec_count = 0x7FFFFFFF;
-			VileTexSetup(&lid->t, max_adx_ady + 1, p0.t >> 1, p1.t >> 1, 2, (bool) (FBCR & FBCR_EOS));
-		} else {
-			VileTexSetup(&lid->t, max_adx_ady + 1, p0.t, p1.t, 1, 0);
-		}
-		lid->texel = LineData.tffn(lid->t.t);
-	}
 
 	{
 		int32_t aa_x_inc;
@@ -763,6 +747,41 @@ static bool SetupDrawLine(int32_t* const cycle_counter, const bool AA, const boo
 	lid->error_adj <<= 32 - 13;
 	lid->error <<= 32 - 13;
 	lid->error_cmp = (uint32_t) lid->error_cmp << (32 - 13);
+	return MAX(abs_dx, abs_dy);
+}
+
+static bool SetupDrawLine(int32_t* const cycle_counter, const bool AA, const bool Textured, const uint16_t mode)
+{
+	const bool HSS = (mode & 0x1000);
+	const bool GouraudEn = (mode & 0x8004) == 0x4;
+	struct line_vertex p0 = LineData.p[0];
+	struct line_vertex p1 = LineData.p[1];
+	struct line_inner_data* const lid = &LineInnerData;
+
+	if (!(mode & 0x800)) {
+		*cycle_counter += 4;
+	}
+	const bool clipped = PreClipLine(&p0, &p1, mode);
+
+	*cycle_counter += 8;
+
+	const int32_t max_adx_ady = LineSteps(lid, &p0, &p1, AA);
+	lid->color = LineData.color;
+
+	if (GouraudEn) {
+		GouraudSetup(&lid->g, max_adx_ady + 1, p0.g, p1.g);
+	}
+
+	if (Textured) {
+		LineData.ec_count = 2;  // Before tffn()
+		if (UNLIKELY(max_adx_ady < abs(p1.t - p0.t) && HSS)) {
+			LineData.ec_count = 0x7FFFFFFF;
+			VileTexSetup(&lid->t, max_adx_ady + 1, p0.t >> 1, p1.t >> 1, 2, (bool) (FBCR & FBCR_EOS));
+		} else {
+			VileTexSetup(&lid->t, max_adx_ady + 1, p0.t, p1.t, 1, 0);
+		}
+		lid->texel = LineData.tffn(lid->t.t);
+	}
 
 	return clipped;
 }
