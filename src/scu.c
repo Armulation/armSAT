@@ -22,6 +22,7 @@
 #include <stdio.h>
 
 #include "parts.h"
+#include "scudsp.h"
 #include "sh2.h"
 
 enum { DMA_UpdateTimingGran = 127 };
@@ -116,15 +117,6 @@ static bool HB_FromVDP2, VB_FromVDP2;
 
 // ---- DSP state
 
-union DSPR48 {
-	struct {
-		uint32_t L;
-		uint16_t H;
-		uint16_t dummy;
-	};
-	uint64_t T;  // The upper 16 bits may be garbage.
-};
-
 enum {
 	// No execute 0x00000000 <= 0; paused + no execute 0x80000000 <= 0; paused + execute 0x80000001 <= 0;
 	// execute 0x00000001 > 0
@@ -132,37 +124,7 @@ enum {
 	STATE_MASK_EXECUTE = 0x00000001,
 };
 
-static struct {
-	sscpu_timestamp_t LastTS;
-	int32_t CycleCounter;
-	int32_t T0_Until;
-	int32_t State;
-	// The next instruction (upper 32 bits) and whether it runs looped (bit 0).
-	uint64_t NextInstr;
-	uint8_t PC;
-	uint8_t RA;
-	bool FlagZ;
-	bool FlagS;
-	bool FlagV;
-	bool FlagC;
-	bool FlagEnd;
-	uint8_t TOP;
-	uint16_t LOP;  // 12 bits
-	union DSPR48 AC;
-	union DSPR48 P;
-	union {
-		uint8_t CT[4];  // 6 bits each
-		uint32_t CT32;
-	};
-	uint32_t RX;
-	uint32_t RY;
-	uint32_t RAO;
-	uint32_t WAO;
-	uint32_t DataRAM[4][64];
-	uint64_t ProgRAM[256];
-	uint32_t PRAMDMABuf[256];
-	uint32_t PRAMDMABufCount;
-} DSP;
+static struct ScuDsp DSP;
 
 static INLINE bool DSP_IsRunning(void)
 {
@@ -528,6 +490,7 @@ static INLINE void SCU_RegRW_DB(uint32_t A, uint32_t* DB, unsigned size, bool Is
 		case 0x84:
 			if (!DSP_IsRunning()) {
 				DSP.ProgRAM[DSP.PC++] = DSP_DecodeInstruction(*DB, false);
+				dspJitFlush();
 			}
 			break;
 		case 0x88:
@@ -1306,6 +1269,39 @@ static INLINE void CheckForceDMAFinish(void)
 
 // ---- DSP
 
+// ARMSAT_DSPJIT=2: every run of compiled code is run again by the interpreter and compared.
+static bool DSP_RunJit(void)
+{
+	if (dspJitOn != 2) {
+		return dspJitRun(&DSP);
+	}
+	const struct ScuDsp before = DSP;
+	if (!dspJitRun(&DSP)) {
+		return false;
+	}
+	const struct ScuDsp after = DSP;
+	static uint64_t checked;
+	if ((checked >> 20) != ((checked + (before.CycleCounter - after.CycleCounter) / 2) >> 20)) {
+		fprintf(stderr, "[SCU] DSP recompiler: %llu instructions checked\n", (unsigned long long) checked);
+	}
+	checked += (before.CycleCounter - after.CycleCounter) / 2;
+	DSP = before;
+	while (DSP.CycleCounter > after.CycleCounter) {
+		DSP_Execute();
+		DSP.CycleCounter -= 2;
+	}
+	if (memcmp(&DSP, &after, sizeof(DSP))) {
+		static unsigned reports;
+		if (reports++ < 20) {
+			fprintf(stderr, "[SCU] DSP recompiler differs from %02x: PC %02x/%02x CC %d/%d AC %016llx/%016llx P %016llx/%016llx RX %08x/%08x RY %08x/%08x CT %08x/%08x ZSCV %d%d%d%d/%d%d%d%d LOP %03x/%03x TOP %02x/%02x data %d\n",
+			        (uint8_t) (before.PC - 1), DSP.PC, after.PC, DSP.CycleCounter, after.CycleCounter, (unsigned long long) DSP.AC.T, (unsigned long long) after.AC.T, (unsigned long long) DSP.P.T,
+			        (unsigned long long) after.P.T, DSP.RX, after.RX, DSP.RY, after.RY, DSP.CT32, after.CT32, DSP.FlagZ, DSP.FlagS, DSP.FlagC, DSP.FlagV, after.FlagZ, after.FlagS, after.FlagC,
+			        after.FlagV, DSP.LOP, after.LOP, DSP.TOP, after.TOP, memcmp(DSP.DataRAM, after.DataRAM, sizeof(DSP.DataRAM)) != 0);
+		}
+	}
+	return true;
+}
+
 sscpu_timestamp_t SCU_UpdateDSP(sscpu_timestamp_t timestamp)
 {
 	int32_t cycles = timestamp - DSP.LastTS;
@@ -1319,6 +1315,9 @@ sscpu_timestamp_t SCU_UpdateDSP(sscpu_timestamp_t timestamp)
 		return SS_EVENT_DISABLED_TS;
 	}
 	while (LIKELY(DSP.CycleCounter > 0)) {
+		if (dspJitOn && !DSP.PRAMDMABufCount && DSP.NextInstr == DSP.ProgRAM[(uint8_t) (DSP.PC - 1)] && DSP_RunJit()) {
+			continue;
+		}
 		DSP_Execute();
 		DSP.CycleCounter -= 2;
 	}
@@ -1339,6 +1338,7 @@ static void DSP_Reset(bool powering_up)
 			DSP.ProgRAM[i] = DSP_DecodeInstruction(0, false);
 			MDAP(DSP.DataRAM)[i] = 0;
 		}
+		dspJitFlush();
 	}
 	DSP.PC = 0;
 	DSP.RA = 0;
@@ -1374,6 +1374,9 @@ static void DSP_FinishPRAMDMA(void)
 	DSP.T0_Until = DSP.CycleCounter;
 	for (uint32_t i = 0; i < DSP.PRAMDMABufCount; i++) {
 		DSP.ProgRAM[DSP.PC++] = DSP_DecodeInstruction(DSP.PRAMDMABuf[i & 0xFF], false);
+	}
+	if (DSP.PRAMDMABufCount) {
+		dspJitFlush();
 	}
 	DSP.PRAMDMABufCount = 0;
 	DSP.PC = DSP.TOP;
@@ -1940,6 +1943,7 @@ void SCU_Init(void)
 	VB_FromVDP2 = false;
 	BBus_SH2_WriteFinishTS = 0;
 	DSP.LastTS = 0;
+	dspJitInit();
 }
 
 void SCU_Reset(bool powering_up)
@@ -2036,6 +2040,7 @@ void SCU_StateAction(struct StateMem* sm, bool load)
 			DSP.CT[i] &= 0x3F;
 		}
 		DSP.LOP &= 0xFFF;
+		dspJitFlush();
 		DSP.PRAMDMABufCount = MIN(DSP.PRAMDMABufCount, 0x100u);
 	}
 }

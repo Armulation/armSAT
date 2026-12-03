@@ -253,6 +253,67 @@ static uint64_t hashPicture(const struct SatFrame* f)
 	return h;
 }
 
+// SATRUN_DSPFUZZ=n: after the first frame, n random SCU DSP programs (no DMA), loaded and started
+// through its ports, each run for 8192 cycles; then exit. With ARMSAT_DSPJIT=2 the recompiler is checked on them.
+static uint32_t fuzzRand(uint64_t* s)
+{
+	*s = *s * 6364136223846793005ULL + 1442695040888963407ULL;
+	return *s >> 32;
+}
+
+static void dspPort(unsigned reg, uint32_t v)
+{
+	SCU_FromSH2_BusRW_DB(0x05FE0000 | reg, &v, 4, true, NULL);
+}
+
+static uint32_t dspWord(uint64_t* s)
+{
+	const unsigned k = fuzzRand(s) % 100;
+	const uint32_t w = fuzzRand(s);
+	if (k < 70) {
+		return w & 0x3FFFFFFF;
+	}
+	if (k < 82) {
+		return 0x80000000 | (w & 0x3FFFFFFF);
+	}
+	if (k < 90) {
+		return 0xD0000000 | (w & 0x0FFFFFFF);
+	}
+	if (k < 95) {
+		return 0xE0000000;
+	}
+	if (k < 98) {
+		return 0xE8000000;
+	}
+	if (k < 99) {
+		return 0xF0000000 | (w & 0x08000000);
+	}
+	return 0x40000000 | (w & 0x3FFFFFFF);
+}
+
+static void dspFuzz(unsigned programs)
+{
+	uint64_t seed = 1;
+	for (unsigned n = 0; n < programs; n++) {
+		dspPort(0x80, 0);
+		dspPort(0x80, 1u << 15);
+		for (unsigned i = 0; i < 256; i++) {
+			dspPort(0x84, dspWord(&seed));
+		}
+		dspPort(0x88, 0);
+		for (unsigned i = 0; i < 256; i++) {
+			dspPort(0x8C, fuzzRand(&seed));
+		}
+		dspPort(0x80, 1u << 15);
+		dspPort(0x80, 1u << 16);
+		for (unsigned t = 0; t < 8192; t += 64) {
+			SH7095_mem_timestamp += 64;
+			SCU_UpdateDSP(SH7095_mem_timestamp);
+		}
+	}
+	printf("%u DSP programs run\n", programs);
+}
+
 int main(int argc, char** argv)
 {
 	if (argc < 3) {
@@ -382,6 +443,10 @@ int main(int argc, char** argv)
 		fwrite("RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xAC\0\0\x10\xB1\x02\0\x04\0\x10\0data\0\0\0\0", 1, 44, wav);
 	}
 	for (int i = 1; i <= frames; i++) {
+		if (i == 2 && getenv("SATRUN_DSPFUZZ")) {
+			dspFuzz(atoi(getenv("SATRUN_DSPFUZZ")));
+			return 0;
+		}
 		if (i == timeFrom + 1 && timeFrom) {
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			if (getenv("SATRUN_PROF")) {
