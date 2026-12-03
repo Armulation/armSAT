@@ -125,6 +125,7 @@ void satCodeHit(uint32_t A);
 // A write to a work RAM: the lines noted in its cache set go for both SH-2s when they may be the one
 // written (sh2.h ic_ok, ic_way; compared by the work RAM's offset).
 extern uint32_t* satIcOk[2];
+extern uint16_t* satIcK[2];
 extern uint32_t (*satIcWay[2])[4];
 extern uint8_t satIcLines[0x10000];  // nonzero where a line with this offset may be noted
 static INLINE void satIcWrite(uint32_t A)
@@ -137,6 +138,7 @@ static INLINE void satIcWrite(uint32_t A)
 	for (unsigned c = 0; c < 2; c++) {
 		if (!((satIcOk[c][s] ^ A) & 0x000FFFF0)) {
 			satIcOk[c][s] = 1;
+			satIcK[c][s] = 0;
 		}
 		uint32_t* const w = satIcWay[c][s];
 		for (unsigned k = 0; k < 4; k++) {

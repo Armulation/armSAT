@@ -195,6 +195,9 @@ struct Sh2 {
 	// nothing and it holds what memory does (its address; 1 for none), and that line's data: fetches
 	// from it skip the lookup, and the recompiler's code runs on as long as it stays.
 	uint32_t ic_ok[64];
+	// The same as a key for the recompiler's compare (sh2.c icKey; 0 for none).
+	uint16_t ic_k[64];
+	const uint16_t* ic_area;  // sh2.c IcArea
 	const uint8_t* ic_ptr[64];
 	// By set and way, the line held there when it holds what memory does (1: none known).
 	uint32_t ic_way[64][4];

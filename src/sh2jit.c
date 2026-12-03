@@ -107,9 +107,8 @@ static uint32_t* StubSwitch[2];    // x9: the state writer or 0, x30: where to g
 static uint32_t* StubBoundary[2];  // a boundary's slow path: x9 the state writer or 0, x30 its compare
 static uint32_t* StubResume[2];
 // Ic: w1 a line's address; w0 = 0 when a way of its set holds it as memory does (sh2.h ic_way), the
-// lookup then done (the LRU bits, ic_ok, ic_ptr); 1 otherwise. StubIcProbe: only the search.
+// lookup then done (the LRU bits, ic_ok, ic_k, ic_ptr); 1 otherwise.
 static uint32_t* StubIcWay;
-static uint32_t* StubIcProbe;
 // Ic, a fetch's lookup out of line (w1 the address, w2 for Cmp the 32 bits compiled): a way's, else
 // sh2JitFetch's (Cmp: other bits leave as a fetch miss does, Pipe_IF and x29 bit 0). IcTry: a way's,
 // else sh2JitFetchIf's, w0 its result.
@@ -360,8 +359,8 @@ static void makeStubs(void)
 	a64_str_w(e, WZR, 19, OFF(jit_drop));
 	a64_br(e, 13);
 
-	// IcWay / IcProbe (x9-x17 and x30 are free here).
-	for (unsigned probe = 0; probe < 2; probe++) {
+	// IcWay (x9-x17 and x30 are free here).
+	{
 		uint32_t* const entry = e->p;
 		a64_ubfm_w(e, 9, 1, 4, 9);
 		a64_add_x_lsl(e, 10, RC, 9, 4);
@@ -380,15 +379,6 @@ static void makeStubs(void)
 		found[3] = a64_bcond(e, A64_EQ);
 		a64_mov_w_imm(e, 0, 1);
 		a64_ret(e);
-		if (probe) {
-			for (unsigned k = 0; k < 4; k++) {
-				a64_patch(found[k], e->p);
-			}
-			a64_mov_w_imm(e, 0, 0);
-			a64_ret(e);
-			StubIcProbe = entry;
-			continue;
-		}
 		uint32_t* common[4];
 		for (unsigned k = 0; k < 4; k++) {
 			a64_patch(found[k], e->p);
@@ -413,6 +403,15 @@ static void makeStubs(void)
 		a64_mov_x_imm(e, 11, OFF(ic_ok));
 		a64_add_x(e, 10, 10, 11);
 		a64_str_w(e, 1, 10, 0);
+		// ic_k[s] = ic_area[A >> 19] | (A >> 10 & 0x3FF)
+		a64_ubfm_w(e, 10, 1, 19, 28);
+		a64_ldr_x(e, 11, RC, OFF(ic_area));
+		a64_add_x_lsl(e, 11, 11, 10, 1);
+		a64_ldrh_w(e, 10, 11, 0);
+		a64_ubfm_w(e, 12, 1, 10, 19);
+		a64_orr_w(e, 10, 10, 12);
+		a64_add_x_lsl(e, 11, RC, 9, 1);
+		a64_strh_w(e, 10, 11, OFF(ic_k));
 		a64_add_x_lsl(e, 10, RC, 9, 6);
 		a64_add_x_lsl(e, 10, 10, 9, 4);
 		a64_add_x_lsl(e, 10, 10, 15, 4);
@@ -849,7 +848,7 @@ struct State {
 };
 
 // Out-of-line pieces emitted after the block's main path.
-enum { TH_FMISS, TH_MAT, TH_EXITLAZY, TH_SLOW, TH_ICMISS, TH_ICABORT, TH_ICSTALE, TH_ICENTRY };
+enum { TH_FMISS, TH_MAT, TH_EXITLAZY, TH_SLOW, TH_ICMISS, TH_ICABORT, TH_ICENTRY };
 
 struct Thunk {
 	unsigned kind;
@@ -1016,6 +1015,15 @@ static void writeState(struct Ctx* x, const struct State* s)
 }
 
 // A memory access through a helper (arguments in w1, w2): the registers written back, then reloaded.
+// The check that a lookup of line L would change nothing (sh2.h ic_k), the flags NE when it would.
+static void icCmp(struct Ctx* x, uint32_t L)
+{
+	const uint32_t h = (L >> 19) & 0x3FF;
+	const uint32_t key = ((h | 1) == 0xC1 ? 0xC00 : (h | 1) == 0x5 ? 0x800 : 0x400) | ((L >> 10) & 0x3FF);
+	a64_ldrh_w(&x->e, 9, RC, OFF(ic_k) + 2 * ((L >> 4) & 0x3F));
+	a64_cmp_w_imm(&x->e, 9, key);
+}
+
 static bool icKnown(const struct Ctx* x, uint32_t L)
 {
 	for (unsigned i = 0; i < x->icSeen.n; i++) {
@@ -1108,9 +1116,7 @@ static void icCheck(struct Ctx* x, uint32_t addr, bool cmp, uint32_t expect)
 	if (icKnown(x, L)) {
 		return;
 	}
-	ld(x, 9, OFF(ic_ok) + 4 * ((addr >> 4) & 0x3F));
-	imm(x, 10, L);
-	a64_cmp_w(e, 9, 10);
+	icCmp(x, L);
 	struct Thunk* t = newThunk(x, TH_ICMISS);
 	t->site = a64_bcond(e, A64_NE);
 	t->back = e->p;
@@ -1124,47 +1130,22 @@ static void icCheck(struct Ctx* x, uint32_t addr, bool cmp, uint32_t expect)
 // state not in memory): a line not looked up is by sh2JitFetchIf, and one the cache holds with other
 // words leaves at the step's start (ex) for the interpreter (restore: with the timestamp and snapshot
 // the step began with).
-static void icAbort(struct Ctx* x, uint32_t addr, struct Thunk* ex, bool restore)
+static void icAbort(struct Ctx* x, uint32_t addr, struct Thunk* ex, bool restore, uint32_t staleAt)
 {
 	struct A64* e = &x->e;
 	const uint32_t L = addr & ~0xFu;
 	if (icKnown(x, L)) {
 		return;
 	}
-	ld(x, 9, OFF(ic_ok) + 4 * ((addr >> 4) & 0x3F));
-	imm(x, 10, L);
-	a64_cmp_w(e, 9, 10);
+	icCmp(x, L);
 	struct Thunk* t = newThunk(x, TH_ICABORT);
 	t->site = a64_bcond(e, A64_NE);
 	t->back = e->p;
 	t->addr = addr & ~3u;
 	t->exitThunk = ex - x->thunks;
 	t->cmp = restore;
+	t->expect = staleAt;
 	icSaw(x, L);
-}
-
-// Ic: at the start of a step that fetches at T and T + 2 after another fetch, with the words there
-// taken when the code was compiled: when their lines aren't noted, the step is left to the
-// interpreter (ex) if the cache holds either with other words, before any lookup.
-static void icStale(struct Ctx* x, uint32_t T, struct Thunk* ex)
-{
-	struct A64* e = &x->e;
-	struct Thunk* t = newThunk(x, TH_ICSTALE);
-	for (uint32_t a = T; a <= T + 2; a += 2) {
-		if (a != T && (a & ~0xFu) == (T & ~0xFu)) {
-			break;
-		}
-		if (icKnown(x, a & ~0xFu)) {
-			continue;
-		}
-		ld(x, 9, OFF(ic_ok) + 4 * ((a >> 4) & 0x3F));
-		imm(x, 10, a & ~0xFu);
-		a64_cmp_w(e, 9, 10);
-		t->sites[t->nsites++] = a64_bcond(e, A64_NE);
-	}
-	t->back = e->p;
-	t->addr = T;
-	t->exitThunk = ex - x->thunks;
 }
 
 // Ic: the 32 bits at addr from its cache line into w9 and IBuffer (after icCheck).
@@ -1385,37 +1366,21 @@ static void emitThunksCold(struct Ctx* x)
 			a64_patch(a64_bl(e), (t->cmp ? StubIcMissCmp : StubIcMiss)[x->which]);
 			a64_patch(a64_b(e), t->back);
 			break;
-		case TH_ICSTALE: {
-			for (unsigned k = 0; k < t->nsites; k++) {
-				a64_patch(t->sites[k], e->p);
-			}
-			uint32_t* slow[2];
-			unsigned nslow = 0;
-			for (uint32_t a = t->addr; a <= t->addr + 2; a += 2) {
-				if (a != t->addr && (a & ~0xFu) == (t->addr & ~0xFu)) {
-					break;
-				}
-				imm(x, 1, a & ~0xFu);
-				a64_patch(a64_bl(e), StubIcProbe);
-				slow[nslow++] = a64_cbnz_w(e, 0);
-			}
-			a64_patch(a64_b(e), t->back);
-			for (unsigned k = 0; k < nslow; k++) {
-				a64_patch(slow[k], e->p);
-			}
-			imm(x, 1, t->addr);
-			callHelper(x, (const void*) sh2JitStale);
-			a64_patch(a64_cbz_w(e, 0), t->back);
-			a64_mov_w_imm(e, 9, 1);
-			st(x, 9, OFF(jit_icstep));
-			a64_patch(a64_b(e), x->thunks[t->exitThunk].back);
-			break;
-		}
-		case TH_ICABORT:
+		case TH_ICABORT: {
 			a64_patch(t->site, e->p);
+			uint32_t* stale = NULL;
+			if (t->expect) {
+				// (A lookup after this one in the step that would leave: before this one's done.)
+				imm(x, 1, t->expect);
+				callHelper(x, (const void*) sh2JitStale);
+				stale = a64_cbnz_w(e, 0);
+			}
 			imm(x, 1, t->addr);
 			a64_patch(a64_bl(e), StubIcTry[x->which]);
 			a64_patch(a64_cbz_w(e, 0), t->back);
+			if (stale) {
+				a64_patch(stale, e->p);
+			}
 			if (t->cmp) {
 				ld(x, RTS, OFF(jit_ts0));
 				ld(x, RSNAP, OFF(jit_snap0));
@@ -1424,6 +1389,7 @@ static void emitThunksCold(struct Ctx* x)
 			st(x, 9, OFF(jit_icstep));
 			a64_patch(a64_b(e), x->thunks[t->exitThunk].back);
 			break;
+		}
 		case TH_FMISS:
 			a64_patch(t->site, e->p);
 			st(x, 15, OFF(Pipe_IF));
@@ -2362,7 +2328,7 @@ static void emitSlotLazy(struct Ctx* x, uint32_t T, uint16_t slotWord)
 	struct Thunk* ex = emitLoopWork(x, &inSlot, leanBoundary(x, slotOp));
 	stat(x, ST_INSTR);
 	if (Ic && !((T + 2) & 2)) {
-		icAbort(x, T + 2, ex, false);
+		icAbort(x, T + 2, ex, false, 0);
 	}
 	// (The slot's step takes stock of the pending exceptions and fetches at T + 2 before its body.)
 	a64_mov_w(&x->e, RSNAP, REP);
@@ -2502,7 +2468,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				}
 				tsStep(&x);
 				if (Ic) {
-					icAbort(&x, constTarget, exBefore, true);
+					icAbort(&x, constTarget, exBefore, true, 0);
 				}
 				fetchTiming(&x, constTarget, true);
 				count++;
@@ -2604,12 +2570,11 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				if (!exBefore) {
 					exBefore = lazyExit(&x, &before, NULL);
 				}
-				icStale(&x, constTarget, exBefore);
 				st(&x, RTS, OFF(jit_ts0));
 				st(&x, RSNAP, OFF(jit_snap0));
 				// (A lookup by the helper here would be done twice if the target's check left.)
 				if (!((A + 4) & 2)) {
-					icAbort(&x, A + 4, exBefore, false);
+					icAbort(&x, A + 4, exBefore, false, constTarget);
 				}
 			}
 			emitDoIDIF(&x, A + 4, w2, false);
@@ -2622,13 +2587,13 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				const struct IcSeen icSeen = x.icSeen;
 				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
 				if (bfLazy) {
-					icAbort(&x, constTarget, exBefore, true);
+					icAbort(&x, constTarget, exBefore, true, (op == OP_BF || op == OP_BT) && !((constTarget + 2) & 2) && ((constTarget + 2) & ~0xFu) != (constTarget & ~0xFu) ? constTarget + 2 : 0);
 				}
 				if (lz) {
 					if (op == OP_BF || op == OP_BT) {
 						fetchTiming(&x, constTarget, true);
 						if (bfLazy && !((constTarget + 2) & 2)) {
-							icAbort(&x, constTarget + 2, exBefore, true);
+							icAbort(&x, constTarget + 2, exBefore, true, 0);
 						}
 						fetchTiming(&x, constTarget + 2, false);
 						emitOnLazy(&x, constTarget, true);

@@ -42,6 +42,10 @@ static void RecalcPendingIntPEX(struct Sh2* c);
 static void FRT_WDT_Recalc_NET(struct Sh2* c);
 static void SetCCR(struct Sh2* c, uint8_t V);
 static void icClear(struct Sh2* c);
+static INLINE void icDrop(struct Sh2* c, unsigned s);
+// By A >> 19 of a line in region 0, its key's high bits (icKey): the BIOS 0x400, the low work RAM
+// 0x800, the high work RAM 0xC00, elsewhere 0xFFFF (no key).
+static uint16_t IcArea[1024];
 
 // Wait loops (see "Wait loops" further down). Anything from outside that reads or changes a CPU first
 // tells that code: IDLE_HOOK at the top of each such function.
@@ -93,8 +97,13 @@ void sh2SetExtHaltDMAKludgeFromVDP2(struct Sh2* c, bool state)
 void sh2Init(struct Sh2* c, unsigned which, unsigned dmaEvent, uint8_t (*exIVecFetch)(void))
 {
 	memset(c, 0, sizeof(*c));
+	for (unsigned h = 0; h < 1024; h++) {
+		IcArea[h] = (h | 1) == 0xC1 ? 0xC00 : (h | 1) == 0x5 ? 0x800 : !h ? 0x400 : 0xFFFF;
+	}
 	icClear(c);
 	satIcOk[which] = c->ic_ok;
+	satIcK[which] = c->ic_k;
+	c->ic_area = IcArea;
 	satIcWay[which] = c->ic_way;
 	c->which = which;
 	c->event_id_dma = dmaEvent;
@@ -1540,7 +1549,7 @@ static INLINE void Cache_WriteUpdate(struct Sh2* c, uint32_t A, uint32_t V, unsi
 	const int way_match = Cache_FindWay(cent, ATM);
 	if (LIKELY(way_match >= 0)) {
 		if ((A & ~0xFu) != c->ic_ok[ena]) {
-			c->ic_ok[ena] = 1;
+			icDrop(c, ena);
 		}
 		// Cache hit; the CCR OD bit is ignored here.
 		c->Cache_LRU[ena] = (c->Cache_LRU[ena] & LRU_Update_Tab[way_match].AND) | LRU_Update_Tab[way_match].OR;
@@ -1579,13 +1588,24 @@ static INLINE uint32_t Cache_ReadAddressArray(struct Sh2* c, uint32_t A)
 static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isInstr);
 
 uint32_t* satIcOk[2];
+static INLINE uint32_t icKey(uint32_t A)
+{
+	return IcArea[(A >> 19) & 0x3FF] | ((A >> 10) & 0x3FF);
+}
+uint16_t* satIcK[2];
 uint32_t (*satIcWay[2])[4];
 uint8_t satIcLines[0x10000];
+
+static INLINE void icDrop(struct Sh2* c, unsigned s)
+{
+	c->ic_ok[s] = 1;
+	c->ic_k[s] = 0;
+}
 
 static void icClear(struct Sh2* c)
 {
 	for (unsigned s = 0; s < 64; s++) {
-		c->ic_ok[s] = 1;
+		icDrop(c, s);
 		for (unsigned k = 0; k < 4; k++) {
 			c->ic_way[s][k] = 1;
 		}
@@ -1616,9 +1636,11 @@ static INLINE void icNote(struct Sh2* c, uint32_t A, unsigned way)
 	const unsigned s = (A >> 4) & 0x3F;
 	const uint8_t* const line = c->Cache[s].Data[way];
 	c->ic_ptr[s] = line;
-	c->ic_ok[s] = c->ic_way[s][way] = 1;
+	icDrop(c, s);
+	c->ic_way[s][way] = 1;
 	if (icSame(line, A & 0x07FFFFF0)) {
 		c->ic_ok[s] = c->ic_way[s][way] = A & ~0xFu;
+		c->ic_k[s] = icKey(A);
 		satIcLines[(A >> 4) & 0xFFFF] = 1;
 	}
 }
@@ -1717,7 +1739,7 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 			if (isInstr > 0) {
 				icNote(c, A, way_match);
 			} else if ((A & ~0xFu) != c->ic_ok[(A >> 4) & 0x3F]) {
-				c->ic_ok[(A >> 4) & 0x3F] = 1;
+				icDrop(c, (A >> 4) & 0x3F);
 			}
 			retval = lineRead(cent->Data[way_match], A, size);
 			break;
@@ -1798,7 +1820,7 @@ static INLINE void MemWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned size
 	case 4:
 	case 6:
 		c->park_ops++;
-		c->ic_ok[(A >> 4) & 0x3F] = 1;
+		icDrop(c, (A >> 4) & 0x3F);
 		c->ic_way[(A >> 4) & 0x3F][(A >> 10) & 0x3] = 1;
 		lineWrite(c->Cache[(A >> 4) & 0x3F].Data[(A >> 10) & 0x3], A, V, size);
 		break;
