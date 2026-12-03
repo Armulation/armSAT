@@ -36,9 +36,9 @@ The core's Mode option (it takes effect on the next start; `SATRUN_MODE` for `sa
 - **Exact:** Mednafen's results with its instruction-cache emulation, which Mednafen turns on only
   for a list of games, on for every game: instruction fetches go through the SH-2s' cache, and the
   slave catches up with the master before each bus access (on a coroutine). The interpreter only.
-- **Balanced:** DMA that isn't running doesn't tick, the sound CPU and chip catch up every 512 cycles
-  instead of 128, and the slave SH-2 runs in turns of 64 cycles behind the master, on its own bus
-  time. About a fifth faster than Exact on a Raspberry Pi 5.
+- **Balanced:** instruction fetches go through the SH-2s' cache as in Exact, DMA that isn't running
+  doesn't tick, the sound CPU and chip catch up every 512 cycles instead of 128, and the slave SH-2
+  runs in turns of 64 cycles behind the master, on its own bus time. About a fifth faster than Exact on a Raspberry Pi 5.
 - **Fast:** Balanced with turns of 256 cycles, and without the SH-2s' data cache for the work RAMs
   and the BIOS (reads come straight from memory). About a quarter to a third faster than Exact on a
   Raspberry Pi 5.

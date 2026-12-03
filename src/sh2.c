@@ -23,6 +23,7 @@
 #include <assert.h>
 
 #include "libco.h"
+#include <stdlib.h>
 
 struct Sh2 CPU[2];
 int32_t SH7095_mem_timestamp;
@@ -40,6 +41,7 @@ static bool SlaveFresh = true, SlaveInside, SlaveMid, SlaveFinish;
 static void RecalcPendingIntPEX(struct Sh2* c);
 static void FRT_WDT_Recalc_NET(struct Sh2* c);
 static void SetCCR(struct Sh2* c, uint8_t V);
+static void icClear(struct Sh2* c);
 
 // Wait loops (see "Wait loops" further down). Anything from outside that reads or changes a CPU first
 // tells that code: IDLE_HOOK at the top of each such function.
@@ -91,6 +93,9 @@ void sh2SetExtHaltDMAKludgeFromVDP2(struct Sh2* c, bool state)
 void sh2Init(struct Sh2* c, unsigned which, unsigned dmaEvent, uint8_t (*exIVecFetch)(void))
 {
 	memset(c, 0, sizeof(*c));
+	icClear(c);
+	satIcOk[which] = c->ic_ok;
+	satIcWay[which] = c->ic_way;
 	c->which = which;
 	c->event_id_dma = dmaEvent;
 	c->ExIVecFetch = exIVecFetch;
@@ -1509,6 +1514,7 @@ static INLINE void Cache_AssocPurge(struct Sh2* c, const uint32_t A)
 {
 	const uint32_t ATM = A & (0x7FFFFu << 10);
 	struct Sh2CacheEntry* cent = &c->Cache[(A >> 4) & 0x3F];
+	icClear(c);
 	// The two-way-mode bit in CCR is ignored here.
 	cent->Tag[0] |= (ATM == cent->Tag[0]);
 	cent->Tag[1] |= (ATM == cent->Tag[1]);
@@ -1533,10 +1539,19 @@ static INLINE void Cache_WriteUpdate(struct Sh2* c, uint32_t A, uint32_t V, unsi
 	struct Sh2CacheEntry* cent = &c->Cache[ena];
 	const int way_match = Cache_FindWay(cent, ATM);
 	if (LIKELY(way_match >= 0)) {
+		if ((A & ~0xFu) != c->ic_ok[ena]) {
+			c->ic_ok[ena] = 1;
+		}
 		// Cache hit; the CCR OD bit is ignored here.
 		c->Cache_LRU[ena] = (c->Cache_LRU[ena] & LRU_Update_Tab[way_match].AND) | LRU_Update_Tab[way_match].OR;
 		lineWrite(cent->Data[way_match], A, V, size);
 	}
+}
+
+// The LRU bits' update for a hit in a way: AND in the low byte, OR in the next.
+uint32_t sh2LruUpdate(unsigned way)
+{
+	return LRU_Update_Tab[way].AND | (uint32_t) LRU_Update_Tab[way].OR << 8;
 }
 
 void sh2CacheWriteUpdate8(struct Sh2* c, uint32_t A, uint8_t V)
@@ -1549,6 +1564,7 @@ static INLINE void Cache_WriteAddressArray(struct Sh2* c, uint32_t A, uint32_t V
 {
 	const unsigned way = (c->CCR >> 6) & 0x3;
 	const unsigned ena = (A >> 4) & 0x3F;
+	icClear(c);
 	c->Cache[ena].Tag[way] = (A & (0x7FFFFu << 10)) | (!(A & 0x4));
 	c->Cache_LRU[ena] = (V >> 4) & 0x3F;
 }
@@ -1558,6 +1574,66 @@ static INLINE uint32_t Cache_ReadAddressArray(struct Sh2* c, uint32_t A)
 	const unsigned way = (c->CCR >> 6) & 0x3;
 	const unsigned ena = (A >> 4) & 0x3F;
 	return (c->Cache[ena].Tag[way] & (0x7FFFFu << 10)) | ((~c->Cache[ena].Tag[way] & 1) << 2) | (c->Cache_LRU[ena] << 4);
+}
+
+static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isInstr);
+
+uint32_t* satIcOk[2];
+uint32_t (*satIcWay[2])[4];
+uint8_t satIcLines[0x10000];
+
+static void icClear(struct Sh2* c)
+{
+	for (unsigned s = 0; s < 64; s++) {
+		c->ic_ok[s] = 1;
+		for (unsigned k = 0; k < 4; k++) {
+			c->ic_way[s][k] = 1;
+		}
+	}
+}
+
+// Whether a cache line holds what line L (a work RAM's or the BIOS's) does in memory.
+static INLINE bool icSame(const uint8_t* line, uint32_t L)
+{
+	if (((L >> 21) & 0x3F) != 1 && (L & 0x06000000) != 0x06000000 && (L & 0x07F00000)) {
+		return false;
+	}
+	const uintptr_t m = SH7095_FastMap[L >> SH7095_EXT_MAP_GRAN_BITS];
+	for (unsigned i = 0; i < 16; i += 4) {
+		uint32_t w;
+		memcpy(&w, line + i, 4);
+		if (w != ne16_rbo_be32((const void*) m, L + i)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// After an instruction fetch's lookup of line A in a work RAM or the BIOS: the line is noted when it
+// holds what memory does.
+static INLINE void icNote(struct Sh2* c, uint32_t A, unsigned way)
+{
+	const unsigned s = (A >> 4) & 0x3F;
+	const uint8_t* const line = c->Cache[s].Data[way];
+	c->ic_ptr[s] = line;
+	c->ic_ok[s] = c->ic_way[s][way] = 1;
+	if (icSame(line, A & 0x07FFFFF0)) {
+		c->ic_ok[s] = c->ic_way[s][way] = A & ~0xFu;
+		satIcLines[(A >> 4) & 0xFFFF] = 1;
+	}
+}
+
+// An instruction fetch through the cache (Exact): a fetch within the line the last one went through
+// is a hit that changes nothing, so it skips the lookup.
+static INLINE uint32_t FetchLine(struct Sh2* c, uint32_t A)
+{
+	if (LIKELY((A & ~0xFu) == c->ic_ok[(A >> 4) & 0x3F])) {
+		uint32_t v;
+		c->timestamp = MAX(c->MA_until, c->timestamp);
+		memcpy(&v, c->ic_ptr[(A >> 4) & 0x3F] + (A & 0xC), 4);
+		return v;
+	}
+	return MemRead(c, A, 4, 1);
 }
 
 static INLINE uint32_t typeMask(unsigned size)
@@ -1605,16 +1681,31 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 				}
 				// Load the cache line.
 				cent->Tag[way_match] = ATM;
+				c->ic_way[(A >> 4) & 0x3F][way_match] = 1;
 				ExitResume(c);
 				{
 					unsigned di = (A + 4 + 0) & 0xC;
 					uint32_t w = ExtBusRead(c, (A & ~0xF) + di, 4, false);
 					memcpy(&cent->Data[way_match][di], &w, 4);
 				}
-				for (unsigned i = 4; i < 16; i += 4) {
-					unsigned di = (A + 4 + i) & 0xC;
-					uint32_t w = ExtBusRead(c, (A & ~0xF) + di, 4, true);
-					memcpy(&cent->Data[way_match][di], &w, 4);
+				if ((A & 0x06000000) == 0x06000000) {
+					// The burst's other reads from high work RAM are only reads.
+					const uint32_t L = A & 0x07FFFFF0;
+					const uintptr_t m = SH7095_FastMap[L >> SH7095_EXT_MAP_GRAN_BITS];
+					uint32_t w = 0;
+					for (unsigned i = 4; i < 16; i += 4) {
+						unsigned di = (A + 4 + i) & 0xC;
+						w = ne16_rbo_be32((const void*) m, L + di);
+						memcpy(&cent->Data[way_match][di], &w, 4);
+					}
+					SH7095_DB = w;
+					c->park_ops += 3;
+				} else {
+					for (unsigned i = 4; i < 16; i += 4) {
+						unsigned di = (A + 4 + i) & 0xC;
+						uint32_t w = ExtBusRead(c, (A & ~0xF) + di, 4, true);
+						memcpy(&cent->Data[way_match][di], &w, 4);
+					}
 				}
 				if (isInstr > 0) {
 					c->timestamp = SH7095_mem_timestamp;
@@ -1623,6 +1714,11 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 				}
 			}
 			c->Cache_LRU[(A >> 4) & 0x3F] = (c->Cache_LRU[(A >> 4) & 0x3F] & LRU_Update_Tab[way_match].AND) | LRU_Update_Tab[way_match].OR;
+			if (isInstr > 0) {
+				icNote(c, A, way_match);
+			} else if ((A & ~0xFu) != c->ic_ok[(A >> 4) & 0x3F]) {
+				c->ic_ok[(A >> 4) & 0x3F] = 1;
+			}
 			retval = lineRead(cent->Data[way_match], A, size);
 			break;
 		}
@@ -1702,6 +1798,8 @@ static INLINE void MemWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned size
 	case 4:
 	case 6:
 		c->park_ops++;
+		c->ic_ok[(A >> 4) & 0x3F] = 1;
+		c->ic_way[(A >> 4) & 0x3F][(A >> 10) & 0x3] = 1;
 		lineWrite(c->Cache[(A >> 4) & 0x3F].Data[(A >> 10) & 0x3], A, V, size);
 		break;
 	case 7:
@@ -1712,6 +1810,14 @@ static INLINE void MemWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned size
 
 static void SetCCR(struct Sh2* c, uint8_t V)
 {
+	// (A hit's lookup is the same whatever the replacement and way bits say.)
+	if ((V & CCR_CP) || ((V ^ c->CCR) & CCR_CE)) {
+		icClear(c);
+	}
+	if ((V ^ c->CCR) & (CCR_CE | CCR_ID)) {
+		// (Balanced's compiled code fetches through the cache, filling it: it leaves at its next step.)
+		c->jit_drop = 1;
+	}
 	if (V & CCR_CP) {
 		for (unsigned entry = 0; entry < 64; entry++) {
 			c->Cache_LRU[entry] = 0;
@@ -1745,6 +1851,7 @@ static NO_INLINE void INTC_Reset(struct Sh2* c)
 void sh2Reset(struct Sh2* c, bool power_on_reset, bool from_internal_wdt)
 {
 	IDLE_HOOK(c);
+	icClear(c);
 	if (c == &CPU[1] && !SlaveInside) {
 		SlaveFresh = true;
 	}
@@ -1999,7 +2106,7 @@ typedef int64_t int64;
 		if (EmulateICache) { \
 			Pipe_IF = (uint16_t) c->IBuffer; \
 			if (!(PC & 0x2)) { \
-				c->IBuffer = MemRead(c, PC, 4, 1); \
+				c->IBuffer = FetchLine(c, PC); \
 				Pipe_IF = c->IBuffer >> 16; \
 			} \
 		} else { \
@@ -2015,7 +2122,7 @@ typedef int64_t int64;
 #define FetchIF_ForceIBufferFill() \
 	{ \
 		if (EmulateICache) { \
-			c->IBuffer = MemRead(c, PC & ~2u, 4, 1); \
+			c->IBuffer = FetchLine(c, PC & ~2u); \
 			Pipe_IF = (uint16_t) c->IBuffer; \
 			if (!(PC & 0x2)) \
 				Pipe_IF = c->IBuffer >> 16; \
@@ -2176,9 +2283,10 @@ void sh2StepSlave(void)
 
 // One interpreter step of either CPU: with the recompiler on, the only copy of the interpreter in
 // use (several inlined copies don't fit the instruction cache together).
+static bool TurnIc;
 NO_INLINE void sh2StepCpu(struct Sh2* c)
 {
-	sh2Step(c);
+	if (TurnIc) sh2StepIc(c); else sh2Step(c);
 }
 
 
@@ -2261,6 +2369,7 @@ void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load)
 	stateBytes(sm, load, c, offsetof(struct Sh2, which));
 	if (load) {
 		SetCCR(c, c->CCR);
+		icClear(c);
 		if (c == &CPU[1]) {
 			SlaveFresh = true;
 		}
@@ -2277,6 +2386,38 @@ const uint8_t* sh2DecodeTab(void)
 uint32_t sh2JitRead8(struct Sh2* c, uint32_t A) { return MemRead(c, A, 1, 0); }
 uint32_t sh2JitRead16(struct Sh2* c, uint32_t A) { return MemRead(c, A, 2, 0); }
 uint32_t sh2JitRead32(struct Sh2* c, uint32_t A) { return MemRead(c, A, 4, 0); }
+// Balanced's instruction fetch of the 32 bits at A through the cache, for the recompiler's code.
+uint32_t sh2JitFetch(struct Sh2* c, uint32_t A)
+{
+	c->IBuffer = MemRead(c, A, 4, 1);
+	return c->IBuffer;
+}
+// The fetch for code that took the words at A from memory when it was compiled: not done (1) when
+// the cache holds that line with other words.
+uint32_t sh2JitFetchIf(struct Sh2* c, uint32_t A)
+{
+	if (!(A >> 29) && (c->CCR & CCR_CE)) {
+		struct Sh2CacheEntry* cent = &c->Cache[(A >> 4) & 0x3F];
+		const int way = Cache_FindWay(cent, A & (0x7FFFFu << 10));
+		if (way >= 0 && !icSame(cent->Data[way], A & 0x07FFFFF0)) {
+			return 1;
+		}
+	}
+	sh2JitFetch(c, A);
+	return 0;
+}
+// Whether the cache holds line A or line A + 2 with words other than memory's (nothing done).
+uint32_t sh2JitStale(struct Sh2* c, uint32_t A)
+{
+	for (uint32_t a = A; a <= A + 2; a += 2) {
+		struct Sh2CacheEntry* cent = &c->Cache[(a >> 4) & 0x3F];
+		const int way = Cache_FindWay(cent, a & (0x7FFFFu << 10));
+		if (way >= 0 && !icSame(cent->Data[way], a & 0x07FFFFF0)) {
+			return 1;
+		}
+	}
+	return 0;
+}
 uint32_t sh2JitRead16I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 2, (c->CCR & CCR_CE) ? -1 : 0); }
 uint32_t sh2JitRead32I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 4, (c->CCR & CCR_CE) ? -1 : 0); }
 void sh2JitWrite8(struct Sh2* c, uint32_t A, uint32_t V) { MemWrite(c, A, V, 1); }
@@ -2904,7 +3045,7 @@ static NO_INLINE int32_t runTurns(const int32_t* next_event_ts, const int32_t tu
 	do {
 		const int32_t until = MIN(*next_event_ts, CPU[0].timestamp + turn);
 		do {
-			sh2Step(&CPU[0]);
+			if (TurnIc) sh2StepIc(&CPU[0]); else sh2Step(&CPU[0]);
 			if (UNLIKELY(CPU[0].DMA_PenaltyKludgeAccum)) {
 				CPU[0].timestamp += CPU[0].DMA_PenaltyKludgeAccum;
 				CPU[0].DMA_PenaltyKludgeAccum = 0;
@@ -2925,7 +3066,7 @@ static NO_INLINE int32_t runTurns(const int32_t* next_event_ts, const int32_t tu
 			SH7095_mem_timestamp = CPU[1].timestamp;
 			if (LIKELY(!IdleMode[1])) {
 				while (LIKELY(CPU[0].timestamp > CPU[1].timestamp)) {
-					sh2Step(&CPU[1]);
+					if (TurnIc) sh2StepIc(&CPU[1]); else sh2Step(&CPU[1]);
 				}
 			} else {
 				parkAfterMaster();
@@ -3041,6 +3182,7 @@ int32_t sh2RunSlice(const int32_t* next_event_ts)
 {
 	int32_t eff_ts;
 	Sync = satMode == SAT_MODE_EXACT;
+	TurnIc = satMode == SAT_MODE_BALANCED;
 	if (!Sync) {
 		return sh2JitOn ? jitTurns(next_event_ts, satTurn()) : runTurns(next_event_ts, satTurn());
 	}

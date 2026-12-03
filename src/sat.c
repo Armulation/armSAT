@@ -79,6 +79,7 @@ void satBusCs0(uint32_t A, uint32_t* DB, unsigned size, bool IsWrite, bool Burst
 		}
 		if (IsWrite) {
 			const uint32_t v = *DB >> (((A & 1) ^ (2 - size)) << 3);
+			satIcWrite(A);
 			if (size == 1) {
 				ne16_wbo_be8(WorkRAML, A & 0xFFFFF, v);
 			} else {

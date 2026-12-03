@@ -191,6 +191,16 @@ struct Sh2 {
 	// register writes, cache changes other than the LRU bits, reads of the free-running timer's or
 	// watchdog's counter, interrupt rechecks.
 	uint32_t park_ops;
+	// By cache set, the line an instruction fetch last went through while a lookup of it would change
+	// nothing and it holds what memory does (its address; 1 for none), and that line's data: fetches
+	// from it skip the lookup, and the recompiler's code runs on as long as it stays.
+	uint32_t ic_ok[64];
+	const uint8_t* ic_ptr[64];
+	// By set and way, the line held there when it holds what memory does (1: none known).
+	uint32_t ic_way[64][4];
+	uint32_t jit_ictmp;  // the recompiler's: a register kept over a fetch's lookup
+	uint32_t jit_ts0, jit_snap0;  // and the timestamp and snapshot where a branch's step began
+	uint32_t jit_icstep;  // nonzero: the code left a step for the interpreter to do
 	// The recompiler's: where this CPU's native code goes on when the other CPU hands back (NULL
 	// outside native code), and its block table.
 	void* jit_resume;

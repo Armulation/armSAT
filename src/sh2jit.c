@@ -106,11 +106,21 @@ static uint32_t* StubExitMem[2];
 static uint32_t* StubSwitch[2];    // x9: the state writer or 0, x30: where to go on
 static uint32_t* StubBoundary[2];  // a boundary's slow path: x9 the state writer or 0, x30 its compare
 static uint32_t* StubResume[2];
+// Ic: w1 a line's address; w0 = 0 when a way of its set holds it as memory does (sh2.h ic_way), the
+// lookup then done (the LRU bits, ic_ok, ic_ptr); 1 otherwise. StubIcProbe: only the search.
+static uint32_t* StubIcWay;
+static uint32_t* StubIcProbe;
+// Ic, a fetch's lookup out of line (w1 the address, w2 for Cmp the 32 bits compiled): a way's, else
+// sh2JitFetch's (Cmp: other bits leave as a fetch miss does, Pipe_IF and x29 bit 0). IcTry: a way's,
+// else sh2JitFetchIf's, w0 its result.
+static uint32_t* StubIcMiss[2];
+static uint32_t* StubIcMissCmp[2];
+static uint32_t* StubIcTry[2];
 // A helper called from a block (arguments in w1, w2; result in w0): the cached registers written
 // back before and loaded again after.
 static const void* const Helpers[] = {
 	sh2JitRead8, sh2JitRead16, sh2JitRead32, sh2JitRead16I, sh2JitRead32I,
-	sh2JitWrite8, sh2JitWrite16, sh2JitWrite32, sh2JitMacL, sh2JitLdcSr, sh2JitMacW,
+	sh2JitWrite8, sh2JitWrite16, sh2JitWrite32, sh2JitMacL, sh2JitLdcSr, sh2JitMacW, sh2JitFetch, sh2JitFetchIf, sh2JitStale,
 };
 #define NHELPERS (sizeof(Helpers) / sizeof(Helpers[0]))
 static uint32_t* StubHelper[2][NHELPERS];
@@ -125,6 +135,9 @@ static int32_t Turn;
 // Fastest: compiled code without the write-back, fetch and multiplier timing, and with the turn's
 // limit looked at only where a block ends.
 static bool Lean;
+// Balanced: instruction fetches go through the cache (sh2.c FetchLine). The code looks up a line
+// where it starts on it (sh2.h ic_ok: a lookup that would change nothing), or calls sh2JitFetch.
+static bool Ic;
 
 static uint32_t* Code;
 static uint32_t* CodeNext;   // the current chunk's hot (main path) part
@@ -333,10 +346,86 @@ static void makeStubs(void)
 	a64_ldr_w(e, 14, 19, OFF(FRT_WDT_NextTS));
 	a64_cmp_w(e, 13, 14);
 	toExit[nExit++] = a64_bcond(e, A64_GE);
+	if (Ic) {
+		// (Compiled code fetches through the cache, with instruction fills on.)
+		a64_mov_x_imm(e, 14, OFF(CCR));
+		a64_ldrb_w_reg(e, 13, 19, 14);
+		a64_mov_w_imm(e, 14, CCR_CE | CCR_ID);
+		a64_and_w(e, 13, 13, 14);
+		a64_cmp_w_imm(e, 13, CCR_CE);
+		toExit[nExit++] = a64_bcond(e, A64_NE);
+	}
 	a64_ldr_x(e, 13, 12, offsetof(struct Entry, code));
 	toExit[nExit++] = a64_cbz_x(e, 13);
 	a64_str_w(e, WZR, 19, OFF(jit_drop));
 	a64_br(e, 13);
+
+	// IcWay / IcProbe (x9-x17 and x30 are free here).
+	for (unsigned probe = 0; probe < 2; probe++) {
+		uint32_t* const entry = e->p;
+		a64_ubfm_w(e, 9, 1, 4, 9);
+		a64_add_x_lsl(e, 10, RC, 9, 4);
+		a64_mov_x_imm(e, 11, OFF(ic_way));
+		a64_add_x(e, 10, 10, 11);
+		a64_ldp_w(e, 11, 12, 10, 0);
+		a64_ldp_w(e, 13, 14, 10, 8);
+		uint32_t* found[4];
+		a64_cmp_w(e, 11, 1);
+		found[0] = a64_bcond(e, A64_EQ);
+		a64_cmp_w(e, 12, 1);
+		found[1] = a64_bcond(e, A64_EQ);
+		a64_cmp_w(e, 13, 1);
+		found[2] = a64_bcond(e, A64_EQ);
+		a64_cmp_w(e, 14, 1);
+		found[3] = a64_bcond(e, A64_EQ);
+		a64_mov_w_imm(e, 0, 1);
+		a64_ret(e);
+		if (probe) {
+			for (unsigned k = 0; k < 4; k++) {
+				a64_patch(found[k], e->p);
+			}
+			a64_mov_w_imm(e, 0, 0);
+			a64_ret(e);
+			StubIcProbe = entry;
+			continue;
+		}
+		uint32_t* common[4];
+		for (unsigned k = 0; k < 4; k++) {
+			a64_patch(found[k], e->p);
+			a64_mov_w_imm(e, 15, k);
+			a64_mov_w_imm(e, 16, sh2LruUpdate(k) & 0xFF);
+			a64_mov_w_imm(e, 17, sh2LruUpdate(k) >> 8);
+			common[k] = a64_b(e);
+		}
+		for (unsigned k = 0; k < 4; k++) {
+			a64_patch(common[k], e->p);
+		}
+		// The LRU bits.
+		a64_add_x(e, 10, RC, 9);
+		a64_mov_x_imm(e, 11, OFF(Cache_LRU));
+		a64_add_x(e, 10, 10, 11);
+		a64_ldrb_w(e, 12, 10, 0);
+		a64_and_w(e, 12, 12, 16);
+		a64_orr_w(e, 12, 12, 17);
+		a64_strb_w(e, 12, 10, 0);
+		// ic_ok[s] = the line; ic_ptr[s] = &Cache[s].Data[way]
+		a64_add_x_lsl(e, 10, RC, 9, 2);
+		a64_mov_x_imm(e, 11, OFF(ic_ok));
+		a64_add_x(e, 10, 10, 11);
+		a64_str_w(e, 1, 10, 0);
+		a64_add_x_lsl(e, 10, RC, 9, 6);
+		a64_add_x_lsl(e, 10, 10, 9, 4);
+		a64_add_x_lsl(e, 10, 10, 15, 4);
+		a64_mov_x_imm(e, 11, OFF(Cache) + offsetof(struct Sh2CacheEntry, Data));
+		a64_add_x(e, 10, 10, 11);
+		a64_add_x_lsl(e, 12, RC, 9, 3);
+		a64_mov_x_imm(e, 11, OFF(ic_ptr));
+		a64_add_x(e, 12, 12, 11);
+		a64_str_x(e, 10, 12, 0);
+		a64_mov_w_imm(e, 0, 0);
+		a64_ret(e);
+		StubIcWay = entry;
+	}
 
 	// Resume: a CPU's registers again after the other's turn, then on where it left (jit_back).
 	for (unsigned w = 0; w < 2; w++) {
@@ -528,6 +617,43 @@ static void makeStubs(void)
 		}
 	}
 
+	for (unsigned w = 0; w < 2; w++) {
+		unsigned hFetch = 0, hFetchIf = 0;
+		for (unsigned h = 0; h < NHELPERS; h++) {
+			hFetch = Helpers[h] == (const void*) sh2JitFetch ? h : hFetch;
+			hFetchIf = Helpers[h] == (const void*) sh2JitFetchIf ? h : hFetchIf;
+		}
+		for (unsigned kind = 0; kind < 3; kind++) {
+			uint32_t* const entry = e->p;
+			a64_stp_x_pre(e, 1, 2, SP, -32);
+			a64_str_x(e, 30, SP, 16);
+			a64_movn_w(e, 9, 0xF, 0);
+			a64_and_w(e, 1, 1, 9);
+			a64_patch(a64_bl(e), StubIcWay);
+			uint32_t* found = a64_cbz_w(e, 0);
+			a64_ldp_x(e, 1, 2, SP, 0);
+			a64_patch(a64_bl(e), StubHelper[w][kind == 2 ? hFetchIf : hFetch]);
+			uint32_t* same = NULL;
+			if (kind == 1) {
+				a64_ldr_x(e, 2, SP, 8);
+				a64_cmp_w(e, 0, 2);
+				same = a64_bcond(e, A64_EQ);
+				a64_lsr_w_imm(e, 15, 0, 16);
+				a64_str_w(e, 15, RC, OFF(Pipe_IF));
+				a64_mov_w_imm(e, 9, 1);
+				a64_orr_w(e, RSNAP, RSNAP, 9);
+			}
+			a64_patch(found, e->p);
+			if (same) {
+				a64_patch(same, e->p);
+			}
+			a64_ldr_x(e, 30, SP, 16);
+			a64_ldp_x_post(e, 1, 2, SP, 32);
+			a64_ret(e);
+			(kind == 0 ? StubIcMiss : kind == 1 ? StubIcMissCmp : StubIcTry)[w] = entry;
+		}
+	}
+
 	for (unsigned i = 0; i < nExit; i++) {
 		a64_patch(toExit[i], StubExit);
 	}
@@ -585,6 +711,13 @@ static void linkBranch(uint32_t* site, const void* to)
 }
 
 // A block was compiled: the places waiting for it branch to it.
+// Where a link goes in a block: past the check of IBuffer of one entered at PC & 2 (Ic).
+enum { IC_ENTRY_WORDS = 5 };
+static void* linkTarget(const struct Entry* en)
+{
+	return Ic && (en->pc & 2) ? (void*) ((uint32_t*) en->fast + IC_ENTRY_WORDS) : en->fast;
+}
+
 static void linksResolve(unsigned which, const struct Entry* en)
 {
 	if (LinkCount < 0 || !en->fast) {
@@ -594,7 +727,7 @@ static void linksResolve(unsigned which, const struct Entry* en)
 	while (*at >= 0) {
 		struct Link* l = &Links[*at];
 		if (l->which == which && l->pc == en->pc && l->pid == en->pipe_id && l->pif == en->pipe_if) {
-			linkBranch(l->site, en->fast);
+			linkBranch(l->site, linkTarget(en));
 			*at = l->next;
 		} else {
 			at = &l->next;
@@ -627,6 +760,7 @@ void sh2JitInit(const int32_t* next_event_ts)
 	}
 	Turn = satTurn();
 	Lean = satMode == SAT_MODE_FASTEST;
+	Ic = satMode == SAT_MODE_BALANCED;
 	satCodeDrop = dropCode;
 	memset(satCodeMap, 0, sizeof(satCodeMap));
 	memset(satCodeSmc, 0, sizeof(satCodeSmc));
@@ -715,7 +849,7 @@ struct State {
 };
 
 // Out-of-line pieces emitted after the block's main path.
-enum { TH_FMISS, TH_MAT, TH_EXITLAZY, TH_SLOW };
+enum { TH_FMISS, TH_MAT, TH_EXITLAZY, TH_SLOW, TH_ICMISS, TH_ICABORT, TH_ICSTALE, TH_ICENTRY };
 
 struct Thunk {
 	unsigned kind;
@@ -728,6 +862,11 @@ struct Thunk {
 	unsigned nsites;
 	uint32_t* adrs[4];
 	unsigned nadrs;
+	// ICMISS: the fetch's address, and (cmp) the 32 bits compiled for it. ICABORT: cmp, the step's
+	// timestamp and snapshot put back.
+	uint32_t addr;
+	uint32_t expect;
+	bool cmp;
 };
 
 struct Ctx {
@@ -738,7 +877,7 @@ struct Ctx {
 	uint32_t pageAddr;  // the SH-2 address x21 points at
 	uint32_t* fastEntry;
 	uint32_t* thunkStart;
-	struct Thunk thunks[BLOCK_MAX * 4 + 16];
+	struct Thunk thunks[BLOCK_MAX * 5 + 16];
 	unsigned nthunks;
 	uint32_t* memExits[BLOCK_MAX * 8 + 16];  // to the block's one ExitMem trampoline
 	uint32_t* memTramp;
@@ -756,6 +895,12 @@ struct Ctx {
 	// More of the work RAM's words its code depends on (the places it goes on to without fetching).
 	uint32_t marks[2 * BLOCK_MAX + 8];
 	unsigned nmarks;
+	// Ic: the cache lines this path through the block has looked up since a helper, each still the one
+	// its set last looked up (a lookup of it again changes nothing).
+	struct IcSeen {
+		uint32_t line[8];
+		unsigned n;
+	} icSeen;
 };
 
 // Whether the work RAM's code from A to A + n changes itself (sat.h satCodeSmc).
@@ -830,6 +975,8 @@ static void writeBack(struct Ctx* x)
 	}
 }
 
+static uint16_t wordAt(uint32_t A);
+
 // PC and the pipeline of a lazy state into memory: of the CPU at base, the snapshot in snap.
 static void writeStateAt(struct Ctx* x, const struct State* s, int base, int snap)
 {
@@ -841,6 +988,10 @@ static void writeStateAt(struct Ctx* x, const struct State* s, int base, int sna
 		a64_str_w(e, 9, base, OFF(Pipe_ID));
 		imm(x, 9, s->pif);
 		a64_str_w(e, 9, base, OFF(Pipe_IF));
+		if (Ic && (s->pc & 2)) {
+			imm(x, 9, (uint32_t) wordAt(s->pc - 2) << 16 | wordAt(s->pc));
+			a64_str_w(e, 9, base, OFF(IBuffer));
+		}
 		return;
 	}
 	a64_lsr_w_imm(e, 10, snap, 1);
@@ -851,6 +1002,11 @@ static void writeStateAt(struct Ctx* x, const struct State* s, int base, int sna
 	uint32_t* skip = a64_tbnz(e, snap, 0);
 	imm(x, 9, s->pif);
 	a64_str_w(e, 9, base, OFF(Pipe_IF));
+	if (Ic && (x->noFetch || s->pc == x->pageAddr + 4) && (s->pc & 2)) {
+		// (The fetch at PC takes its word from the 32 bits fetched before.)
+		imm(x, 9, (uint32_t) wordAt(s->pc - 2) << 16 | wordAt(s->pc));
+		a64_str_w(e, 9, base, OFF(IBuffer));
+	}
 	a64_patch(skip, e->p);
 }
 
@@ -860,9 +1016,40 @@ static void writeState(struct Ctx* x, const struct State* s)
 }
 
 // A memory access through a helper (arguments in w1, w2): the registers written back, then reloaded.
+static bool icKnown(const struct Ctx* x, uint32_t L)
+{
+	for (unsigned i = 0; i < x->icSeen.n; i++) {
+		if (x->icSeen.line[i] == L) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Line L looked up: the others of its set no longer the set's last.
+static void icSaw(struct Ctx* x, uint32_t L)
+{
+	struct IcSeen* const v = &x->icSeen;
+	unsigned n = 0;
+	for (unsigned i = 0; i < v->n; i++) {
+		if (((v->line[i] ^ L) & 0x3F0) || v->line[i] == L) {
+			v->line[n++] = v->line[i];
+		}
+	}
+	v->n = n;
+	if (!icKnown(x, L)) {
+		if (v->n == 8) {
+			memmove(v->line, v->line + 1, 7 * sizeof(v->line[0]));
+			v->n = 7;
+		}
+		v->line[v->n++] = L;
+	}
+}
+
 static void callHelper(struct Ctx* x, const void* fn)
 {
 	x->helped = true;
+	x->icSeen.n = 0;
 	for (unsigned h = 0; h < NHELPERS; h++) {
 		if (Helpers[h] == fn) {
 			a64_patch(a64_bl(&x->e), StubHelper[x->which][h]);
@@ -912,6 +1099,102 @@ static void fetchTiming(struct Ctx* x, uint32_t addr, bool forceFill)
 	tsStep(x);
 }
 
+// Ic: before the fetch through the cache of the 32 bits at addr, the line looked up (cmp: the bits
+// compared with expect after a lookup by sh2JitFetch, a different word leaving as a fetch miss does).
+static void icCheck(struct Ctx* x, uint32_t addr, bool cmp, uint32_t expect)
+{
+	struct A64* e = &x->e;
+	const uint32_t L = addr & ~0xFu;
+	if (icKnown(x, L)) {
+		return;
+	}
+	ld(x, 9, OFF(ic_ok) + 4 * ((addr >> 4) & 0x3F));
+	imm(x, 10, L);
+	a64_cmp_w(e, 9, 10);
+	struct Thunk* t = newThunk(x, TH_ICMISS);
+	t->site = a64_bcond(e, A64_NE);
+	t->back = e->p;
+	t->addr = addr & ~3u;
+	t->cmp = cmp;
+	t->expect = expect;
+	icSaw(x, L);
+}
+
+// Ic: icCheck() for a fetch whose words the code took when it was compiled (a branch's target, its
+// state not in memory): a line not looked up is by sh2JitFetchIf, and one the cache holds with other
+// words leaves at the step's start (ex) for the interpreter (restore: with the timestamp and snapshot
+// the step began with).
+static void icAbort(struct Ctx* x, uint32_t addr, struct Thunk* ex, bool restore)
+{
+	struct A64* e = &x->e;
+	const uint32_t L = addr & ~0xFu;
+	if (icKnown(x, L)) {
+		return;
+	}
+	ld(x, 9, OFF(ic_ok) + 4 * ((addr >> 4) & 0x3F));
+	imm(x, 10, L);
+	a64_cmp_w(e, 9, 10);
+	struct Thunk* t = newThunk(x, TH_ICABORT);
+	t->site = a64_bcond(e, A64_NE);
+	t->back = e->p;
+	t->addr = addr & ~3u;
+	t->exitThunk = ex - x->thunks;
+	t->cmp = restore;
+	icSaw(x, L);
+}
+
+// Ic: at the start of a step that fetches at T and T + 2 after another fetch, with the words there
+// taken when the code was compiled: when their lines aren't noted, the step is left to the
+// interpreter (ex) if the cache holds either with other words, before any lookup.
+static void icStale(struct Ctx* x, uint32_t T, struct Thunk* ex)
+{
+	struct A64* e = &x->e;
+	struct Thunk* t = newThunk(x, TH_ICSTALE);
+	for (uint32_t a = T; a <= T + 2; a += 2) {
+		if (a != T && (a & ~0xFu) == (T & ~0xFu)) {
+			break;
+		}
+		if (icKnown(x, a & ~0xFu)) {
+			continue;
+		}
+		ld(x, 9, OFF(ic_ok) + 4 * ((a >> 4) & 0x3F));
+		imm(x, 10, a & ~0xFu);
+		a64_cmp_w(e, 9, 10);
+		t->sites[t->nsites++] = a64_bcond(e, A64_NE);
+	}
+	t->back = e->p;
+	t->addr = T;
+	t->exitThunk = ex - x->thunks;
+}
+
+// Ic: the 32 bits at addr from its cache line into w9 and IBuffer (after icCheck).
+static void icWord(struct Ctx* x, uint32_t addr)
+{
+	struct A64* e = &x->e;
+	a64_ldr_x(e, 16, RC, OFF(ic_ptr) + 8 * ((addr >> 4) & 0x3F));
+	a64_ldr_w(e, 9, 16, addr & 0xC);
+	st(x, 9, OFF(IBuffer));
+}
+
+// Ic: the fetch at addr (forceFill: FetchIF_ForceIBufferFill()) with its timing, the word into w15.
+static void fetchConstIc(struct Ctx* x, uint32_t addr, bool forceFill)
+{
+	struct A64* e = &x->e;
+	if (forceFill || !(addr & 2)) {
+		icCheck(x, addr, false, 0);
+		fetchTiming(x, addr, forceFill);
+		icWord(x, addr);
+		if (addr & 2) {
+			a64_uxth_w(e, 15, 9);
+		} else {
+			a64_lsr_w_imm(e, 15, 9, 16);
+		}
+	} else {
+		fetchTiming(x, addr, false);
+		a64_ldrh_w(e, 15, RC, OFF(IBuffer));
+	}
+}
+
 // DoIDIF() inside the block: the snapshot of EPending, the fetch at addr checked against the
 // compiled word (a different word: Pipe_IF written, x29 bit 0 set, the boundary leaves).
 static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want, bool intPrevent)
@@ -927,11 +1210,24 @@ static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want, bool intPrev
 	} else {
 		a64_mov_w(e, RSNAP, REP);
 	}
+	if (Ic && !(addr & 2)) {
+		icCheck(x, addr, x->noFetch, (uint32_t) want << 16 | wordAt(addr + 2));
+	}
 	fetchTiming(x, addr, false);
 	if (x->noFetch) {
 		return;
 	}
-	a64_ldrh_w(e, 15, RPAGE, addr - x->pageAddr);
+	if (!Ic) {
+		a64_ldrh_w(e, 15, RPAGE, addr - x->pageAddr);
+	} else if ((addr & 2) && addr == x->pageAddr + 4) {
+		// (The block's first fetch: its word was checked where the block was entered.)
+		return;
+	} else if (!(addr & 2)) {
+		icWord(x, addr);
+		a64_lsr_w_imm(e, 15, 9, 16);
+	} else {
+		a64_ldrh_w(e, 15, RC, OFF(IBuffer));
+	}
 	imm(x, 9, want);
 	a64_cmp_w(e, 15, 9);
 	struct Thunk* t = newThunk(x, TH_FMISS);
@@ -1013,7 +1309,7 @@ static void emitChainOrExit(struct Ctx* x, uint32_t pc, unsigned what, const str
 		a64(e, 0xD503201F);  // nop, or the branch
 		if (!e->full) {
 			if (en->fast && en->pc == pc && en->pipe_id == pid && en->pipe_if == pif) {
-				linkBranch(site, en->fast);
+				linkBranch(site, linkTarget(en));
 			} else if (LinkCount >= 0 && LinkCount < LINKS) {
 				struct Link* l = &Links[LinkCount];
 				l->site = site;
@@ -1073,6 +1369,61 @@ static void emitThunksCold(struct Ctx* x)
 	for (unsigned i = 0; i < x->nthunks; i++) {
 		struct Thunk* t = &x->thunks[i];
 		switch (t->kind) {
+		case TH_ICENTRY:
+			// (The state is in memory: the interpreter's step.)
+			a64_patch(t->site, e->p);
+			a64_mov_w_imm(e, 9, 1);
+			st(x, 9, OFF(jit_icstep));
+			a64_patch(a64_b(e), x->memTramp);
+			break;
+		case TH_ICMISS:
+			a64_patch(t->site, e->p);
+			imm(x, 1, t->addr);
+			if (t->cmp) {
+				imm(x, 2, t->expect);
+			}
+			a64_patch(a64_bl(e), (t->cmp ? StubIcMissCmp : StubIcMiss)[x->which]);
+			a64_patch(a64_b(e), t->back);
+			break;
+		case TH_ICSTALE: {
+			for (unsigned k = 0; k < t->nsites; k++) {
+				a64_patch(t->sites[k], e->p);
+			}
+			uint32_t* slow[2];
+			unsigned nslow = 0;
+			for (uint32_t a = t->addr; a <= t->addr + 2; a += 2) {
+				if (a != t->addr && (a & ~0xFu) == (t->addr & ~0xFu)) {
+					break;
+				}
+				imm(x, 1, a & ~0xFu);
+				a64_patch(a64_bl(e), StubIcProbe);
+				slow[nslow++] = a64_cbnz_w(e, 0);
+			}
+			a64_patch(a64_b(e), t->back);
+			for (unsigned k = 0; k < nslow; k++) {
+				a64_patch(slow[k], e->p);
+			}
+			imm(x, 1, t->addr);
+			callHelper(x, (const void*) sh2JitStale);
+			a64_patch(a64_cbz_w(e, 0), t->back);
+			a64_mov_w_imm(e, 9, 1);
+			st(x, 9, OFF(jit_icstep));
+			a64_patch(a64_b(e), x->thunks[t->exitThunk].back);
+			break;
+		}
+		case TH_ICABORT:
+			a64_patch(t->site, e->p);
+			imm(x, 1, t->addr);
+			a64_patch(a64_bl(e), StubIcTry[x->which]);
+			a64_patch(a64_cbz_w(e, 0), t->back);
+			if (t->cmp) {
+				ld(x, RTS, OFF(jit_ts0));
+				ld(x, RSNAP, OFF(jit_snap0));
+			}
+			a64_mov_w_imm(e, 9, 1);
+			st(x, 9, OFF(jit_icstep));
+			a64_patch(a64_b(e), x->thunks[t->exitThunk].back);
+			break;
 		case TH_FMISS:
 			a64_patch(t->site, e->p);
 			st(x, 15, OFF(Pipe_IF));
@@ -1830,7 +2181,7 @@ static uint16_t wordAt(uint32_t A)
 // Code where the fast map is plain memory: the BIOS and work RAM, cached or cache-through.
 static bool compilableAddr(uint32_t A)
 {
-	if ((A >> 29) > 1) {
+	if ((A >> 29) > (Ic ? 0 : 1)) {
 		return false;
 	}
 	A &= 0x07FFFFFF;
@@ -1845,9 +2196,14 @@ static bool inPage(const struct Ctx* x, uint32_t A)
 
 // The fetch at a target known at run time (w5 = the address, even, below 0x80000000): its timing
 // (FetchIF, or FetchIF_ForceIBufferFill) and the word into w15.
+static void fetchDynamicIc(struct Ctx* x, int addrReg, bool forceFill);
 static void fetchDynamic(struct Ctx* x, int addrReg, bool forceFill)
 {
 	struct A64* e = &x->e;
+	if (Ic) {
+		fetchDynamicIc(x, addrReg, forceFill);
+		return;
+	}
 	if (Lean) {
 	} else if (!forceFill) {
 		// FetchIF(): timestamp < MA_until - ((PC & 2) << 28)
@@ -1865,6 +2221,63 @@ static void fetchDynamic(struct Ctx* x, int addrReg, bool forceFill)
 	a64_lsr_w_imm(e, 9, addrReg, SH7095_EXT_MAP_GRAN_BITS);
 	a64_ldr_x_reg_lsl3(e, 16, 16, 9);
 	a64_ldrh_w_reg(e, 15, 16, addrReg);
+}
+
+// fetchDynamic() through the cache: the line looked up (or sh2JitFetch, the address register kept in
+// memory over it), the 32 bits from it into IBuffer, then the timing; a fetch at PC & 2 (not forced)
+// takes its word from IBuffer.
+static void fetchDynamicIc(struct Ctx* x, int r, bool forceFill)
+{
+	struct A64* e = &x->e;
+	uint32_t* odd = forceFill ? NULL : a64_tbnz(e, r, 1);
+	a64_ubfm_w(e, 9, r, 4, 9);
+	a64_add_x_lsl(e, 16, RC, 9, 2);
+	a64_ldr_w(e, 10, 16, OFF(ic_ok));
+	a64_movn_w(e, 11, 0xF, 0);
+	a64_and_w(e, 11, r, 11);
+	a64_cmp_w(e, 10, 11);
+	uint32_t* miss = a64_bcond(e, A64_NE);
+	uint32_t* const back = e->p;
+	a64_ubfm_w(e, 9, r, 4, 9);
+	a64_add_x_lsl(e, 16, RC, 9, 3);
+	a64_ldr_x(e, 16, 16, OFF(ic_ptr));
+	a64_mov_w_imm(e, 11, 0xC);
+	a64_and_w(e, 10, r, 11);
+	a64_ldr_w_reg(e, 9, 16, 10);
+	st(x, 9, OFF(IBuffer));
+	a64_cmp_w(e, RTS, RMA);
+	a64_csel_w(e, RTS, RMA, RTS, A64_LT);
+	tsStep(x);
+	a64_lsr_w_imm(e, 15, 9, 16);
+	if (forceFill) {
+		a64_uxth_w(e, 10, 9);
+	}
+	uint32_t* done = a64_b(e);
+	// The lookup: a way holding the line as memory does, else the helper.
+	a64_patch(miss, e->p);
+	st(x, r, OFF(jit_ictmp));
+	a64_movn_w(e, 1, 0x3, 0);
+	a64_and_w(e, 1, r, 1);
+	a64_patch(a64_bl(e), StubIcMiss[x->which]);
+	x->icSeen.n = 0;
+	ld(x, r, OFF(jit_ictmp));
+	a64_patch(a64_b(e), back);
+	if (odd) {
+		a64_patch(odd, e->p);
+		// FetchIF(): timestamp < MA_until - 0x20000000 (PC & 2)
+		a64_cmp_w(e, RTS, RMAK);
+		a64_csel_w(e, RTS, RMA, RTS, A64_LT);
+		tsStep(x);
+		a64_ldrh_w(e, 15, RC, OFF(IBuffer));
+	}
+	a64_patch(done, e->p);
+	if (forceFill) {
+		// (A target at PC & 2: its word is the low half.)
+		a64_mov_w_imm(e, 11, 2);
+		a64_tst_w(e, r, 11);
+		a64_csel_w(e, 15, 10, 15, A64_NE);
+	}
+	x->icSeen.n = 0;
 }
 
 // After a delayed branch has set Pipe_ID (the slot, marked), Pipe_IF (the target's word) and
@@ -1885,7 +2298,9 @@ static void emitSlotAndOn(struct Ctx* x, uint32_t constTarget, uint16_t slotWord
 	a64_orr_w(e, 10, 10, 11);
 	a64_orr_w(e, 10, 10, REP);
 	st(x, 10, OFF(Pipe_ID));
-	if (constTarget != ~0u) {
+	if (constTarget != ~0u && Ic) {
+		fetchConstIc(x, constTarget + 2, false);
+	} else if (constTarget != ~0u) {
 		fetchTiming(x, constTarget + 2, false);
 		a64_mov_x_imm(e, 16, SH7095_FastMap[(constTarget + 2) >> SH7095_EXT_MAP_GRAN_BITS] + constTarget + 2);
 		a64_ldrh_w(e, 15, 16, 0);
@@ -1944,8 +2359,11 @@ static void emitSlotLazy(struct Ctx* x, uint32_t T, uint16_t slotWord)
 {
 	const unsigned slotOp = Decode[slotWord];
 	const struct State inSlot = { true, T + 2, slotWord | (uint32_t) (Decode[slotWord] | 0x80) << 24, wordAt(T), true };
-	emitLoopWork(x, &inSlot, leanBoundary(x, slotOp));
+	struct Thunk* ex = emitLoopWork(x, &inSlot, leanBoundary(x, slotOp));
 	stat(x, ST_INSTR);
+	if (Ic && !((T + 2) & 2)) {
+		icAbort(x, T + 2, ex, false);
+	}
 	// (The slot's step takes stock of the pending exceptions and fetches at T + 2 before its body.)
 	a64_mov_w(&x->e, RSNAP, REP);
 	fetchTiming(x, T + 2, false);
@@ -1980,6 +2398,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.cold.end = ColdEnd;
 	// (A game that keeps writing over its code gets the compare back.)
 	x.noFetch = StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000 && !smcNear(A0, BLOCK_MAX * 2 + 8);
+	x.icSeen.n = 0;
 	const int32_t link0 = LinkCount;
 	uint32_t* const start = CodeNext;
 	struct A64* e = &x.e;
@@ -1987,6 +2406,21 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	// Full entry: the registers from memory; fast entry: only x21.
 	reloadRegs(&x);
 	x.fastEntry = e->p;
+	if (Ic && (c->PC & 2)) {
+		// The word at PC is taken from IBuffer: with the state from memory, checked (IC_ENTRY_WORDS;
+		// a link from a block that took it as compiled goes past).
+		ld(&x, 9, OFF(IBuffer));
+		const uint32_t want = (uint32_t) wordAt(c->PC - 2) << 16 | wordAt(c->PC);
+		a64_movz_w(e, 10, want & 0xFFFF, 0);
+		a64_movk_w(e, 10, want >> 16, 1);
+		a64_cmp_w(e, 9, 10);
+		struct Thunk* t = newThunk(&x, TH_ICENTRY);
+		t->site = a64_bcond(e, A64_NE);
+	}
+	if (Ic) {
+		// (Nothing is pending where a block starts; an exit at its first step writes the snapshot.)
+		a64_mov_w(e, RSNAP, WZR);
+	}
 	setPage(&x);
 
 	unsigned count = 0;
@@ -2046,7 +2480,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 						a64_add_w(e, 5, 5, 9);
 					}
 				}
-				imm(&x, 9, 0x80000001);
+				imm(&x, 9, Ic ? 0xE0000001 : 0x80000001);
 				a64_tst_w(e, 5, 9);
 				if (!exBefore) {
 					exBefore = lazyExit(&x, &before, NULL);
@@ -2059,7 +2493,17 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 			}
 			if (lazyTarget(&x, constTarget)) {
 				// (The instruction's cycle and the fetch at the target.)
+				if (Ic) {
+					if (!exBefore) {
+						exBefore = lazyExit(&x, &before, NULL);
+					}
+					st(&x, RTS, OFF(jit_ts0));
+					st(&x, RSNAP, OFF(jit_snap0));
+				}
 				tsStep(&x);
+				if (Ic) {
+					icAbort(&x, constTarget, exBefore, true);
+				}
 				fetchTiming(&x, constTarget, true);
 				count++;
 				emitSlotLazy(&x, constTarget, w1);
@@ -2069,7 +2513,10 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 			imm(&x, 9, w1 | ((uint32_t) (Decode[w1] | 0x80) << 24));
 			st(&x, 9, OFF(Pipe_ID));
 			a64_add_w_imm(e, RTS, RTS, 1);
-			if (constTarget != ~0u) {
+			if (constTarget != ~0u && Ic) {
+				fetchConstIc(&x, constTarget, true);
+				imm(&x, 9, constTarget + 2);
+			} else if (constTarget != ~0u) {
 				fetchTiming(&x, constTarget, true);
 				a64_mov_x_imm(e, 16, SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget);
 				a64_ldrh_w(e, 15, 16, 0);
@@ -2150,6 +2597,21 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				st(&x, 10, OFF(MACH));
 			}
 		} else {
+			const bool isBf = op == OP_BF || op == OP_BT || op == OP_BF_S || op == OP_BT_S;
+			const bool lz = isBf && lazyTarget(&x, constTarget);
+			const bool bfLazy = Ic && lz;
+			if (bfLazy) {
+				if (!exBefore) {
+					exBefore = lazyExit(&x, &before, NULL);
+				}
+				icStale(&x, constTarget, exBefore);
+				st(&x, RTS, OFF(jit_ts0));
+				st(&x, RSNAP, OFF(jit_snap0));
+				// (A lookup by the helper here would be done twice if the target's check left.)
+				if (!((A + 4) & 2)) {
+					icAbort(&x, A + 4, exBefore, false);
+				}
+			}
 			emitDoIDIF(&x, A + 4, w2, false);
 			if (op == OP_BF || op == OP_BT || op == OP_BF_S || op == OP_BT_S) {
 				ld(&x, 10, OFF(SR));
@@ -2157,10 +2619,17 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				uint32_t* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
 				const uint16_t wbDone = x.wbDone;
 				const bool helped = x.helped;
+				const struct IcSeen icSeen = x.icSeen;
 				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
-				if (lazyTarget(&x, constTarget)) {
+				if (bfLazy) {
+					icAbort(&x, constTarget, exBefore, true);
+				}
+				if (lz) {
 					if (op == OP_BF || op == OP_BT) {
 						fetchTiming(&x, constTarget, true);
+						if (bfLazy && !((constTarget + 2) & 2)) {
+							icAbort(&x, constTarget + 2, exBefore, true);
+						}
 						fetchTiming(&x, constTarget + 2, false);
 						emitOnLazy(&x, constTarget, true);
 					} else {
@@ -2169,17 +2638,26 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 					}
 				} else if (op == OP_BF || op == OP_BT) {
 					// Branch(): the fetch at the target, PC on, DoIDIF at target + 2; the state into memory.
-					fetchTiming(&x, constTarget, true);
-					a64_mov_x_imm(e, 16, host);
-					a64_ldrh_w(e, 10, 16, 0);
+					if (Ic) {
+						fetchConstIc(&x, constTarget, true);
+						a64_mov_w(e, 10, 15);
+					} else {
+						fetchTiming(&x, constTarget, true);
+						a64_mov_x_imm(e, 16, host);
+						a64_ldrh_w(e, 10, 16, 0);
+					}
 					a64_mov_x_imm(e, 17, (uintptr_t) Decode);
 					a64_ldrb_w_reg(e, 11, 17, 10);
 					a64_lsl_w_imm(e, 11, 11, 24);
 					a64_orr_w(e, 10, 10, 11);
 					a64_orr_w(e, 10, 10, REP);
 					st(&x, 10, OFF(Pipe_ID));
-					fetchTiming(&x, constTarget + 2, false);
-					a64_ldrh_w(e, 15, 16, 2);
+					if (Ic) {
+						fetchConstIc(&x, constTarget + 2, false);
+					} else {
+						fetchTiming(&x, constTarget + 2, false);
+						a64_ldrh_w(e, 15, 16, 2);
+					}
 					st(&x, 15, OFF(Pipe_IF));
 					imm(&x, 9, constTarget + 4);
 					st(&x, 9, OFF(PC));
@@ -2191,9 +2669,13 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 					// the target, then the slot's step.
 					imm(&x, 9, w1 | ((uint32_t) (Decode[w1] | 0x80) << 24));
 					st(&x, 9, OFF(Pipe_ID));
-					fetchTiming(&x, constTarget, true);
-					a64_mov_x_imm(e, 16, host);
-					a64_ldrh_w(e, 15, 16, 0);
+					if (Ic) {
+						fetchConstIc(&x, constTarget, true);
+					} else {
+						fetchTiming(&x, constTarget, true);
+						a64_mov_x_imm(e, 16, host);
+						a64_ldrh_w(e, 15, 16, 0);
+					}
 					st(&x, 15, OFF(Pipe_IF));
 					imm(&x, 9, constTarget + 2);
 					st(&x, 9, OFF(PC));
@@ -2202,6 +2684,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				a64_patch(notTaken, e->p);
 				x.wbDone = wbDone;
 				x.helped = helped;
+				x.icSeen = icSeen;
 			} else if (isPcRelOp(op)) {
 				emitPcRel(&x, op, w, A + 4);
 			} else {
@@ -2270,6 +2753,10 @@ static struct Entry* lookupOrCompile(struct Sh2* c, unsigned which, bool mayFlus
 	if ((c->Pipe_ID & 0x80FF0000) != 0) {
 		return NULL;
 	}
+	if (Ic && ((c->CCR & (CCR_CE | CCR_ID)) != CCR_CE || ((c->PC & 2) && (!compilableAddr(c->PC - 4) || c->IBuffer != ((uint32_t) wordAt(c->PC - 2) << 16 | wordAt(c->PC)))))) {
+		// (Compiled code fetches through the cache and takes a word at PC & 2 from what memory holds.)
+		return NULL;
+	}
 	struct Entry* en = &Table[which][TABLE_INDEX(c->PC)];
 	if (LIKELY(en->code && en->pc == c->PC && en->pipe_id == c->Pipe_ID && en->pipe_if == c->Pipe_IF)) {
 		return en;
@@ -2300,6 +2787,12 @@ static struct Entry* lookupOrCompile(struct Sh2* c, unsigned which, bool mayFlus
 bool sh2JitRun(struct Sh2* c, unsigned which)
 {
 	if (UNLIKELY(c->timestamp >= c->FRT_WDT_NextTS)) {
+		noteInterp(c);
+		return false;
+	}
+	if (UNLIKELY(c->jit_icstep)) {
+		// (Native code left a step to the interpreter: a fetch from a line not looked up.)
+		c->jit_icstep = 0;
 		noteInterp(c);
 		return false;
 	}
