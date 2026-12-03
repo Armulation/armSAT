@@ -2127,7 +2127,9 @@ static INLINE void MixNeonSetup(struct MixNeon* n, const uint64_t back_pix)
 	}
 }
 
-static INLINE bool MixNeon4(const struct MixNeon* n, const bool rbgdualen, const uint64_t* const* src, const uint32_t i, uint32_t* target)
+// cc: the color calculation too, without line color or a special mode (MixIt's, with the layer under
+// the top one: the null pixel at first, and a sprite shadow pixel never).
+static INLINE bool MixNeon4(const struct MixNeon* n, const bool rbgdualen, const bool cc, const bool ccrtmd, const bool ccmd, const uint64_t* const* src, const uint32_t i, uint32_t* target)
 {
 	uint32x4_t rank = vdupq_n_u32(7), flags = n->backFlags, rgb = n->backRgb;
 	for (unsigned k = rbgdualen ? 3 : 0; k < 6; k++) {
@@ -2139,8 +2141,46 @@ static INLINE bool MixNeon4(const struct MixNeon* n, const bool rbgdualen, const
 		flags = vbslq_u32(over, f, flags);
 		rgb = vbslq_u32(over, c, rgb);
 	}
-	if (vmaxvq_u32(vtstq_u32(flags, vdupq_n_u32((1u << PIX_CCE_SHIFT) | (1u << PIX_DOSHAD_SHIFT))))) {
+	const uint32x4_t cce = vtstq_u32(flags, vdupq_n_u32(1u << PIX_CCE_SHIFT));
+	if (!cc) {
+		if (vmaxvq_u32(vtstq_u32(flags, vdupq_n_u32((1u << PIX_CCE_SHIFT) | (1u << PIX_DOSHAD_SHIFT))))) {
+			return false;
+		}
+	} else if (vmaxvq_u32(vorrq_u32(vtstq_u32(flags, vdupq_n_u32(1u << PIX_DOSHAD_SHIFT)), vandq_u32(cce, vtstq_u32(flags, vdupq_n_u32(1u << PIX_LCE_SHIFT)))))) {
 		return false;
+	} else if (vmaxvq_u32(cce)) {
+		// The layer under the top one: the back pixel when it isn't the top, else the null pixel.
+		const uint32x4_t backUnder = vcgtq_u32(rank, vdupq_n_u32(7));
+		uint32x4_t rank2 = vbslq_u32(backUnder, vdupq_n_u32(7), vdupq_n_u32(6));
+		uint32x4_t flags2 = vandq_u32(backUnder, n->backFlags), rgb2 = vandq_u32(backUnder, n->backRgb);
+		for (unsigned k = rbgdualen ? 3 : 0; k < 6; k++) {
+			const uint32x4_t a = vreinterpretq_u32_u64(vld1q_u64(src[k] + i)), b = vreinterpretq_u32_u64(vld1q_u64(src[k] + i + 2));
+			const uint32x4_t f = vuzp1q_u32(a, b), c = vuzp2q_u32(a, b);
+			const uint32x4_t r = vaddq_u32(vandq_u32(vshrq_n_u32(f, PIX_PRIO_TEST_SHIFT), vdupq_n_u32(0xFF)), vdupq_n_u32(k));
+			uint32x4_t over = vandq_u32(vcgtq_u32(r, rank2), vcltq_u32(r, rank));
+			if (k == 5) {
+				over = vbicq_u32(over, vtstq_u32(f, vdupq_n_u32(1u << PIX_DOSHAD_SHIFT)));
+			}
+			rank2 = vbslq_u32(over, r, rank2);
+			flags2 = vbslq_u32(over, f, flags2);
+			rgb2 = vbslq_u32(over, c, rgb2);
+		}
+		const uint8x16_t fore = vreinterpretq_u8_u32(rgb), sec = vreinterpretq_u8_u32(rgb2);
+		uint8x16_t mixed;
+		if (ccmd) {
+			mixed = vqaddq_u8(fore, sec);
+		} else {
+			const uint32x4_t fr = veorq_u32(vshrq_n_u32(ccrtmd ? flags2 : flags, PIX_CCRATIO_SHIFT), vdupq_n_u32(0x1F));
+			if (vmaxvq_u32(fr) > 0x1F) {
+				return false;
+			}
+			const uint8x16_t frb = vreinterpretq_u8_u32(vmulq_n_u32(fr, 0x01010101));
+			const uint8x16_t srb = vreinterpretq_u8_u32(vmulq_n_u32(vsubq_u32(vdupq_n_u32(0x20), fr), 0x01010101));
+			const uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(fore), vget_low_u8(frb)), vget_low_u8(sec), vget_low_u8(srb));
+			const uint16x8_t hi = vmlal_high_u8(vmull_high_u8(fore, frb), sec, srb);
+			mixed = vcombine_u8(vshrn_n_u16(lo, 5), vshrn_n_u16(hi, 5));
+		}
+		rgb = vbslq_u32(cce, vreinterpretq_u32_u8(mixed), rgb);
 	}
 	// The color offset (a channel goes up or down, to its end at most).
 	const uint32x4_t coe = vtstq_u32(flags, vdupq_n_u32(1u << PIX_COE_SHIFT)), sel = vtstq_u32(flags, vdupq_n_u32(1u << PIX_COSEL_SHIFT));
@@ -2194,7 +2234,7 @@ static INLINE void T_MixIt(const bool TA_rbgdualen, const unsigned TA_Special, c
 	for (uint32_t i = 0; LIKELY(i < w); i++) {
 #if defined(__aarch64__)
 		// (Not with the gradation, whose blur runs from pixel to pixel.)
-		if (TA_Special != MIXIT_SPECIAL_GRAD && !(i & 3) && i + 4 <= w && MixNeon4(&neon, TA_rbgdualen, neonSrc, i, target)) {
+		if (TA_Special != MIXIT_SPECIAL_GRAD && !(i & 3) && i + 4 <= w && MixNeon4(&neon, TA_rbgdualen, TA_Special == MIXIT_SPECIAL_NONE, TA_CCRTMD, TA_CCMD, neonSrc, i, target)) {
 			i += 3;
 			continue;
 		}
