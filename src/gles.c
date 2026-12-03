@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "gles.h"
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 #include "vkgl.h"
 #endif
 
@@ -209,7 +209,7 @@ struct Gles* glesCreateShared(char* error, size_t errorSize) {
 struct Gles* glesCreateContext(char* error, size_t errorSize) {
 	struct Gles* g = calloc(1, sizeof *g);
 	if (!g) return NULL;
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 	if (vulkanContexts) {
 		g->vulkan = true;
 		g->ownsVulkan = !vkglActive();
@@ -229,7 +229,7 @@ struct Gles* glesCreateContext(char* error, size_t errorSize) {
 }
 
 void* glesProc(struct Gles* g, const char* name) {
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 	if (g->vulkan) return vkglProc(name);
 #endif
 	return lookup(g, name);
@@ -251,7 +251,7 @@ void glesRelease(struct Gles* g) {
 
 void glesDestroy(struct Gles* g) {
 	if (!g) return;
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 	if (g->vulkan) {
 		if (g->ownsVulkan) vkglDestroy();
 		free(g);

@@ -1,8 +1,8 @@
-# magSAT
+# armSAT
 
 A Sega Saturn emulator for ARM and x86 handhelds and desktops, in progress. It follows Mednafen's
 Saturn emulation for accuracy, ported to C, with Balanced and Fast modes that loosen its timing for
-speed, as magPSX has. See `docs/ROADMAP.md`.
+speed, as armPSX has. See `docs/ROADMAP.md`.
 
 ## What comes from where
 
@@ -11,7 +11,7 @@ speed, as magPSX has. See `docs/ROADMAP.md`.
   kept. Mednafen's per-disc table (region, cartridge, workarounds) is kept by product code, without
   titles (`src/gamedb.inc`, made by `tools/gen_gamedb.py`).
 - The disc reader (`.cue/.bin`, `.ccd/.img`, `.iso`, a `.zip` of any of those read in place, `.chd`,
-  `.m3u`) comes from magPSX; CHD support uses libchdr
+  `.m3u`) comes from armPSX; CHD support uses libchdr
   (BSD-3-Clause) in `deps/libchdr`.
 
 ## Building
@@ -19,7 +19,7 @@ speed, as magPSX has. See `docs/ROADMAP.md`.
     cmake -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build
 
-This builds the libretro core, `magsat_libretro.so` (with `libretro/magsat_libretro.info`), and
+This builds the libretro core, `armsat_libretro.so` (with `libretro/armsat_libretro.info`), and
 `satrun`, a command-line runner:
 
     ./build/satrun mpr-17933.bin 600 [game.chd]
@@ -45,15 +45,15 @@ The core's Mode option (it takes effect on the next start; `SATRUN_MODE` for `sa
 - **Fastest:** Fast without the timing the other modes share. With the recompiler, an instruction
   takes one cycle whatever it would wait on, the work RAM is read and written in line, and an SH-2's
   turn ends only where a block of code does. The VDP1 takes an estimate of its drawing's time, and
-  with the software renderer its drawing runs on a thread of its own (`MAGSAT_VDP1THREAD=0` keeps it
+  with the software renderer its drawing runs on a thread of its own (`ARMSAT_VDP1THREAD=0` keeps it
   on the emulation's thread, with the same results). It trades accuracy for speed: its results are not checked against the
   other modes, and it is still being built.
 
 In Fast and Fastest the sound CPU and chip run on a thread of their own, with the same results as on
-the emulation's thread (`MAGSAT_SOUNDTHREAD=0` keeps them there).
+the emulation's thread (`ARMSAT_SOUNDTHREAD=0` keeps them there).
 
-On AArch64 the SH-2s and the SCU DSP's programs are recompiled in every mode (`MAGSAT_JIT=0` and
-`MAGSAT_DSPJIT=0` leave them to the interpreter). The DSP's recompiler has the interpreter's results.
+On AArch64 the SH-2s and the SCU DSP's programs are recompiled in every mode (`ARMSAT_JIT=0` and
+`ARMSAT_DSPJIT=0` leave them to the interpreter). The DSP's recompiler has the interpreter's results.
 
 ## License
 

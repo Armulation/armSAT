@@ -1546,9 +1546,9 @@ void VDP1_Init(void)
 		spr_w_shift_tab[i] = (7 - i) / 3;
 	}
 	SS_SetPhysMemMap(0x05C00000, 0x05C7FFFF, VRAM, sizeof(VRAM), true);
-	// (MAGSAT_VDP1THREAD=0 keeps the drawing on the emulation's thread, with the same results.)
+	// (ARMSAT_VDP1THREAD=0 keeps the drawing on the emulation's thread, with the same results.)
 	V1Allowed = satMode == SAT_MODE_FASTEST;
-	V1Threaded = sysconf(_SC_NPROCESSORS_ONLN) >= 3 && !(getenv("MAGSAT_VDP1THREAD") && !atoi(getenv("MAGSAT_VDP1THREAD")));
+	V1Threaded = sysconf(_SC_NPROCESSORS_ONLN) >= 3 && !(getenv("ARMSAT_VDP1THREAD") && !atoi(getenv("ARMSAT_VDP1THREAD")));
 	vb_status = false;
 	hb_status = false;
 	lastts = 0;

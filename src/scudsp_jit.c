@@ -520,7 +520,7 @@ void dspJitFlush(void)
 
 void dspJitInit(void)
 {
-	const char* env = getenv("MAGSAT_DSPJIT");
+	const char* env = getenv("ARMSAT_DSPJIT");
 	dspJitOn = env ? atoi(env) : 1;
 	if (!dspJitOn) {
 		return;

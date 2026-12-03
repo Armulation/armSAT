@@ -1,16 +1,16 @@
-# What the standalone app (Magulators' app/) is for this core: its names, Android package, look and the
+# What the standalone app (Armulators' app/) is for this core: its names, Android package, look and the
 # games it opens. CMake writes them into app-info.h for the C code.
-set(APP_ID magsat)
-set(APP_NAME magSAT)
-set(APP_WORDMARK MAGSAT)
+set(APP_ID armsat)
+set(APP_NAME armSAT)
+set(APP_WORDMARK ARMSAT)
 set(APP_ACCENT Gray)
-set(APP_JAVA_PACKAGE org.magsat.app)
-set(APP_JAVA_CLASS Magsat)
+set(APP_JAVA_PACKAGE org.armsat.app)
+set(APP_JAVA_CLASS Armsat)
 # Its version, and how it's built: the CMake option that turns it on, and its target.
 set(APP_VERSION 0.1)
-set(APP_BUILD_OPTION MAGSAT_APP)
-set(APP_BUILD_TARGET magsat-app)
-set(APP_BUILD_ARGS -DMAGSAT_VULKAN=ON)
+set(APP_BUILD_OPTION ARMSAT_APP)
+set(APP_BUILD_TARGET armsat-app)
+set(APP_BUILD_ARGS -DARMSAT_VULKAN=ON)
 # For the desktop: what it is, and the files it opens.
 set(APP_COMMENT "Sega Saturn emulator")
 set(APP_MIME application/x-cue application/x-chd application/zip)

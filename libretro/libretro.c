@@ -15,10 +15,10 @@
 #include "options.h"
 #include "vdp1_gl.h"
 #include "gles.h"
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 #include "vkgl.h"
 #include "libretro_vulkan.h"
-#ifdef MAGULATORS_APP_VULKAN
+#ifdef ARMULATORS_APP_VULKAN
 #include "vulkan-present.h"
 #endif
 #endif
@@ -64,7 +64,7 @@ unsigned retro_api_version(void)
 void retro_get_system_info(struct retro_system_info* info)
 {
 	memset(info, 0, sizeof(*info));
-	info->library_name = "magSAT";
+	info->library_name = "armSAT";
 	info->library_version = "0.1";
 	info->valid_extensions = "cue|chd|m3u|zip|ccd|iso";
 	info->need_fullpath = true;
@@ -145,25 +145,25 @@ static struct retro_core_option_v2_category categories[] = {
 };
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
-	{ "magsat_mode", "Mode", NULL,
+	{ "armsat_mode", "Mode", NULL,
 		"Exact follows the hardware's timing. Balanced and Fast loosen it for speed. Fastest is inaccurate: it drops "
 		"timing the others keep. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Exact", NULL }, { "Balanced", NULL }, { "Fast", NULL }, { "Fastest", NULL }), "Exact" },
-	{ "magsat_region", "System Region", NULL, "Auto takes the disc's. Applies when a game next starts.",
+	{ "armsat_region", "System Region", NULL, "Auto takes the disc's. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Auto", NULL }, { "Japan", NULL }, { "North America", NULL }, { "Europe", NULL }), "Auto" },
-	{ "magsat_cart", "Cartridge", NULL, "Auto gives a game the cartridge it's known to need, else backup memory. Applies when a game next starts.",
+	{ "armsat_cart", "Cartridge", NULL, "Auto gives a game the cartridge it's known to need, else backup memory. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Auto", NULL }, { "None", NULL }, { "Backup Memory", NULL }, { "1 MB RAM", NULL }, { "4 MB RAM", NULL }), "Auto" },
-	{ "magsat_language", "BIOS Language", NULL, "Set with the clock, from the host's, when a game starts.",
+	{ "armsat_language", "BIOS Language", NULL, "Set with the clock, from the host's, when a game starts.",
 		NULL, "system", CHOICES({ "English", NULL }, { "German", NULL }, { "French", NULL }, { "Spanish", NULL }, { "Italian", NULL }, { "Japanese", NULL }), "English" },
-	{ "magsat_renderer", "Renderer", NULL,
+	{ "armsat_renderer", "Renderer", NULL,
 		"Software draws everything on the CPU. OpenGL and Vulkan draw the sprites and polygons on the GPU too, at the "
 		"Resolution below; backgrounds keep their own. Applies when a game next starts.",
 		NULL, "video", CHOICES({ "Software", NULL }, { "OpenGL", NULL }, { "Vulkan", NULL }), "Software" },
-	{ "magsat_resolution", "Resolution", NULL, "How many times the console's the OpenGL renderer's picture is. Applies when a game next starts.",
+	{ "armsat_resolution", "Resolution", NULL, "How many times the console's the OpenGL renderer's picture is. Applies when a game next starts.",
 		NULL, "video", CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }), "2x" },
-	{ "magsat_h_overscan", "Horizontal Overscan", NULL, "Show keeps the picture's side borders; Crop cuts them.",
+	{ "armsat_h_overscan", "Horizontal Overscan", NULL, "Show keeps the picture's side borders; Crop cuts them.",
 		NULL, "video", CHOICES({ "Show", NULL }, { "Crop", NULL }), "Show" },
-	{ "magsat_h_blend", "Horizontal Blend", NULL, "Softens dithering by blending neighbouring pixels.",
+	{ "armsat_h_blend", "Horizontal Blend", NULL, "Softens dithering by blending neighbouring pixels.",
 		NULL, "video", CHOICES({ "Off", NULL }, { "On", NULL }), "Off" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
@@ -266,7 +266,7 @@ static uint8_t* readSystemFile(const char* name, size_t* size)
 
 static void applyVideoOptions(void)
 {
-	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionOn("magsat_h_overscan", "Crop"), optionOn("magsat_h_blend", "On"));
+	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionOn("armsat_h_overscan", "Crop"), optionOn("armsat_h_blend", "On"));
 }
 
 // The cartridge's backup memory to and from <saves>/<game>.bcr.
@@ -335,7 +335,7 @@ static void hwReset(void)
 	if (!vdp1GlInit(glProc, glScale, error, sizeof(error))) {
 		struct retro_log_callback log;
 		if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) && log.log) {
-			log.log(RETRO_LOG_ERROR, "magSAT: OpenGL renderer: %s; the software renderer's picture is shown\n", error);
+			log.log(RETRO_LOG_ERROR, "armSAT: OpenGL renderer: %s; the software renderer's picture is shown\n", error);
 		}
 		return;
 	}
@@ -372,7 +372,7 @@ static bool askContext(void)
 	return false;
 }
 
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 // The frontend's Vulkan device: the renderer's GL done on it (vkgl.c), the picture handed over with
 // set_image.
 static const struct retro_hw_render_interface_vulkan* vulkan;
@@ -398,14 +398,14 @@ static void vulkanReset(void)
 	                           vulkan->get_instance_proc_addr, vulkan->get_device_proc_addr, vulkan->handle,
 	                           vulkan->lock_queue ? vulkanLock : NULL, vulkan->unlock_queue ? vulkanUnlock : NULL,
 	                           vulkanSyncIndex, vulkanSyncIndexMask, vulkanWaitSyncIndex, VK_FORMAT_UNDEFINED, NULL };
-#ifdef MAGULATORS_APP_VULKAN
+#ifdef ARMULATORS_APP_VULKAN
 	fe.preferredPictureFormat = VK_FORMAT_B8G8R8A8_UNORM;
-	environ_cb(MAGULATORS_ENVIRONMENT_VULKAN_SHARING, &fe.sharing);
+	environ_cb(ARMULATORS_ENVIRONMENT_VULKAN_SHARING, &fe.sharing);
 #endif
 	char error[256] = "";
 	if (!vkglCreate(&fe, error, sizeof(error))) {
 		if (log.log) {
-			log.log(RETRO_LOG_ERROR, "magSAT: Vulkan renderer: %s\n", error);
+			log.log(RETRO_LOG_ERROR, "armSAT: Vulkan renderer: %s\n", error);
 		}
 		return;
 	}
@@ -413,7 +413,7 @@ static void vulkanReset(void)
 	vulkanGles = glesCreateContext(error, sizeof(error));
 	if (!vulkanGles || !vdp1GlInit(vulkanProc, glScale, error, sizeof(error))) {
 		if (log.log) {
-			log.log(RETRO_LOG_ERROR, "magSAT: Vulkan renderer: %s; the software renderer's picture is shown\n", error);
+			log.log(RETRO_LOG_ERROR, "armSAT: Vulkan renderer: %s; the software renderer's picture is shown\n", error);
 		}
 		return;
 	}
@@ -432,7 +432,7 @@ static void vulkanDestroy(void)
 
 static const VkApplicationInfo* vulkanApplication(void)
 {
-	static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "magSAT", 1, "magSAT", 1, VK_API_VERSION_1_1 };
+	static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "armSAT", 1, "armSAT", 1, VK_API_VERSION_1_1 };
 	return &app;
 }
 
@@ -485,14 +485,14 @@ bool retro_load_game(const struct retro_game_info* info)
 	discIndex = 0;
 	disc = discOpenIndex(info->path, 0);
 	if (!disc) {
-		log_cb(RETRO_LOG_ERROR, "magSAT: can't read %s\n", info->path);
+		log_cb(RETRO_LOG_ERROR, "armSAT: can't read %s\n", info->path);
 		return false;
 	}
 	satIdentify(disc, &game);
-	log_cb(RETRO_LOG_INFO, "magSAT: product %s, areas %s\n", game.sgid, game.sgarea);
+	log_cb(RETRO_LOG_INFO, "armSAT: product %s, areas %s\n", game.sgid, game.sgarea);
 
 	unsigned area = game.saturn ? game.area : SMPC_AREA_NA;
-	const char* region = option("magsat_region");
+	const char* region = option("armsat_region");
 	if (region && !strcmp(region, "Japan")) {
 		area = SMPC_AREA_JP;
 	} else if (region && !strcmp(region, "North America")) {
@@ -516,12 +516,12 @@ bool retro_load_game(const struct retro_game_info* info)
 		}
 	}
 	if (!bios) {
-		log_cb(RETRO_LOG_ERROR, "magSAT: no BIOS in the system folder (%s)\n", jpBios ? "sega_101.bin" : "mpr-17933.bin");
+		log_cb(RETRO_LOG_ERROR, "armSAT: no BIOS in the system folder (%s)\n", jpBios ? "sega_101.bin" : "mpr-17933.bin");
 		return false;
 	}
 
 	int cart = game.cartKnown ? game.cartType : CART_BACKUP_MEM;
-	const char* c = option("magsat_cart");
+	const char* c = option("armsat_cart");
 	if (c && !strcmp(c, "None")) {
 		cart = CART_NONE;
 	} else if (c && !strcmp(c, "Backup Memory")) {
@@ -537,12 +537,12 @@ bool retro_load_game(const struct retro_game_info* info)
 		const char* name = cart == CART_ROM_18811 ? "mpr-18811-mx.ic1" : "mpr-19367-mx.ic1";
 		rom = readSystemFile(name, &romSize);
 		if (!rom) {
-			log_cb(RETRO_LOG_ERROR, "magSAT: this disc needs its ROM cartridge, %s, in the system folder\n", name);
+			log_cb(RETRO_LOG_ERROR, "armSAT: this disc needs its ROM cartridge, %s, in the system folder\n", name);
 			free(bios);
 			return false;
 		}
 	}
-	satMode = satModeNamed(option("magsat_mode"));
+	satMode = satModeNamed(option("armsat_mode"));
 	const bool ok = satInit(bios, biosSize, area, cart, rom, romSize, game.hacks);
 	free(bios);
 	free(rom);
@@ -551,7 +551,7 @@ bool retro_load_game(const struct retro_game_info* info)
 	}
 	static const char* const languages[] = { "English", "German", "French", "Spanish", "Italian", "Japanese" };
 	uint8_t lang = 0;
-	const char* l = option("magsat_language");
+	const char* l = option("armsat_language");
 	for (uint8_t i = 0; l && i < 6; i++) {
 		if (!strcmp(l, languages[i])) {
 			lang = i;
@@ -569,22 +569,22 @@ bool retro_load_game(const struct retro_game_info* info)
 	// The picture's buffers, for the OpenGL renderer's resolution when the frontend gives a context.
 	glScale = 1;
 	hw.context_type = RETRO_HW_CONTEXT_NONE;
-	if (optionOn("magsat_renderer", "OpenGL") || optionOn("magsat_renderer", "Vulkan")) {
-		const char* r = option("magsat_resolution");
+	if (optionOn("armsat_renderer", "OpenGL") || optionOn("armsat_renderer", "Vulkan")) {
+		const char* r = option("armsat_resolution");
 		glScale = r ? atoi(r) : 2;
 		glScale = glScale < 1 ? 1 : glScale > 4 ? 4 : glScale;
 		bool got = false;
-#ifdef MAGSAT_VULKAN
-		got = optionOn("magsat_renderer", "Vulkan") && askVulkan();
+#ifdef ARMSAT_VULKAN
+		got = optionOn("armsat_renderer", "Vulkan") && askVulkan();
 #endif
-		if (!got && !(optionOn("magsat_renderer", "OpenGL") && askContext())) {
+		if (!got && !(optionOn("armsat_renderer", "OpenGL") && askContext())) {
 			glScale = 1;
 		}
 	}
 	// The VDP2's mixing: on the GPU from 3x up, where mixing that many pixels on the CPU costs more than
-	// the GPU's pass does (MAGSAT_GPUMIX=1 or 0 says which, for testing).
+	// the GPU's pass does (ARMSAT_GPUMIX=1 or 0 says which, for testing).
 	{
-		const char* const mix = getenv("MAGSAT_GPUMIX");
+		const char* const mix = getenv("ARMSAT_GPUMIX");
 		VDP2REND_SetCompose(hw.context_type != RETRO_HW_CONTEXT_NONE && (mix ? atoi(mix) != 0 : glScale >= 3));
 	}
 	{
@@ -712,7 +712,7 @@ void retro_run(void)
 		// Into the frontend's frame buffer, or with Vulkan into the image handed to it.
 		bool flipped = true;
 		unsigned fb;
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 		if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
 			fb = vkglFrontendFramebuffer(w, h);
 			flipped = false;
@@ -727,7 +727,7 @@ void retro_run(void)
 		if (onGpu) {
 			vdp2GlCompose(comp, w, h, fb, flipped, onCpu);
 		}
-#ifdef MAGSAT_VULKAN
+#ifdef ARMSAT_VULKAN
 		if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
 			// (The frontend keeps the pointer and reads it when the frame is shown.)
 			static struct retro_vulkan_image image;
