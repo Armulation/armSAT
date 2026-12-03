@@ -750,32 +750,14 @@ struct Ctx {
 	// Fastest: a helper has been called since the limit was last looked at (what it did may have
 	// moved the limit, or need the run loop at once), so the next instruction's boundary looks.
 	bool helped;
-	// Fastest, a block with noFetch: the pipeline's snapshot (x29) is taken again only when the pending
-	// exceptions may have changed (snapDue: a helper was called, or the limit was looked at, where the
-	// other CPU may have run), and looked at only once after it's taken (checkDue); and the cycles
-	// its instructions take wait (tsPending) until something reads the timestamp.
-	bool slim, snapDue, checkDue;
-	unsigned tsPending;
 	// More of the work RAM's words its code depends on (the places it goes on to without fetching).
 	uint32_t marks[2 * BLOCK_MAX + 8];
 	unsigned nmarks;
 };
 
-static void tsFlush(struct Ctx* x)
-{
-	if (x->tsPending) {
-		a64_add_w_imm(&x->e, RTS, RTS, x->tsPending);
-		x->tsPending = 0;
-	}
-}
-
 static void tsStep(struct Ctx* x)
 {
-	if (x->slim) {
-		x->tsPending++;
-	} else {
-		a64_add_w_imm(&x->e, RTS, RTS, 1);
-	}
+	a64_add_w_imm(&x->e, RTS, RTS, 1);
 }
 
 static void stat(struct Ctx* x, unsigned what)
@@ -867,8 +849,6 @@ static void writeState(struct Ctx* x, const struct State* s)
 static void callHelper(struct Ctx* x, const void* fn)
 {
 	x->helped = true;
-	x->snapDue = true;
-	tsFlush(x);
 	for (unsigned h = 0; h < NHELPERS; h++) {
 		if (Helpers[h] == fn) {
 			a64_patch(a64_bl(&x->e), StubHelper[x->which][h]);
@@ -930,12 +910,8 @@ static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want, bool intPrev
 		imm(x, 9, 0xFFu << EPENDING_PEXBITS_SHIFT);
 		a64_tst_w(e, RSNAP, 9);
 		a64_csel_w(e, RSNAP, RSNAP, WZR, A64_NE);
-		x->snapDue = false;
-		x->checkDue = true;
-	} else if (!x->slim || x->snapDue) {
+	} else {
 		a64_mov_w(e, RSNAP, REP);
-		x->snapDue = false;
-		x->checkDue = true;
 	}
 	fetchTiming(x, addr, false);
 	if (x->noFetch) {
@@ -980,23 +956,16 @@ static struct Thunk* emitLoopWork(struct Ctx* x, const struct State* s, bool inn
 	const bool helped = x->helped;
 	x->helped = false;
 	if (Lean && inner && !helped) {
-		// Inside a block only the pipeline's snapshot is looked at, when it was taken again.
-		if (s->lazy && !s->inSlot && (!x->slim || x->checkDue)) {
+		// Inside a block only the pipeline's snapshot is looked at.
+		if (s->lazy && !s->inSlot) {
 			ex = lazyExit(x, s, &mat);
-			tsFlush(x);
 			exitSite(ex, a64_cbnz_w(e, RSNAP));
-			x->checkDue = false;
 		}
 		return ex;
 	}
 	if (s->lazy) {
 		ex = lazyExit(x, s, &mat);
 	}
-	tsFlush(x);
-	if (!s->inSlot) {
-		x->checkDue = false;
-	}
-	x->snapDue = true;
 	// Fast path: below the limit, the master's bus time on, nothing pending in the snapshot.
 	struct Thunk* slow = newThunk(x, TH_SLOW);
 	slow->mat = mat ? (unsigned) (mat - x->thunks) : ~0u;
@@ -1244,7 +1213,6 @@ static void emitMulTiming(struct Ctx* x, unsigned extra)
 static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* fn)
 {
 	struct A64* e = &x->e;
-	tsFlush(x);
 	// ea's bits 31-25 == 3 (0x06000000-0x07FFFFFF) and aligned.
 	if (size == 1) {
 		a64_lsr_w_imm(e, 9, 1, 25);
@@ -1950,7 +1918,6 @@ static void emitOnLazy(struct Ctx* x, uint32_t T, bool snap)
 	const struct State on = { true, T + 4, wT | (uint32_t) Decode[wT] << 24, wordAt(T + 2), false };
 	if (snap) {
 		a64_mov_w(&x->e, RSNAP, REP);
-		x->snapDue = false;
 	}
 	emitLoopWork(x, &on, false);
 	emitChainOrExit(x, T + 4, ST_X_CHAIN, &on);
@@ -1967,7 +1934,6 @@ static void emitSlotLazy(struct Ctx* x, uint32_t T, uint16_t slotWord)
 	stat(x, ST_INSTR);
 	// (The slot's step takes stock of the pending exceptions and fetches at T + 2 before its body.)
 	a64_mov_w(&x->e, RSNAP, REP);
-	x->snapDue = false;
 	fetchTiming(x, T + 2, false);
 	emitSlotBody(x, slotOp, slotWord, T);
 	emitOnLazy(x, T, false);
@@ -2000,8 +1966,6 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.cold.end = ColdEnd;
 	// (A game that keeps writing over its code gets the compare back.)
 	x.noFetch = StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000;
-	x.slim = Lean && x.noFetch;
-	x.snapDue = true;
 	const int32_t link0 = LinkCount;
 	uint32_t* const start = CodeNext;
 	struct A64* e = &x.e;
@@ -2068,7 +2032,6 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 						a64_add_w(e, 5, 5, 9);
 					}
 				}
-				tsFlush(&x);
 				imm(&x, 9, 0x80000001);
 				a64_tst_w(e, 5, 9);
 				if (!exBefore) {
@@ -2179,8 +2142,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				const bool onFalse = op == OP_BF || op == OP_BF_S;
 				uint32_t* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
 				const uint16_t wbDone = x.wbDone;
-				const bool helped = x.helped, snapDue = x.snapDue, checkDue = x.checkDue;
-				const unsigned tsPending = x.tsPending;
+				const bool helped = x.helped;
 				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
 				if (lazyTarget(&x, constTarget)) {
 					if (op == OP_BF || op == OP_BT) {
@@ -2226,9 +2188,6 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				a64_patch(notTaken, e->p);
 				x.wbDone = wbDone;
 				x.helped = helped;
-				x.snapDue = snapDue;
-				x.checkDue = checkDue;
-				x.tsPending = tsPending;
 			} else if (isPcRelOp(op)) {
 				emitPcRel(&x, op, w, A + 4);
 			} else {
