@@ -5,7 +5,7 @@
  * satrun bios frames [disc]: runs headless. SATRUN_SHOTS=prefix saves pictures (PPM) at
  * SATRUN_AT=frame,frame...; ARMSAT_JIT=0 turns the SH-2 recompiler off (AArch64); SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
  * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
- * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset; SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
+ * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset (=seconds since 1970 sets a fixed time); SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATRUN_PARK=0 doesn't skip through the SH-2s' wait loops;
  * SATRUN_FROM=frame times (and profiles) only the frames after it; SATRUN_MODE=fast|balanced|exact picks the mode (sat.h, Exact by default); SATRUN_WAV=path saves the sound; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
@@ -364,11 +364,17 @@ int main(int argc, char** argv)
 		fprintf(stderr, "the BIOS isn't 512 KiB\n");
 		return 1;
 	}
-	// The clock set from the host's, as Mednafen does by default (SATRUN_RTC=0 leaves it unset).
-	if (!getenv("SATRUN_RTC") || atoi(getenv("SATRUN_RTC"))) {
-		time_t now = time(NULL);
+	// The clock set from the host's, as Mednafen does by default (SATRUN_RTC=0 leaves it unset;
+	// SATRUN_RTC=seconds since 1970 sets that time, the same on every run).
+	const long long rtc = getenv("SATRUN_RTC") ? atoll(getenv("SATRUN_RTC")) : 1;
+	if (rtc) {
+		time_t now = rtc > 1 ? (time_t) rtc : time(NULL);
 		struct tm ht;
-		localtime_r(&now, &ht);
+		if (rtc > 1) {
+			gmtime_r(&now, &ht);
+		} else {
+			localtime_r(&now, &ht);
+		}
 		SMPC_SetRTC(&ht, 0);
 	}
 	CDB_SetDisc(false, disc);
