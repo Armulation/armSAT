@@ -26,13 +26,15 @@
 #include "sh2.h"
 #include "sh2jit.h"
 #include "vdp2_render.h"
-#include "gles.h"
+#include "gfx-host.h"
 #include "vdp1_gl.h"
 
-// SATRUN_GPU=scale: the VDP1 drawn on the GPU too (a context of its own, no window).
-static struct Gles* gles;
+// SATRUN_GPU=scale: the VDP1 drawn on the GPU too, on a gfx device of its own with no window (GL on EGL, or
+// with SATRUN_VK=1 Vulkan).
+static struct GfxOwnHost gpuOwn;
+static struct GfxHost gpuHost;
+static GfxDevice* gpuDevice;
 static int gpuMixed;
-static void* glProc(const char* name) { return glesProc(gles, name); }
 
 static void ppmWord(uint8_t* rgb, uint16_t w)
 {
@@ -403,13 +405,17 @@ int main(int argc, char** argv)
 	}
 	if (getenv("SATRUN_GPU")) {
 		char error[256] = "";
-		// (SATRUN_VK=1: its GL done with Vulkan.)
-		glesUseVulkan(getenv("SATRUN_VK") && atoi(getenv("SATRUN_VK")));
-		gles = glesCreateContext(error, sizeof(error));
-		if (!gles || !vdp1GlInit(glProc, atoi(getenv("SATRUN_GPU")), error, sizeof(error))) {
+		// (SATRUN_VALIDATION=1: Khronos' validation layer on Vulkan, the driver's debug output on GL;
+		// SATRUN_SHADER_CACHE: a folder for the compiled programs, kept between runs.)
+		gpuOwn = (struct GfxOwnHost) { .vulkan = getenv("SATRUN_VK") && atoi(getenv("SATRUN_VK")),
+		                               .validation = getenv("SATRUN_VALIDATION") && atoi(getenv("SATRUN_VALIDATION")),
+		                               .application = "satrun", .cacheDirectory = getenv("SATRUN_SHADER_CACHE") };
+		gpuHost = gfxOwnHost(&gpuOwn);
+		gpuDevice = gpuHost.make(gpuHost.user, error, sizeof(error));
+		if (!gpuDevice || !vdp1GlInit(gpuDevice, atoi(getenv("SATRUN_GPU")), error, sizeof(error))) {
 			fprintf(stderr, "no GPU drawing: %s\n", error);
 		} else {
-			fprintf(stderr, "GPU: %s\n", glesRenderer(gles));
+			fprintf(stderr, "GPU: %s\n", gfxCaps(gpuDevice)->renderer);
 			VDP1_GpuSync();
 			// The picture at the GPU's scale.
 			f.scale = vdp1GlScale();
@@ -488,9 +494,13 @@ int main(int argc, char** argv)
 				all = all && line < COMPOSE_LINES && comp->kind[line] == 1;
 			}
 			const int w = lineWidths[f.y];
-			if (all && w > 4 && vdp2GlCompose(comp, w, f.h, vdp1GlTarget(w, f.h), false, false)) {
+			if (all && w > 4 && vdp2GlCompose(comp, w, f.h, vdp1GlTarget(w, f.h), false)) {
 				vdp1GlReadTarget(w, f.h, pixels + f.y * f.pitch + f.x, f.pitch);
 				gpuMixed++;
+			}
+			// (The host ends gfx's turn at each picture, as a frontend showing it would.)
+			if (gpuDevice && gpuHost.frame) {
+				gpuHost.frame(gpuHost.user, gpuDevice, NULL);
 			}
 		}
 		hashes[i] = hashPicture(&f);
@@ -582,6 +592,10 @@ int main(int argc, char** argv)
 	}
 	if (vdp1GlOn()) {
 		gpuCompare(getenv("SATRUN_GPUSHOT") ? getenv("SATRUN_GPUSHOT") : "gpu");
+	}
+	if (gpuDevice) {
+		vdp1GlShutdown();
+		gpuHost.drop(gpuHost.user, gpuDevice);
 	}
 	printf("%d frames in %.2f s (%.0f fps), pc %08x\n", frames - timeFrom, s, (frames - timeFrom) / s, CPU[0].PC);
 	return 0;
