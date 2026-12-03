@@ -327,7 +327,8 @@ static void InitEvents(void)
 {
 	for (unsigned i = 0; i < SS_EVENT__COUNT; i++) {
 		if (i == SS_EVENT__SYNFIRST) {
-			events[i].event_time = 0;
+			// (Below any time: in turns the slave's bus time can be behind 0 after a frame's end.)
+			events[i].event_time = INT32_MIN;
 		} else if (i == SS_EVENT__SYNLAST) {
 			events[i].event_time = 0x7FFFFFFF;
 		} else {
