@@ -19,6 +19,8 @@
 #include "vdp1points.vert.h"
 #include "fetch_vdp1points.frag.h"
 #include "vdp1resolve.frag.h"
+#include "wide_vdp1lines.comp.h"
+#include "wide_vdp1resolve.frag.h"
 
 enum { FB_W = 512, FB_H = 256, ATLAS_W = 2048, ATLAS_H = 1024, GRID_MOST = 16, VERTS_MOST = 24576, KEPT = 4096 };
 // vdp1.frag's flags.
@@ -65,8 +67,11 @@ static struct {
 	// A batch of commands that don't read the frame buffer is drawn without points where the GPU can read
 	// storage buffers in fragment programs: vdp1lines.comp leaves the last word drawn at each pixel in
 	// winners (tagged, so they needn't be cleared between batches), and vdp1resolve writes those. A batch
-	// holds only commands that read the frame buffer, or only ones that don't.
+	// holds only commands that read the frame buffer, or only ones that don't. Where the GPU has 64-bit
+	// atomics (wide), each winner keeps its word beside it, and the compute pass writes nothing else.
 	GfxBuffer* winners;
+	size_t winnerBytes;
+	bool wide;
 	uint32_t tag;
 	bool batchReads;
 	GfxBuffer* pixels;
@@ -102,6 +107,16 @@ static const struct GfxState drawState = {
 static GfxTexture* texture(int w, int h, enum GfxFormat format, unsigned usage)
 {
 	return gfxCreateTexture(D, &(struct GfxTextureInfo) { w, h, format, usage, 1 });
+}
+
+// When it's made, and when the batches' tag has gone round.
+static void clearWinners(void)
+{
+	void* zeros = X.winners ? calloc(1, X.winnerBytes) : NULL;
+	if (zeros) {
+		gfxUpdateBuffer(D, X.winners, 0, zeros, X.winnerBytes);
+		free(zeros);
+	}
 }
 
 // The VDP2's mixing on the GPU (at the end of this file).
@@ -181,23 +196,23 @@ bool vdp1GlInit(GfxDevice* device, int scale, char* error, size_t errorSize)
 	                                                          .constantBytes = sizeof(float), .name = "armSAT VDP1" });
 	// At 1x, the lines' path, where there's compute (it's left out if its programs can't be made).
 	if (G.scale == 1) {
-		X.stepper = gfxCreateProgram(D, &(struct GfxProgramInfo) { .compute = GFX_CODE(vdp1lines_comp),
+		const char* const wide = getenv("ARMSAT_VDP1_WIDE");
+		X.wide = gfxCaps(D)->atomics64 && gfxCaps(D)->fragmentStores && !(wide && !atoi(wide));
+		const struct GfxCode stepping = GFX_CODE(vdp1lines_comp), wideStepping = GFX_CODE(wide_vdp1lines_comp);
+		const struct GfxCode resolving = GFX_CODE(vdp1resolve_frag), wideResolving = GFX_CODE(wide_vdp1resolve_frag);
+		X.stepper = gfxCreateProgram(D, &(struct GfxProgramInfo) { .compute = X.wide ? wideStepping : stepping,
 		                                                         .bindings = { GFX_BIND_STORAGE, GFX_BIND_STORAGE, GFX_BIND_STORAGE, GFX_BIND_TEXTURE,
 		                                                                       GFX_BIND_STORAGE },
 		                                                         .constantBytes = 2 * sizeof(uint32_t), .name = "armSAT VDP1 lines" });
-		X.winners = gfxCreateBuffer(D, &(struct GfxBufferInfo) { (size_t) FB_W * FB_H * sizeof(uint32_t), GFX_BUFFER_STORAGE, GFX_MEMORY_GPU });
+		X.winnerBytes = (size_t) FB_W * FB_H * (X.wide ? sizeof(uint64_t) : sizeof(uint32_t));
+		X.winners = gfxCreateBuffer(D, &(struct GfxBufferInfo) { X.winnerBytes, GFX_BUFFER_STORAGE, GFX_MEMORY_GPU });
 		if (X.stepper && X.winners && gfxCaps(D)->fragmentStores) {
-			X.resolve = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(show_vert), .fragment = GFX_CODE(vdp1resolve_frag),
+			X.resolve = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(show_vert),
+			                                                           .fragment = X.wide ? wideResolving : resolving,
 			                                                           .bindings = { GFX_BIND_STORAGE, GFX_BIND_STORAGE },
 			                                                           .constantBytes = sizeof(uint32_t), .name = "armSAT VDP1 last words" });
 		}
-		if (X.winners) {
-			void* zeros = calloc((size_t) FB_W * FB_H, sizeof(uint32_t));
-			if (zeros) {
-				gfxUpdateBuffer(D, X.winners, 0, zeros, (size_t) FB_W * FB_H * sizeof(uint32_t));
-				free(zeros);
-			}
-		}
+		clearWinners();
 		X.points = X.stepper ? gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(vdp1points_vert), .fragment = GFX_CODE(vdp1points_frag),
 		                                                                    .bindings = { GFX_BIND_TEXTURE }, .specs = 1, .name = "armSAT VDP1 pixels" })
 		                   : NULL;
@@ -790,11 +805,7 @@ static void flushLines(void)
 	if (resolve) {
 		X.tag = (X.tag + 1) & 0xFFF;
 		if (!X.tag) {
-			void* zeros = calloc((size_t) FB_W * FB_H, sizeof(uint32_t));
-			if (zeros) {
-				gfxUpdateBuffer(D, X.winners, 0, zeros, (size_t) FB_W * FB_H * sizeof(uint32_t));
-				free(zeros);
-			}
+			clearWinners();
 			X.tag = 1;
 		}
 		tag = X.tag << 20;
@@ -811,7 +822,7 @@ static void flushLines(void)
 	gfxBindBuffer(D, 1, commandRef, (size_t) commands * 32);
 	gfxBindBuffer(D, 2, (GfxRef) { X.pixels, 0 }, (size_t) pixels * 8);
 	gfxBindTexture(D, 3, G.atlasTex, (struct GfxSampler) { 0 });
-	gfxBindBuffer(D, 4, (GfxRef) { X.winners, 0 }, (size_t) FB_W * FB_H * sizeof(uint32_t));
+	gfxBindBuffer(D, 4, (GfxRef) { X.winners, 0 }, X.winnerBytes);
 	const uint32_t constants[2] = { (uint32_t) lines, tag };
 	gfxConstants(D, constants, sizeof constants);
 	gfxDispatch(D, ((uint32_t) lines + 63) / 64, 1, 1);
@@ -821,7 +832,7 @@ static void flushLines(void)
 		passOn(which);
 		gfxUse(D, X.resolve, &(struct GfxState) { 0 });
 		gfxBindBuffer(D, 0, (GfxRef) { X.pixels, 0 }, (size_t) pixels * 8);
-		gfxBindBuffer(D, 1, (GfxRef) { X.winners, 0 }, (size_t) FB_W * FB_H * sizeof(uint32_t));
+		gfxBindBuffer(D, 1, (GfxRef) { X.winners, 0 }, X.winnerBytes);
 		gfxConstants(D, &tag, sizeof tag);
 		gfxDraw(D, 3, 0);
 	}

@@ -68,6 +68,9 @@ armulators_spirv(armsat src/shaders/vdp1.vert src/shaders/vdp1.frag src/shaders/
 	src/shaders/compose.frag src/shaders/vdp1lines.comp src/shaders/vdp1points.vert src/shaders/vdp1points.frag src/shaders/vdp1resolve.frag)
 # vdp1points.frag a second time as fetch_vdp1points.frag.h, reading the pixel it draws over (framebuffer fetch)
 armulators_spirv(armsat src/shaders/vdp1points.frag DEFINES FETCH PREFIX fetch_)
+# The lines' stepping and resolve again as wide_*, keeping each pixel's word with its winner in 64 bits
+# (Vulkan's 64-bit atomics, where the GPU has them)
+armulators_spirv(armsat src/shaders/vdp1lines.comp src/shaders/vdp1resolve.frag DEFINES WIDE PREFIX wide_)
 target_link_libraries(armsat PUBLIC armulators-gfx)
 set(ARMSAT_LINKER_LANGUAGE CXX)
 
