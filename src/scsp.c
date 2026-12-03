@@ -1548,13 +1548,19 @@ static void RunSoundTo(const int64_t until)
 
 // ---- The sound thread (Fast and Fastest): the sound CPU and chip run on a thread of their own, each
 // SOUND_Update()'s time handed to it in turn, and the emulation waits for it to have run them all
-// wherever either side touches the other (the SH-2s' reads and writes of the chip and its RAM, the
+// wherever either side touches the other (the SH-2s' reads of the chip and its RAM and writes of the
+// chip; their writes of its RAM are handed to it in turn too), the
 // SMPC's resets, the CD block's audio buffer, the frame's end). The results are what running them
 // here gives, as long as the main CPU's interrupt from the chip is off; with it on (looked at as a
 // frame starts, and when the SH-2s write its enable) they run here.
 
 enum { SND_RING = 4096, SND_WAKE = 32 };
-static int64_t SndRing[SND_RING];
+static struct {
+	int64_t until;  // run until (size 0), or
+	uint32_t a;     // write v (size bytes) at a
+	uint16_t v;
+	uint8_t size;
+} SndRing[SND_RING];
 static atomic_uint_least32_t SndPub, SndDone;
 static atomic_bool SndSleeping, SndQuit;
 static pthread_t SndThread;
@@ -1582,7 +1588,13 @@ static void* SndEntry(void* arg)
 			}
 			continue;
 		}
-		RunSoundTo(SndRing[done & (SND_RING - 1)]);
+		const unsigned i = done & (SND_RING - 1);
+		if (SndRing[i].size) {
+			uint32_t v = SndRing[i].v;
+			SCSP_RW(SndRing[i].a, &v, SndRing[i].size, true);
+		} else {
+			RunSoundTo(SndRing[i].until);
+		}
 		atomic_store_explicit(&SndDone, done + 1, memory_order_release);
 	}
 }
@@ -1628,6 +1640,23 @@ void SOUND_Close(void)
 		SndStarted = false;
 	}
 	SndAsync = false;
+}
+
+static void SndPost(const int64_t until, const uint32_t a, const uint16_t v, const uint8_t size)
+{
+	const uint32_t pub = atomic_load_explicit(&SndPub, memory_order_relaxed);
+	if (pub - atomic_load_explicit(&SndDone, memory_order_acquire) >= SND_RING) {
+		SndWait();
+	}
+	const unsigned i = pub & (SND_RING - 1);
+	SndRing[i].until = until;
+	SndRing[i].a = a;
+	SndRing[i].v = v;
+	SndRing[i].size = size;
+	atomic_store_explicit(&SndPub, pub + 1, memory_order_seq_cst);
+	if (atomic_load_explicit(&SndSleeping, memory_order_seq_cst) && pub + 1 - atomic_load_explicit(&SndDone, memory_order_acquire) >= SND_WAKE) {
+		SndWake();
+	}
 }
 
 // An SH-2's access, or a reset: the thread caught up first; when that keeps needing a wait, the
@@ -1708,6 +1737,10 @@ uint16_t SOUND_Read16(uint32_t A)
 void SOUND_Write8(uint32_t A, uint8_t V)
 {
 	uint32_t v = V;
+	if (SndAsync && A < 0x80000) {
+		SndPost(0, A, V, 1);
+		return;
+	}
 	SndBefore();
 	SCSP_RW(A, &v, 1, true);
 	if (SCSP.MCIEB) {
@@ -1718,6 +1751,10 @@ void SOUND_Write8(uint32_t A, uint8_t V)
 void SOUND_Write16(uint32_t A, uint16_t V)
 {
 	uint32_t v = V;
+	if (SndAsync && A < 0x80000) {
+		SndPost(0, A, V, 2);
+		return;
+	}
 	SndBefore();
 	SCSP_RW(A, &v, 2, true);
 	if (SCSP.MCIEB) {
@@ -1739,15 +1776,7 @@ sscpu_timestamp_t SOUND_Update(sscpu_timestamp_t timestamp)
 		SndWait();
 		RunSoundTo(run_until_time);
 	} else {
-		const uint32_t pub = atomic_load_explicit(&SndPub, memory_order_relaxed);
-		if (pub - atomic_load_explicit(&SndDone, memory_order_acquire) >= SND_RING) {
-			SndWait();
-		}
-		SndRing[pub & (SND_RING - 1)] = run_until_time;
-		atomic_store_explicit(&SndPub, pub + 1, memory_order_seq_cst);
-		if (atomic_load_explicit(&SndSleeping, memory_order_seq_cst) && pub + 1 - atomic_load_explicit(&SndDone, memory_order_acquire) >= SND_WAKE) {
-			SndWake();
-		}
+		SndPost(run_until_time, 0, 0, 0);
 	}
 	// Balanced and Fast: the sound CPU and chip catch up less often (the SH-2s don't wait on them).
 	return timestamp + (satMode == SAT_MODE_EXACT ? 128 : 512);  // (Mednafen FIXME: 128)
