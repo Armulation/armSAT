@@ -19,7 +19,11 @@
  * the 10-20% overhead approximated in AdjustDrawTiming(); 32-bit SH-2 writes to the registers; which
  * registers reset; the frame buffer swap and automatic drawing start should be near the end of
  * h-blank. */
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include "parts.h"
 #include "vdp1_gl.h"
@@ -170,6 +174,11 @@ static uint32_t InstantDrawSanityLimit;  // HORRIBLEHACK_VDP1INSTANT
 
 static uint16_t VRAM[0x40000];
 static uint16_t FB[2][0x20000];
+// The VRAM the drawing reads its textures and gouraud tables from: the VRAM, or the worker's copy
+// (Fastest's worker, below).
+static const uint16_t* DrawVram = VRAM;
+// Running a command on the worker's side: no timing kept.
+static _Thread_local bool V1Replay;
 
 // ---- Gouraud shading and texture stepping (vdp1_common.h)
 
@@ -440,6 +449,9 @@ static INLINE int32_t PlotPixel(const bool die, const unsigned bpp8, const bool 
 static INLINE int32_t AdjustDrawTiming(const int32_t cycles)
 {
 	uint32_t extra_cycles;
+	if (V1Replay) {
+		return cycles;
+	}
 	DTACounter += cycles * ((TVMR & TVMR_8BPP) ? 24 : 48);
 	extra_cycles = DTACounter >> 8;
 	DTACounter &= 0xFF;
@@ -554,7 +566,7 @@ static INLINE uint32_t TexFetch(const unsigned ECDSPDMode, uint32_t x)
 	switch (ColorMode) {
 	default:
 	case 0:  // 16 colors, color bank
-		rtd = (VRAM[(base + (x >> 2)) & 0x3FFFF] >> (((x & 0x3) ^ 0x3) << 2)) & 0xF;
+		rtd = (DrawVram[(base + (x >> 2)) & 0x3FFFF] >> (((x & 0x3) ^ 0x3) << 2)) & 0xF;
 		if (!ECD && rtd == 0xF) {
 			LineData.ec_count--;
 			return -1;
@@ -565,7 +577,7 @@ static INLINE uint32_t TexFetch(const unsigned ECDSPDMode, uint32_t x)
 		}
 		return rtd | ret_or;
 	case 1:  // 16 colors, lookup table
-		rtd = (VRAM[(base + (x >> 2)) & 0x3FFFF] >> (((x & 0x3) ^ 0x3) << 2)) & 0xF;
+		rtd = (DrawVram[(base + (x >> 2)) & 0x3FFFF] >> (((x & 0x3) ^ 0x3) << 2)) & 0xF;
 		if (!ECD && rtd == 0xF) {
 			LineData.ec_count--;
 			return -1;
@@ -577,7 +589,7 @@ static INLINE uint32_t TexFetch(const unsigned ECDSPDMode, uint32_t x)
 	case 2:  // 64 colors, color bank
 	case 3:  // 128 colors, color bank
 	case 4:  // 256 colors, color bank
-		rtd = (VRAM[(base + (x >> 1)) & 0x3FFFF] >> (((x & 0x1) ^ 0x1) << 3)) & 0xFF;
+		rtd = (DrawVram[(base + (x >> 1)) & 0x3FFFF] >> (((x & 0x1) ^ 0x1) << 3)) & 0xFF;
 		if (!ECD && rtd == 0xFF) {
 			LineData.ec_count--;
 			return -1;
@@ -591,9 +603,9 @@ static INLINE uint32_t TexFetch(const unsigned ECDSPDMode, uint32_t x)
 	case 6:
 	case 7:
 		if (ColorMode >= 6) {
-			rtd = VRAM[0];
+			rtd = DrawVram[0];
 		} else {
-			rtd = VRAM[(base + x) & 0x3FFFF];
+			rtd = DrawVram[(base + x) & 0x3FFFF];
 		}
 		if (!ECD && (rtd & 0xC000) == 0x4000) {
 			LineData.ec_count--;
@@ -788,7 +800,7 @@ static INLINE bool GpuSkips(void)
 	return satMode == SAT_MODE_FASTEST && GpuDraws();
 }
 
-static void GpuSkip(const struct line_vertex* p, const unsigned corners, const uint16_t mode, const int32_t lines)
+static int32_t SkipCycles(const struct line_vertex* p, const unsigned corners, const uint16_t mode, const int32_t lines, const int32_t clipX, const int32_t clipY)
 {
 	int32_t minX = p[0].x, maxX = p[0].x, minY = p[0].y, maxY = p[0].y;
 	for (unsigned i = 1; i < corners; i++) {
@@ -802,10 +814,15 @@ static void GpuSkip(const struct line_vertex* p, const unsigned corners, const u
 		pixels = (pixels + MAX(abs(p[2].x - p[3].x), abs(p[2].y - p[3].y)) + 1) * lines / 2;
 	}
 	const int64_t all = (int64_t) (maxX - minX + 1) * (maxY - minY + 1);
-	const int64_t inside = (int64_t) MAX(0, MIN(maxX, SysClipX) - MAX(minX, 0) + 1) * MAX(0, MIN(maxY, SysClipY) - MAX(minY, 0) + 1);
+	const int64_t inside = (int64_t) MAX(0, MIN(maxX, clipX) - MAX(minX, 0) + 1) * MAX(0, MIN(maxY, clipY) - MAX(minY, 0) + 1);
 	pixels = all > 0 ? pixels * inside / all : 0;
 	const int64_t cycles = pixels * (((mode & 0x8000) || (mode & 1)) ? 6 : 1) + (int64_t) lines * 12 + 1;
-	GpuCycles = (int32_t) MIN(cycles, 2000000);
+	return (int32_t) MIN(cycles, 2000000);
+}
+
+static void GpuSkip(const struct line_vertex* p, const unsigned corners, const uint16_t mode, const int32_t lines)
+{
+	GpuCycles = SkipCycles(p, corners, mode, lines, SysClipX, SysClipY);
 	GpuSkipPrim = true;
 }
 
@@ -980,7 +997,7 @@ static int32_t RESUME_Line(const uint16_t* cmd_data)
 			LineData.p[1].x = sign_x_to_s32(13, cmd_data[0x6 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalX;
 			LineData.p[1].y = sign_x_to_s32(13, cmd_data[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + LocalY;
 			if (mode & 0x4) {  // Gouraud
-				const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+				const uint16_t* gtb = &DrawVram[cmd_data[0xE] << 2];
 				ret += 2;
 				LineData.p[0].g = gtb[(iter + 0) & 0x3];
 				LineData.p[1].g = gtb[(iter + 1) & 0x3];
@@ -1107,7 +1124,7 @@ static int32_t CMD_Polygon(const uint16_t* cmd_data)
 		p[i].t = 0;
 	}
 	if (gourauden) {
-		const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+		const uint16_t* gtb = &DrawVram[cmd_data[0xE] << 2];
 		ret += 4;
 		for (unsigned i = 0; i < 4; i++) {
 			p[i].g = gtb[i];
@@ -1127,28 +1144,20 @@ static int32_t CMD_Polygon(const uint16_t* cmd_data)
 
 enum { FORMAT_NORMAL = 0, FORMAT_SCALED, FORMAT_DISTORTED };
 
-static INLINE int32_t SpriteBase(const unsigned format, const uint16_t* cmd_data)
+// A sprite's corners (a polygon's: FORMAT_DISTORTED), local coordinates (lx, ly) added.
+static void PrimCorners(const unsigned format, const uint16_t* cmd_data, const int32_t lx, const int32_t ly, struct line_vertex* p)
 {
-	const unsigned dir = (cmd_data[0] >> 4) & 0x3;
-	const uint16_t mode = cmd_data[0x2];
-	const unsigned cm = (mode >> 3) & 0x7;
-	const uint16_t color = cmd_data[0x3];
 	const uint32_t w = ((cmd_data[0x5] >> 8) & 0x3F) << 3;
 	const uint32_t h = cmd_data[0x5] & 0xFF;
-	struct line_vertex p[4];
-	int32_t ret = 0;
-
-	memset(p, 0, sizeof(p));
-	LineData.color = cmd_data[0x3];
-
+	memset(p, 0, 4 * sizeof(*p));
 	if (format == FORMAT_DISTORTED) {
 		for (unsigned i = 0; i < 4; i++) {
-			p[i].x = sign_x_to_s32(13, cmd_data[0x6 + (i << 1)]) + LocalX;
-			p[i].y = sign_x_to_s32(13, cmd_data[0x7 + (i << 1)]) + LocalY;
+			p[i].x = sign_x_to_s32(13, cmd_data[0x6 + (i << 1)]) + lx;
+			p[i].y = sign_x_to_s32(13, cmd_data[0x7 + (i << 1)]) + ly;
 		}
 	} else if (format == FORMAT_NORMAL) {
-		p[0].x = sign_x_to_s32(13, cmd_data[0x6]) + LocalX;
-		p[0].y = sign_x_to_s32(13, cmd_data[0x7]) + LocalY;
+		p[0].x = sign_x_to_s32(13, cmd_data[0x6]) + lx;
+		p[0].y = sign_x_to_s32(13, cmd_data[0x7]) + ly;
 		p[1].x = p[0].x + (MAX(w, 1u) - 1);
 		p[1].y = p[0].y;
 		p[2].x = p[1].x;
@@ -1209,13 +1218,28 @@ static INLINE int32_t SpriteBase(const unsigned format, const uint16_t* cmd_data
 			break;
 		}
 		for (unsigned i = 0; i < 4; i++) {
-			p[i].x += LocalX;
-			p[i].y += LocalY;
+			p[i].x += lx;
+			p[i].y += ly;
 		}
 	}
+}
+
+static INLINE int32_t SpriteBase(const unsigned format, const uint16_t* cmd_data)
+{
+	const unsigned dir = (cmd_data[0] >> 4) & 0x3;
+	const uint16_t mode = cmd_data[0x2];
+	const unsigned cm = (mode >> 3) & 0x7;
+	const uint16_t color = cmd_data[0x3];
+	const uint32_t w = ((cmd_data[0x5] >> 8) & 0x3F) << 3;
+	const uint32_t h = cmd_data[0x5] & 0xFF;
+	struct line_vertex p[4];
+	int32_t ret = 0;
+
+	LineData.color = cmd_data[0x3];
+	PrimCorners(format, cmd_data, LocalX, LocalY, p);
 
 	if (cmd_data[0x2] & 0x4) {  // Gouraud
-		const uint16_t* gtb = &VRAM[cmd_data[0xE] << 2];
+		const uint16_t* gtb = &DrawVram[cmd_data[0xE] << 2];
 		ret += 4;
 		for (unsigned i = 0; i < 4; i++) {
 			p[i].g = gtb[i];
@@ -1234,7 +1258,7 @@ static INLINE int32_t SpriteBase(const unsigned format, const uint16_t* cmd_data
 		break;
 	case 1:
 		for (unsigned i = 0; i < 16; i++) {
-			LineData.CLUT[i] = VRAM[((color & ~0x3) << 2) | i];
+			LineData.CLUT[i] = DrawVram[((color & ~0x3) << 2) | i];
 		}
 		ret += 16;
 		break;
@@ -1317,6 +1341,201 @@ static int32_t (*const resume_table[0x8])(const uint16_t* cmd_data) = {
 	RESUME_Polygon, RESUME_Line, RESUME_Line, RESUME_Line,
 };
 
+// ---- Fastest's worker: with the software drawing, the drawing commands run on a thread of their own
+// while the emulation goes on with the time they're estimated to take (as with the GPU's drawing).
+// The worker runs them as DoDrawing() does without the timing, so the drawing's state (LineData,
+// PrimData, the clips and local coordinates) is its own while it's on; it reads the VRAM from its
+// copy, brought up to date before a command is handed over when the VRAM was written since. The
+// emulation waits for it before anything else touches the frame buffers or the registers it draws
+// with, and keeps its own local coordinates and system clip for the estimates.
+
+enum { V1_RING = 2048, V1_WAKE = 4 };
+static uint16_t V1Ring[V1_RING][0x10];
+static atomic_uint_least32_t V1Pub, V1Done;
+static atomic_bool V1Sleeping, V1Quit;
+static pthread_t V1Thread;
+static pthread_mutex_t V1Lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t V1Cond = PTHREAD_COND_INITIALIZER;
+static bool V1Allowed, V1Threaded, V1Started, V1On;
+static uint16_t V1Vram[0x40000];
+static uint32_t V1VramAt;  // VramWrites when the copy was brought up to date
+static int32_t V1LocalX, V1LocalY, V1SysClipX, V1SysClipY;
+static int32_t V1DrawCycles;
+
+static void V1Draw(const uint16_t* cmd)
+{
+	const unsigned t = cmd[0] & 0xF;
+	V1Replay = true;
+	command_table[t](cmd);
+	if (!(cmd[0] & 0x8)) {
+		while (resume_table[t & 0x7](cmd)) {
+		}
+	}
+	V1Replay = false;
+}
+
+static void* V1Entry(void* arg)
+{
+	(void) arg;
+	for (;;) {
+		const uint32_t done = atomic_load_explicit(&V1Done, memory_order_relaxed);
+		if (done == atomic_load_explicit(&V1Pub, memory_order_acquire)) {
+			pthread_mutex_lock(&V1Lock);
+			atomic_store_explicit(&V1Sleeping, true, memory_order_seq_cst);
+			while (done == atomic_load_explicit(&V1Pub, memory_order_seq_cst) && !atomic_load_explicit(&V1Quit, memory_order_relaxed)) {
+				pthread_cond_wait(&V1Cond, &V1Lock);
+			}
+			atomic_store_explicit(&V1Sleeping, false, memory_order_seq_cst);
+			pthread_mutex_unlock(&V1Lock);
+			if (atomic_load_explicit(&V1Quit, memory_order_relaxed)) {
+				return NULL;
+			}
+			continue;
+		}
+		V1Draw(V1Ring[done & (V1_RING - 1)]);
+		atomic_store_explicit(&V1Done, done + 1, memory_order_release);
+	}
+}
+
+static void V1Wake(void)
+{
+	pthread_mutex_lock(&V1Lock);
+	pthread_cond_signal(&V1Cond);
+	pthread_mutex_unlock(&V1Lock);
+}
+
+// Until the worker has run all it was handed (and while there are more than `left`).
+static void V1WaitFor(const uint32_t left)
+{
+	unsigned spins = 0;
+	while (atomic_load_explicit(&V1Pub, memory_order_relaxed) - atomic_load_explicit(&V1Done, memory_order_acquire) > left) {
+		if (atomic_load_explicit(&V1Sleeping, memory_order_seq_cst)) {
+			V1Wake();
+		} else if (++spins > 4000) {
+			sched_yield();
+		}
+	}
+}
+
+static INLINE void V1Wait(void)
+{
+	if (V1Started) {
+		V1WaitFor(0);
+	}
+}
+
+// The command to the worker (run here when there's no thread: the same results).
+static void V1Push(const uint16_t* cmd)
+{
+	if (VramWrites != V1VramAt) {
+		V1Wait();
+		for (unsigned page = 0; page < 128; page++) {
+			if (VramWritten[page] > V1VramAt) {
+				memcpy(&V1Vram[page << 11], &VRAM[page << 11], 0x1000);
+			}
+		}
+		V1VramAt = VramWrites;
+	}
+	if (!V1Started) {
+		V1Draw(cmd);
+		return;
+	}
+	const uint32_t pub = atomic_load_explicit(&V1Pub, memory_order_relaxed);
+	if (pub - atomic_load_explicit(&V1Done, memory_order_acquire) >= V1_RING) {
+		V1WaitFor(V1_RING / 2);
+	}
+	memcpy(V1Ring[pub & (V1_RING - 1)], cmd, sizeof(V1Ring[0]));
+	atomic_store_explicit(&V1Pub, pub + 1, memory_order_seq_cst);
+	if (pub + 1 - atomic_load_explicit(&V1Done, memory_order_relaxed) >= V1_WAKE && atomic_load_explicit(&V1Sleeping, memory_order_seq_cst)) {
+		V1Wake();
+	}
+}
+
+// The emulation's side of a command: its cycles (the drawing's into V1DrawCycles), as with the GPU.
+static int32_t V1Estimate(const uint16_t* cmd)
+{
+	const unsigned t = cmd[0] & 0xF;
+	const uint16_t mode = cmd[0x2];
+	struct line_vertex p[4];
+	int32_t ret = 0, draw = 0;
+	switch (t) {
+	case 0x0:
+	case 0x1:
+	case 0x2:
+	case 0x3:
+	case 0x4:
+		PrimCorners(t == 0x0 ? FORMAT_NORMAL : t == 0x1 ? FORMAT_SCALED : FORMAT_DISTORTED, cmd, V1LocalX, V1LocalY, p);
+		ret = (mode & 0x4) ? 4 : 0;
+		if (t < 0x4 && ((mode >> 3) & 0x7) == 1) {
+			ret += 16;
+		}
+		draw = SkipCycles(p, 4, mode, QuadDMax(p) + 1, V1SysClipX, V1SysClipY);
+		break;
+	case 0x5:
+	case 0x6:
+	case 0x7:
+		ret = 1;
+		for (unsigned iter = 0; iter < ((cmd[0] & 0x1) ? 4u : 1u); iter++) {
+			p[0].x = sign_x_to_s32(13, cmd[0x6 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + V1LocalX;
+			p[0].y = sign_x_to_s32(13, cmd[0x7 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + V1LocalY;
+			p[1].x = sign_x_to_s32(13, cmd[0x6 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + V1LocalX;
+			p[1].y = sign_x_to_s32(13, cmd[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + V1LocalY;
+			draw += SkipCycles(p, 2, mode, 1, V1SysClipX, V1SysClipY);
+		}
+		break;
+	case 0x9:
+		V1SysClipX = cmd[0xA] & 0x1FFF;
+		V1SysClipY = cmd[0xB] & 0x1FFF;
+		break;
+	case 0xA:
+		V1LocalX = sign_x_to_s32(11, cmd[0x6] & 0x7FF);
+		V1LocalY = sign_x_to_s32(11, cmd[0x7] & 0x7FF);
+		break;
+	}
+	V1DrawCycles = draw ? AdjustDrawTiming(draw) : 0;
+	return ret;
+}
+
+// The emulation's copies from the drawing's state, and the VRAM's copy from the VRAM (the worker idle).
+static void V1Refresh(void)
+{
+	memcpy(V1Vram, VRAM, sizeof(V1Vram));
+	V1VramAt = VramWrites;
+	V1LocalX = LocalX;
+	V1LocalY = LocalY;
+	V1SysClipX = SysClipX;
+	V1SysClipY = SysClipY;
+}
+
+static void V1Set(const bool on)
+{
+	if (on == V1On) {
+		return;
+	}
+	V1Wait();
+	if (on) {
+		V1Refresh();
+		if (V1Threaded && !V1Started) {
+			V1Started = pthread_create(&V1Thread, NULL, V1Entry, NULL) == 0;
+		}
+	}
+	DrawVram = on ? V1Vram : VRAM;
+	V1On = on;
+}
+
+// The worker ended (before the core is unloaded).
+void VDP1_Close(void)
+{
+	V1Set(false);
+	if (V1Started) {
+		atomic_store_explicit(&V1Quit, true, memory_order_relaxed);
+		V1Wake();
+		pthread_join(V1Thread, NULL);
+		atomic_store_explicit(&V1Quit, false, memory_order_relaxed);
+		V1Started = false;
+	}
+}
+
 void VDP1_Init(void)
 {
 	vbcdpending = false;
@@ -1327,6 +1546,9 @@ void VDP1_Init(void)
 		spr_w_shift_tab[i] = (7 - i) / 3;
 	}
 	SS_SetPhysMemMap(0x05C00000, 0x05C7FFFF, VRAM, sizeof(VRAM), true);
+	// (ARMSAT_VDP1THREAD=0 keeps the drawing on the emulation's thread, with the same results.)
+	V1Allowed = satMode == SAT_MODE_FASTEST;
+	V1Threaded = sysconf(_SC_NPROCESSORS_ONLN) >= 3 && !(getenv("ARMSAT_VDP1THREAD") && !atoi(getenv("ARMSAT_VDP1THREAD")));
 	vb_status = false;
 	hb_status = false;
 	lastts = 0;
@@ -1336,6 +1558,7 @@ void VDP1_Init(void)
 
 void VDP1_Reset(bool powering_up)
 {
+	V1Wait();
 	if (powering_up) {
 		for (unsigned i = 0; i < 0x40000; i++) {
 			uint16_t val;
@@ -1423,6 +1646,10 @@ static INLINE void DoDrawing(void)
 				if (UNLIKELY((CommandData[0] & 0xF) >= 0xC)) {
 					DrawingActive = false;
 					goto Breakout;
+				} else if (V1On) {
+					V1Push(CommandData);
+					VDP1_EAT_CLOCKS(V1Estimate(CommandData));
+					VDP1_EAT_CLOCKS(V1DrawCycles);
 				} else {
 					VDP1_EAT_CLOCKS(command_table[CommandData[0] & 0xF](CommandData));
 					if (!(CommandData[0] & 0x8)) {
@@ -1504,6 +1731,7 @@ static void StartDrawing(void)
 		SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Drawing interrupted by new drawing start request.\n");
 	}
 	SS_DBG(SS_DBG_VDP1, "[VDP1] Started drawing to framebuffer %d.\n", FBDrawWhich);
+	V1Set(V1Allowed && !vdp1GlOn());
 	EDSR &= ~0x2;  // Drawing start clears CEF.
 	CurCommandAddr = 0;
 	RetCommandAddr = -1;
@@ -1520,6 +1748,7 @@ static uint16_t GpuEraseWord;
 // is loaded.
 void VDP1_GpuSync(void)
 {
+	V1Wait();
 	// (The VRAM may be another's now.)
 	++VramWrites;
 	for (unsigned i = 0; i < 128; i++) {
@@ -1619,6 +1848,7 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 					SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Drawing aborted by framebuffer swap.\n");
 					DrawingActive = false;
 				}
+				V1Wait();
 				FBDrawWhich = !FBDrawWhich;
 				FBDrawWhichPtr = FB[FBDrawWhich];
 				vdp1GlDisplay(!FBDrawWhich);
@@ -1737,6 +1967,7 @@ static INLINE void WriteReg(const unsigned which, const uint16_t value)
 {
 	SS_SetEventNT(&events[SS_EVENT_VDP2], VDP2_Update(SH7095_mem_timestamp));
 	sscpu_timestamp_t nt = VDP1_Update(SH7095_mem_timestamp);
+	V1Wait();
 
 	SS_DBG(SS_DBG_VDP1_REGW, "[VDP1] Register write: 0x%02x: 0x%04x\n", which << 1, value);
 	switch (which) {
@@ -1837,6 +2068,7 @@ void VDP1_Write8_DB(uint32_t A, uint16_t DB)
 		return;
 	}
 	if (A < 0x100000) {
+		V1Wait();
 		ne16_wbo_be8(FB[FBDrawWhich], FBAddr(A) & 0x3FFFF, DB >> (((A & 1) ^ 1) << 3));
 		return;
 	}
@@ -1853,6 +2085,7 @@ void VDP1_Write16_DB(uint32_t A, uint16_t DB)
 		return;
 	}
 	if (A < 0x100000) {
+		V1Wait();
 		FB[FBDrawWhich][(FBAddr(A) >> 1) & 0x1FFFF] = DB;
 		if (GpuDraws()) {
 			vdp1GlPoke(FBDrawWhich, (A >> 1) & 0x1FF, (A >> 10) & 0xFF, DB);
@@ -1869,6 +2102,7 @@ uint16_t VDP1_Read16_DB(uint32_t A)
 		return VRAM[A >> 1];
 	}
 	if (A < 0x100000) {
+		V1Wait();
 		return FB[FBDrawWhich][(FBAddr(A) >> 1) & 0x1FFFF];
 	}
 	return ReadReg((A - 0x100000) >> 1);
@@ -1876,6 +2110,7 @@ uint16_t VDP1_Read16_DB(uint32_t A)
 
 void VDP1_StateAction(struct StateMem* sm, bool load)
 {
+	V1Wait();
 	const TexFetchFn tffn = LineData.tffn;
 	STATE_VAR(sm, load, VRAM);
 	STATE_VAR(sm, load, FB);
@@ -1934,5 +2169,6 @@ void VDP1_StateAction(struct StateMem* sm, bool load)
 		if (!LineData.tffn) {
 			LineData.tffn = TexFetchTab[0];
 		}
+		V1Refresh();
 	}
 }
