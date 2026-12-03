@@ -374,6 +374,8 @@ static void makeStubs(void)
 		StubSwitch[w] = e->p;
 		stubWriteBack(e, w);
 		if (Turn && w == 0) {
+			// Back from the catch-up through the turn's end again, as the run loop starts a turn.
+			a64_str_w(e, RTS, RC, OFF(jit_turn_until));
 			a64_ldr_w(e, 10, RMEMP, 0);
 			a64_str_w(e, 10, RC, OFF(jit_bus));
 			a64_ldr_w(e, 10, ROTHER, OFF(timestamp));
