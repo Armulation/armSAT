@@ -1763,6 +1763,28 @@ static bool GpuErasePending;
 static int GpuEraseWhich, GpuEraseRect[4];
 static uint16_t GpuEraseWord;
 
+// The GPU's copy of an erase as the software did it: lines y0 to y1, each from x0 up to x1 in steps of unit
+// words (one step at least), going round the frame buffer where its addresses do.
+static void GpuErase(const int which, const uint32_t x0, const uint32_t x1, const uint32_t unit, const uint32_t y0, const uint32_t y1,
+	const uint16_t word)
+{
+	if (!GpuDraws() || y1 < y0) {
+		return;
+	}
+	const uint32_t words = x1 > x0 ? (x1 - x0 + unit - 1) / unit * unit : unit;
+	const uint32_t cols = MIN(words, 512u), c0 = x0 & 0x1FF;
+	const uint32_t rows = MIN(y1 - y0 + 1, 256u), r0 = y0 & 0xFF;
+	const uint32_t cx[2][2] = { { c0, MIN(c0 + cols, 512u) }, { 0, c0 + cols > 512 ? c0 + cols - 512 : 0 } };
+	const uint32_t ry[2][2] = { { r0, MIN(r0 + rows, 256u) }, { 0, r0 + rows > 256 ? r0 + rows - 256 : 0 } };
+	for (int i = 0; i < 2; i++) {
+		for (int j = 0; j < 2; j++) {
+			if (cx[i][1] > cx[i][0] && ry[j][1] > ry[j][0]) {
+				vdp1GlErase(which, (int) cx[i][0], (int) ry[j][0], (int) cx[i][1], (int) ry[j][1] - 1, word);
+			}
+		}
+	}
+}
+
 // The GPU's frame buffers made the software's (a GL context current): at the start, and after a state
 // is loaded.
 void VDP1_GpuSync(void)
@@ -1818,11 +1840,13 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 		} else {
 			// Leaving v-blank
 			InstantDrawSanityLimit = 1000000;
-			// (The GPU's copy of the erase that ran line by line as the last picture was shown.)
+			// (The GPU's copy of the erase that ran line by line as the last picture was shown: the lines
+			// it got to, one for each line shown.)
 			if (GpuErasePending) {
 				GpuErasePending = false;
-				if (GpuDraws()) {
-					vdp1GlErase(GpuEraseWhich, GpuEraseRect[0], GpuEraseRect[1], GpuEraseRect[2], GpuEraseRect[3], GpuEraseWord);
+				if (EraseYCounter > (uint32_t) GpuEraseRect[1] && EraseYCounter != ~0U) {
+					GpuErase(GpuEraseWhich, GpuEraseRect[0], GpuEraseRect[2], 2, GpuEraseRect[1], MIN((uint32_t) GpuEraseRect[3], EraseYCounter - 1),
+					         GpuEraseWord);
 				}
 			}
 			// The v-blank erase runs at once at the end of v-blank (Mednafen: not strictly
@@ -1830,12 +1854,11 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 			if (FBVBEraseActive) {
 				int32_t count = event_timestamp - FBVBEraseLastTS;
 				uint32_t y = EraseParams.y_start;
-				if (GpuDraws()) {
-					vdp1GlErase(!FBDrawWhich, EraseParams.x_start, EraseParams.y_start, EraseParams.x_bound, EraseParams.y_end, EraseParams.fill_data);
-				}
+				uint32_t x = EraseParams.x_start;
+				bool cut = false;
 				do {
 					uint16_t* fbyptr;
-					uint32_t x = EraseParams.x_start;
+					x = EraseParams.x_start;
 					fbyptr = &FB[!FBDrawWhich][(y & 0xFF) << 9];
 					if (EraseParams.rot8) {
 						fbyptr += (y & 0x100);
@@ -1849,12 +1872,21 @@ void VDP1_SetHBVB(sscpu_timestamp_t event_timestamp, bool new_hb_status, bool ne
 						count -= 8;
 						if (UNLIKELY(count <= 0)) {
 							SS_DBG(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] VB erase of framebuffer %d ran out of time.\n", !FBDrawWhich);
+							cut = true;
 							goto AbortVBErase;
 						}
 					} while (x < EraseParams.x_bound);
 				} while (++y <= EraseParams.y_end);
 			AbortVBErase:;
 				FBVBEraseActive = false;
+				// (The GPU's copy: the whole lines it got through, and the one it was cut short in.)
+				if (y > EraseParams.y_start) {
+					GpuErase(!FBDrawWhich, EraseParams.x_start, EraseParams.x_bound, 8, EraseParams.y_start, cut ? y - 1 : EraseParams.y_end,
+					         EraseParams.fill_data);
+				}
+				if (cut) {
+					GpuErase(!FBDrawWhich, EraseParams.x_start, x, 8, y, y, EraseParams.fill_data);
+				}
 			}
 
 			if (!(FBCR & FBCR_FCM) || (FBManualPending && (FBCR & FBCR_FCT))) {
