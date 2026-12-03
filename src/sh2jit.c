@@ -639,8 +639,8 @@ void sh2JitInit(const int32_t* next_event_ts)
 		CPU[w].jit_next_event = NextEvent;
 		CPU[w].jit_held = 0;
 	}
-	// Off by default until it is faster than the interpreter (ARMSAT_JIT=1 turns it on).
-	sh2JitOn = getenv("ARMSAT_JIT") && atoi(getenv("ARMSAT_JIT"));
+	// On by default; ARMSAT_JIT=0 leaves the SH-2s to the interpreter.
+	sh2JitOn = !getenv("ARMSAT_JIT") || atoi(getenv("ARMSAT_JIT"));
 	WantStats = getenv("ARMSAT_JITSTATS") != NULL;
 	if (getenv("ARMSAT_JITHOT")) {
 		Threshold = atoi(getenv("ARMSAT_JITHOT"));
