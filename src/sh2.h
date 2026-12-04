@@ -222,11 +222,15 @@ struct Sh2 {
 	int32_t jit_held;  // jit_bus is the master's while the slave's catch-up runs
 	int32_t jit_solo;  // the master's turns end in C (the slave in a wait loop: parked, or being checked)
 	uint32_t jit_drop;  // compiled code was written over: this CPU's native code leaves at its next boundary
+	// Fastest: the state at the last interrupt's acceptance, and whether its handler was RTE; NOP.
+	uint32_t storm_pc, storm_sr, storm_r15;
+	bool storm_seen, storm_rte;
 };
 
 extern struct Sh2 CPU[2];
 // The time on the SH-2s' shared bus, ahead of a CPU's own timestamp while it waits on the bus.
 extern int32_t SH7095_mem_timestamp;
+bool sh2SlaveStorm(int32_t bound);
 extern uint32_t SH7095_BusLock;
 // The last value on the external data bus.
 extern uint32_t SH7095_DB;

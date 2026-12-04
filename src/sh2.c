@@ -2279,7 +2279,17 @@ typedef int64_t int64;
 		timestamp++; \
 		MemRead32(VBR + ((vecnum) << 2), new_PC); \
 		timestamp++; \
+		if (satMode == SAT_MODE_FASTEST) { \
+			c->storm_rte = stormHandler(new_PC); \
+		} \
 	}
+
+// Fastest: whether the code at A is RTE; NOP.
+static bool stormHandler(uint32_t A)
+{
+	const uintptr_t m = SH7095_FastMap[A >> SH7095_EXT_MAP_GRAN_BITS];
+	return !(A & 1) && *(const uint16_t*) (m + A) == 0x002B && *(const uint16_t*) (m + A + 2) == 0x0009;
+}
 
 // One step; sel: the op to run (a constant, for the recompiler's per-op handlers), or 0x100 for the
 // one in Pipe_ID (the interpreter; it looks again after a spurious exception, SPEPRecover).
@@ -3148,6 +3158,32 @@ static void jitIdleTick(void)
 	}
 }
 
+// Fastest: a slave that takes an interrupt whose handler is RTE; NOP, at the same place each time,
+// goes nowhere until the interrupt's level drops, which it sees only at its next catch-up: it moves on
+// to the master's time (or its timer's next event) at once. Its stack already holds what each round
+// writes there; the bus timings of the rounds are left out.
+NO_INLINE bool sh2SlaveStorm(int32_t bound)
+{
+	struct Sh2* const c = &CPU[1];
+	if (((c->Pipe_ID >> EPENDING_PEXBITS_SHIFT) & 0xFF) != 1u << PEX_INT) {
+		return false;
+	}
+	if (c->storm_seen && c->storm_rte && c->PC == c->storm_pc && c->SR == c->storm_sr && c->R[15] == c->storm_r15 && (GetPendingInt)(c, NULL) > ((c->SR >> 4) & 0xF)) {
+		const int32_t t = MIN(bound, c->FRT_WDT_NextTS);
+		if (t > c->timestamp) {
+			c->timestamp = t;
+			return t >= bound;
+		}
+		return false;
+	}
+	c->storm_pc = c->PC;
+	c->storm_sr = c->SR;
+	c->storm_r15 = c->R[15];
+	c->storm_seen = true;
+	c->storm_rte = false;
+	return false;
+}
+
 static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t turn)
 {
 	struct Sh2* const m = &CPU[0];
@@ -3199,6 +3235,9 @@ static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t tu
 			}
 			if (LIKELY(!IdleMode[1])) {
 				while (LIKELY(m->timestamp > CPU[1].timestamp)) {
+					if (UNLIKELY(((CPU[1].Pipe_ID >> 24) | 0x80) == 0xFF) && satMode == SAT_MODE_FASTEST && sh2SlaveStorm(m->timestamp)) {
+						break;
+					}
 					if (!sh2JitRun(&CPU[1], 1)) {
 						sh2StepCpu(&CPU[1]);
 					}

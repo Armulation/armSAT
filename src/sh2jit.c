@@ -189,6 +189,9 @@ static int SlaveCatchUp(void)
 {
 	struct Sh2* const s = &CPU[1];
 	while (LIKELY(CPU[0].timestamp > s->timestamp)) {
+		if (UNLIKELY(Lean) && ((s->Pipe_ID >> 24) | 0x80) == 0xFF && sh2SlaveStorm(CPU[0].timestamp)) {
+			break;
+		}
 		if (s->timestamp < s->FRT_WDT_NextTS && lookupOrCompile(s, 1, false)) {
 			return 1;
 		}
