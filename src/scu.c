@@ -184,7 +184,7 @@ uint8_t SCU_GetMSH2Vector(void)
 	if (UNLIKELY(ILevel == 0)) {
 		SS_DBG(SS_DBG_WARNING | SS_DBG_SCU, "[SCU] [MSH2] [BUG] SCU_MSH2VectorFetch() called when ILevel == 0\n");
 	}
-	IMask = 0xBFFF;
+	IMask = (IMask & 0xFFFF0000) | 0xBFFF;
 	ILevel = 0;
 	sh2SetIRL(&CPU[0], ILevel);
 	return ret;
@@ -350,12 +350,15 @@ static INLINE void SCU_RegRW_DB(uint32_t A, uint32_t* DB, unsigned size, bool Is
 			SS_SetEventNT(&events[SS_EVENT_VDP2], VDP2_Update(SH7095_mem_timestamp));
 			break;
 		}
-		case 0xA0:
-			IMask = (IMask & ~mask) | (*DB & mask & 0xBFFF);
+		case 0xA0: {
+			// Bits 31-16 keep the value last written; a byte write fills the other byte from it (sstests).
+			const uint32_t written = ((IMask >> 16) & ~mask & 0xFFFF) | (*DB & mask & 0xBFFF);
+			IMask = (written << 16) | written;
 			if (CheckDoMasterInt()) {
 				sh2SetIRL(&CPU[0], ILevel);
 			}
 			break;
+		}
 		case 0xA4:
 			IPending &= *DB | ~mask;
 			break;
@@ -1949,23 +1952,22 @@ void SCU_Init(void)
 void SCU_Reset(bool powering_up)
 {
 	ILevel = IVec = 0;
-	IMask = 0xBFFF;
+	IMask = 0xBFFFBFFF;
 	IPending = 0;
 	ABusIProhibit = 0;
 	ASR0 = 0;
 	ASR1 = 0;
 	AREF = 0;
 	RSEL = 0;
+	Timer0_Counter = 0;
+	Timer0_Compare = 0;
+	Timer0_Met = false;
+	Timer1_Reload = 0;
+	Timer1_Counter = 0;
+	Timer1_Mode = 0;
+	Timer1_Met = false;
+	Timer_Enable = false;
 	if (powering_up) {
-		// Mednafen TODO: power-on only, or reset too?
-		Timer0_Counter = 0;
-		Timer0_Compare = 0;
-		Timer0_Met = false;
-		Timer1_Reload = 0;
-		Timer1_Counter = 0;
-		Timer1_Mode = 0;
-		Timer1_Met = false;
-		Timer_Enable = false;
 		memset(DMALevel, 0x00, sizeof(DMALevel));
 	}
 	for (unsigned i = 0; i < 3; i++) {
