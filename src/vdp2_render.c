@@ -2992,8 +2992,10 @@ static void* RThreadEntry(void* data)
 	(void) data;
 	for (;;) {
 		uint32_t tail;
+		unsigned spins = 0;
 		while (UNLIKELY((tail = atomic_load_explicit(&WQ_Tail, memory_order_acquire)) == WQ_ReadPos)) {
-			if (!DoBusyWait || !Threaded) {
+			// (A while before it sleeps: the next line is usually close.)
+			if (!Threaded || (!DoBusyWait && ++spins > 100)) {
 				struct timespec t;
 				clock_gettime(CLOCK_REALTIME, &t);
 				t.tv_nsec += 1000000;
