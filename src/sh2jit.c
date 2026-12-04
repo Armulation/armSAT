@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * The SH-2 recompiler for AArch64. A block is compiled for one CPU's state at a step boundary (PC,
+ * The SH-2 recompiler for AArch64 (and x86-64 through x64a64.h). A block is compiled for one CPU's state at a step boundary (PC,
  * Pipe_ID, Pipe_IF) and does, instruction by instruction, what the interpreter (sh2_ops.inc) does,
  * and between instructions what the run loop does (sh2RunSlice: the DMA timing kludge, the slave
  * catching up, the bus time, the next event), so the results are the interpreter's. It leaves the
@@ -23,11 +23,16 @@
 
 bool sh2JitOn;
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__x86_64__) && __has_include("../armulators/emit/x64/emit.h"))
 
-#include <sys/mman.h>
-
+#if defined(__x86_64__)
+// x0-x30 (-1: a slot). The ones x86 code keeps here: the CPUs, the timestamp, the bus time, the limit
+// and EPending with its snapshot; x0-x2 for C calls; the most used scratch.
+#define A64X64_MAP { RDI, RSI, RDX, -1, -1, -1, -1, -1, -1, RAX, RCX, R8, R9, -1, -1, -1, -1, -1, -1, RBX, -1, -1, R12, -1, RBP, R13, -1, -1, R14, R15, -1 }
+#include "x64a64.h"
+#else
 #include "a64emit.h"
+#endif
 
 enum {
 	OP_MOV_IMM_REG = 0x01, OP_MOV_W_PCREL_REG = 0x02, OP_MOV_L_PCREL_REG = 0x03, OP_MOV_REG_REG = 0x04,
@@ -81,7 +86,8 @@ enum { RC = 19, ROTHER = 20, RPAGE = 21, RTS = 22, RMEMP = 23, RMEM = 24, RLIM =
 #define OFF_R(n) (OFF(R) + 4 * (n))
 #define OFF_WB(n) (OFF(WB_until) + 4 * (n))
 
-#define CODE_SIZE (64u << 20)
+// (x86 code is about 2.5 times as large.)
+#define CODE_SIZE ((uint32_t) sizeof(a64ins) == 1 ? 256u << 20 : 64u << 20)
 #define BLOCK_MAX 48
 
 struct Entry {
@@ -99,22 +105,22 @@ static struct Entry Table[2][1u << TABLE_BITS];
 #define TABLE_INDEX(pc) ((((pc) >> 1) ^ ((pc) >> 17) ^ ((pc) >> 25)) & ((1u << TABLE_BITS) - 1))
 
 static void (*EnterStub)(struct Sh2* c, void* code);
-static uint32_t* StubExit;
-static uint32_t* StubDispatch;
-static uint32_t* StubExitLazy[2];  // x9: the boundary's state writer
-static uint32_t* StubExitMem[2];
-static uint32_t* StubSwitch[2];    // x9: the state writer or 0, x30: where to go on
-static uint32_t* StubBoundary[2];  // a boundary's slow path: x9 the state writer or 0, x30 its compare
-static uint32_t* StubResume[2];
+static a64ins* StubExit;
+static a64ins* StubDispatch;
+static a64ins* StubExitLazy[2];  // x9: the boundary's state writer
+static a64ins* StubExitMem[2];
+static a64ins* StubSwitch[2];    // x9: the state writer or 0, x30: where to go on
+static a64ins* StubBoundary[2];  // a boundary's slow path: x9 the state writer or 0, x30 its compare
+static a64ins* StubResume[2];
 // Ic: w1 a line's address; w0 = 0 when a way of its set holds it as memory does (sh2.h ic_way), the
 // lookup then done (the LRU bits, ic_ok, ic_k, ic_ptr); 1 otherwise.
-static uint32_t* StubIcWay;
+static a64ins* StubIcWay;
 // Ic, a fetch's lookup out of line (w1 the address, w2 for Cmp the 32 bits compiled): a way's, else
 // sh2JitFetch's (Cmp: other bits leave as a fetch miss does, Pipe_IF and x29 bit 0). IcTry: a way's,
 // else sh2JitFetchIf's, w0 its result.
-static uint32_t* StubIcMiss[2];
-static uint32_t* StubIcMissCmp[2];
-static uint32_t* StubIcTry[2];
+static a64ins* StubIcMiss[2];
+static a64ins* StubIcMissCmp[2];
+static a64ins* StubIcTry[2];
 // A helper called from a block (arguments in w1, w2; result in w0): the cached registers written
 // back before and loaded again after.
 static const void* const Helpers[] = {
@@ -122,8 +128,8 @@ static const void* const Helpers[] = {
 	sh2JitWrite8, sh2JitWrite16, sh2JitWrite32, sh2JitMacL, sh2JitLdcSr, sh2JitMacW, sh2JitFetch, sh2JitFetchIf, sh2JitStale,
 };
 #define NHELPERS (sizeof(Helpers) / sizeof(Helpers[0]))
-static uint32_t* StubHelper[2][NHELPERS];
-static uint32_t* CodeBlocks;
+static a64ins* StubHelper[2][NHELPERS];
+static a64ins* CodeBlocks;
 // Balanced and Fast: the master's turn in cycles before the slave catches up (sh2.c runTurns); 0 in Exact
 // Fastest's: the high work RAM (x26) and its code map (x27, the others' MA_until).
 #define RRAM 26
@@ -138,30 +144,30 @@ static bool Lean;
 // where it starts on it (sh2.h ic_ok: a lookup that would change nothing), or calls sh2JitFetch.
 static bool Ic;
 
-static uint32_t* Code;
-static uint32_t* CodeNext;   // the current chunk's hot (main path) part
-static uint32_t* HotEnd;
-static uint32_t* ColdNext;   // its cold (out-of-line) part
-static uint32_t* ColdEnd;
+static a64ins* Code;
+static a64ins* CodeNext;   // the current chunk's hot (main path) part
+static a64ins* HotEnd;
+static a64ins* ColdNext;   // its cold (out-of-line) part
+static a64ins* ColdEnd;
 // Code goes in 1 MiB chunks, main paths packed in the first half and the out-of-line pieces in the
 // second (all within a conditional branch's reach).
-#define CHUNK_WORDS (1u << 18)
+#define CHUNK_UNITS ((1u << 20) / sizeof(a64ins))
 
-static void chunkAt(uint32_t* base)
+static void chunkAt(a64ins* base)
 {
 	CodeNext = base;
-	HotEnd = base + CHUNK_WORDS / 2;
+	HotEnd = base + CHUNK_UNITS / 2;
 	ColdNext = HotEnd;
-	ColdEnd = base + CHUNK_WORDS;
+	ColdEnd = base + CHUNK_UNITS;
 }
 
 // Room for another block here, or in the next chunk (false: the buffer is full).
 static bool chunkRoom(bool move)
 {
-	if (CodeNext + 16384 <= HotEnd && ColdNext + 32768 <= ColdEnd) {
+	if (CodeNext + (64u << 10) / sizeof(a64ins) <= HotEnd && ColdNext + (128u << 10) / sizeof(a64ins) <= ColdEnd) {
 		return true;
 	}
-	if (ColdEnd + CHUNK_WORDS > Code + CODE_SIZE / 4) {
+	if (ColdEnd + CHUNK_UNITS > Code + CODE_SIZE / sizeof(a64ins)) {
 		return false;
 	}
 	if (move) {
@@ -283,11 +289,11 @@ static void stubWriteBack(struct A64* e, unsigned which)
 
 static void makeStubs(void)
 {
-	struct A64 a = { Code, Code + 4096, false };
+	struct A64 a = { .p = Code, .end = Code + (64u << 10) / sizeof(a64ins) };
 	struct A64* e = &a;
-	uint32_t* toExit[32];
+	a64ins* toExit[32];
 	unsigned nExit = 0;
-	uint32_t* toDispatch[2];
+	a64ins* toDispatch[2];
 	unsigned nDispatch = 0;
 
 	// EnterStub(c, code)
@@ -316,9 +322,9 @@ static void makeStubs(void)
 	// is switched out), neither CPU resumable.
 	StubExit = e->p;
 	a64_ldr_x(e, 10, 20, OFF(jit_resume));
-	uint32_t* noOther = a64_cbz_x(e, 10);
+	a64ins* noOther = a64_cbz_x(e, 10);
 	a64_ldr_x(e, 11, 20, OFF(jit_mat));
-	uint32_t* noMat = a64_cbz_x(e, 11);
+	a64ins* noMat = a64_cbz_x(e, 11);
 	a64_mov_x(e, 0, 20);
 	a64_ldr_w(e, 1, 20, OFF(jit_snap));
 	a64_blr(e, 11);
@@ -376,14 +382,14 @@ static void makeStubs(void)
 
 	// IcWay (x9-x17 and x30 are free here).
 	{
-		uint32_t* const entry = e->p;
+		a64ins* const entry = e->p;
 		a64_ubfm_w(e, 9, 1, 4, 9);
 		a64_add_x_lsl(e, 10, RC, 9, 4);
 		a64_mov_x_imm(e, 11, OFF(ic_way));
 		a64_add_x(e, 10, 10, 11);
 		a64_ldp_w(e, 11, 12, 10, 0);
 		a64_ldp_w(e, 13, 14, 10, 8);
-		uint32_t* found[4];
+		a64ins* found[4];
 		a64_cmp_w(e, 11, 1);
 		found[0] = a64_bcond(e, A64_EQ);
 		a64_cmp_w(e, 12, 1);
@@ -394,7 +400,7 @@ static void makeStubs(void)
 		found[3] = a64_bcond(e, A64_EQ);
 		a64_mov_w_imm(e, 0, 1);
 		a64_ret(e);
-		uint32_t* common[4];
+		a64ins* common[4];
 		for (unsigned k = 0; k < 4; k++) {
 			a64_patch(found[k], e->p);
 			a64_mov_w_imm(e, 15, k);
@@ -492,9 +498,9 @@ static void makeStubs(void)
 		a64_str_x(e, 30, RC, OFF(jit_back));
 		if (w == 1) {
 			a64_ldr_x(e, 10, ROTHER, OFF(jit_resume));
-			uint32_t* masterThere = a64_cbnz_x(e, 10);
+			a64ins* masterThere = a64_cbnz_x(e, 10);
 			// Back to C: this slave's pipeline state written (x9 if lazy), not resumable.
-			uint32_t* noMat = a64_cbz_x(e, 9);
+			a64ins* noMat = a64_cbz_x(e, 9);
 			a64_mov_x(e, 0, RC);
 			a64_mov_w(e, 1, RSNAP);
 			a64_blr(e, 9);
@@ -508,7 +514,7 @@ static void makeStubs(void)
 		a64_mov_x(e, RC, ROTHER);
 		a64_mov_x(e, ROTHER, 10);
 		a64_ldr_x(e, 10, RC, OFF(jit_resume));
-		uint32_t* none = w == 0 ? a64_cbz_x(e, 10) : NULL;
+		a64ins* none = w == 0 ? a64_cbz_x(e, 10) : NULL;
 		a64_str_x(e, XZR, RC, OFF(jit_resume));
 		a64_br(e, 10);
 		if (w == 0) {
@@ -516,7 +522,7 @@ static void makeStubs(void)
 			// to the master.
 			a64_patch(none, e->p);
 			a64_mov_x_imm(e, 16, (uintptr_t) SlaveCatchUp);
-			a64_blr(e, 16);
+			a64_call_c(e, 16);
 			toDispatch[nDispatch++] = a64_cbnz_w(e, 0);
 			a64_mov_x(e, 10, RC);
 			a64_mov_x(e, RC, ROTHER);
@@ -532,13 +538,13 @@ static void makeStubs(void)
 	// compare (x30) with the limit again, or out.
 	for (unsigned w = 0; w < 2; w++) {
 		StubBoundary[w] = e->p;
-		uint32_t* out[6];
+		a64ins* out[6];
 		unsigned nout = 0;
 		a64_ldr_w(e, 10, RC, OFF(jit_drop));
 		out[nout++] = a64_cbnz_w(e, 10);
 		if (w == 0 && Turn) {
 			a64_ldr_w(e, 10, RC, OFF(DMA_PenaltyKludgeAccum));
-			uint32_t* none = a64_cbz_w(e, 10);
+			a64ins* none = a64_cbz_w(e, 10);
 			a64_add_w(e, RTS, RTS, 10);
 			a64_str_w(e, WZR, RC, OFF(DMA_PenaltyKludgeAccum));
 			a64_patch(none, e->p);
@@ -546,10 +552,10 @@ static void makeStubs(void)
 			a64_ldr_w(e, 11, 16, 0);
 			a64_ldr_w(e, 10, RC, OFF(jit_turn_until));
 			a64_cmp_w(e, RTS, 10);
-			uint32_t* ended = a64_bcond(e, A64_GE);
+			a64ins* ended = a64_bcond(e, A64_GE);
 			a64_cmp_w(e, RMEM, 11);
-			uint32_t* ended2 = a64_bcond(e, A64_GE);
-			uint32_t* timers = a64_b(e);
+			a64ins* ended2 = a64_bcond(e, A64_GE);
+			a64ins* timers = a64_b(e);
 			a64_patch(ended, e->p);
 			a64_patch(ended2, e->p);
 			// The turn is over: the slave catches up (in C if it's in a wait loop), then the bus time
@@ -573,7 +579,7 @@ static void makeStubs(void)
 			out[nout++] = a64_bcond(e, A64_GE);
 		} else if (w == 0) {
 			a64_ldr_w(e, 10, RC, OFF(DMA_PenaltyKludgeAccum));
-			uint32_t* none = a64_cbz_w(e, 10);
+			a64ins* none = a64_cbz_w(e, 10);
 			a64_add_w(e, RTS, RTS, 10);
 			a64_str_w(e, WZR, RC, OFF(DMA_PenaltyKludgeAccum));
 			a64_patch(none, e->p);
@@ -602,7 +608,7 @@ static void makeStubs(void)
 		for (unsigned i = 0; i < nout; i++) {
 			a64_patch(out[i], e->p);
 		}
-		uint32_t* lazy = a64_cbnz_x(e, 9);
+		a64ins* lazy = a64_cbnz_x(e, 9);
 		a64_patch(a64_b(e), StubExitMem[w]);
 		a64_patch(lazy, e->p);
 		a64_patch(a64_b(e), StubExitLazy[w]);
@@ -615,7 +621,7 @@ static void makeStubs(void)
 			a64_stp_x_pre(e, 29, 30, SP, -16);
 			a64_mov_x(e, 0, RC);
 			a64_mov_x_imm(e, 16, (uintptr_t) Helpers[h]);
-			a64_blr(e, 16);
+			a64_call_c(e, 16);
 			a64_mov_w(e, 17, 0);
 			emitReload(e, w);
 			if (Lean) {
@@ -638,16 +644,16 @@ static void makeStubs(void)
 			hFetchIf = Helpers[h] == (const void*) sh2JitFetchIf ? h : hFetchIf;
 		}
 		for (unsigned kind = 0; kind < 3; kind++) {
-			uint32_t* const entry = e->p;
+			a64ins* const entry = e->p;
 			a64_stp_x_pre(e, 1, 2, SP, -32);
 			a64_str_x(e, 30, SP, 16);
 			a64_movn_w(e, 9, 0xF, 0);
 			a64_and_w(e, 1, 1, 9);
 			a64_patch(a64_bl(e), StubIcWay);
-			uint32_t* found = a64_cbz_w(e, 0);
+			a64ins* found = a64_cbz_w(e, 0);
 			a64_ldp_x(e, 1, 2, SP, 0);
 			a64_patch(a64_bl(e), StubHelper[w][kind == 2 ? hFetchIf : hFetch]);
-			uint32_t* same = NULL;
+			a64ins* same = NULL;
 			if (kind == 1) {
 				a64_ldr_x(e, 2, SP, 8);
 				a64_cmp_w(e, 0, 2);
@@ -689,7 +695,7 @@ static void makeStubs(void)
 // as the code map hasn't dropped the code), once there is one: until then the place is looked up as
 // ever, and the branch is written in when the block is compiled.
 struct Link {
-	uint32_t* site;
+	a64ins* site;
 	uint32_t pc, pid, pif;
 	int32_t next;
 	uint8_t which;
@@ -717,19 +723,18 @@ static void linksRollback(int32_t from)
 	}
 }
 
-static void linkBranch(uint32_t* site, const void* to)
+static void linkBranch(a64ins* site, const void* to)
 {
-	*site = 0x14000000 | (uint32_t) (((const uint32_t*) to - site) & 0x03FFFFFF);
-	__builtin___clear_cache((char*) site, (char*) (site + 1));
+	a64_link(site, to);
 	StatLinks++;
 }
 
 // A block was compiled: the places waiting for it branch to it.
 // Where a link goes in a block: past the check of IBuffer of one entered at PC & 2 (Ic).
-enum { IC_ENTRY_WORDS = 5 };
+static size_t IcEntryLen;
 static void* linkTarget(const struct Entry* en)
 {
-	return Ic && (en->pc & 2) ? (void*) ((uint32_t*) en->fast + IC_ENTRY_WORDS) : en->fast;
+	return Ic && (en->pc & 2) ? (void*) ((a64ins*) en->fast + IcEntryLen) : en->fast;
 }
 
 static void linksResolve(unsigned which, const struct Entry* en)
@@ -765,12 +770,11 @@ void sh2JitInit(const int32_t* next_event_ts)
 	NextEvent = next_event_ts;
 	Decode = sh2DecodeTab();
 	if (!Code) {
-		void* p = mmap(NULL, CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (p == MAP_FAILED) {
+		Code = a64_code_alloc(CODE_SIZE);
+		if (!Code) {
 			sh2JitOn = false;
 			return;
 		}
-		Code = p;
 	}
 	Turn = satTurn();
 	Lean = satMode == SAT_MODE_FASTEST;
@@ -841,7 +845,7 @@ void sh2JitCodeRange(uintptr_t* start, uintptr_t* blocks, uintptr_t* end)
 {
 	*start = (uintptr_t) Code;
 	*blocks = (uintptr_t) CodeBlocks;
-	*end = (uintptr_t) (Code + CODE_SIZE / 4);
+	*end = (uintptr_t) (Code + CODE_SIZE / sizeof(a64ins));
 }
 
 void sh2JitStats(uint64_t* blocks, uint64_t* runs, uint64_t* instrs)
@@ -867,14 +871,14 @@ enum { TH_FMISS, TH_MAT, TH_EXITLAZY, TH_SLOW, TH_ICMISS, TH_ICABORT, TH_ICENTRY
 
 struct Thunk {
 	unsigned kind;
-	uint32_t* site;    // FMISS: the branch to it; MAT: the ADR of it; EXITLAZY: the first branch
-	uint32_t* back;    // FMISS: where it goes on
+	a64ins* site;    // FMISS: the branch to it; MAT: the ADR of it; EXITLAZY: the first branch
+	a64ins* back;    // FMISS: where it goes on
 	struct State st;
 	unsigned mat;      // EXITLAZY, SWITCH: its state writer's thunk (~0: none)
 	unsigned exitThunk;  // SWITCH: the lazy exit (~0: a memory-state exit)
-	uint32_t* sites[6];
+	a64ins* sites[6];
 	unsigned nsites;
-	uint32_t* adrs[4];
+	a64ins* adrs[4];
 	unsigned nadrs;
 	// ICMISS: the fetch's address, and (cmp) the 32 bits compiled for it. ICABORT: cmp, the step's
 	// timestamp and snapshot put back.
@@ -889,12 +893,12 @@ struct Ctx {
 	uint64_t* stats;
 	unsigned which;
 	uint32_t pageAddr;  // the SH-2 address x21 points at
-	uint32_t* fastEntry;
-	uint32_t* thunkStart;
+	a64ins* fastEntry;
+	a64ins* thunkStart;
 	struct Thunk thunks[BLOCK_MAX * 5 + 16];
 	unsigned nthunks;
-	uint32_t* memExits[BLOCK_MAX * 8 + 16];  // to the block's one ExitMem trampoline
-	uint32_t* memTramp;
+	a64ins* memExits[BLOCK_MAX * 8 + 16];  // to the block's one ExitMem trampoline
+	a64ins* memTramp;
 	unsigned nmemExits;
 	// Registers whose WB_until the timestamp is known to have reached on this path through the block
 	// (the timestamp never goes back; only a load into the register moves its WB_until on).
@@ -964,7 +968,7 @@ static struct Thunk* newThunk(struct Ctx* x, unsigned kind)
 	return t;
 }
 
-static void memExit(struct Ctx* x, uint32_t* br)
+static void memExit(struct Ctx* x, a64ins* br)
 {
 	if (x->nmemExits >= sizeof(x->memExits) / sizeof(x->memExits[0])) {
 		x->e.full = true;
@@ -1017,7 +1021,7 @@ static void writeStateAt(struct Ctx* x, const struct State* s, int base, int sna
 	imm(x, 9, s->pid);
 	a64_orr_w(e, 9, 9, 10);
 	a64_str_w(e, 9, base, OFF(Pipe_ID));
-	uint32_t* skip = a64_tbnz(e, snap, 0);
+	a64ins* skip = a64_tbnz(e, snap, 0);
 	imm(x, 9, s->pif);
 	a64_str_w(e, 9, base, OFF(Pipe_IF));
 	if (Ic && (x->noFetch || s->pc == x->pageAddr + 4) && (s->pc & 2)) {
@@ -1256,7 +1260,7 @@ static struct Thunk* lazyExit(struct Ctx* x, const struct State* s, struct Thunk
 	return ex;
 }
 
-static void exitSite(struct Thunk* ex, uint32_t* br)
+static void exitSite(struct Thunk* ex, a64ins* br)
 {
 	if (ex->nsites < 6) {
 		ex->sites[ex->nsites++] = br;
@@ -1312,8 +1316,7 @@ static void emitChainOrExit(struct Ctx* x, uint32_t pc, unsigned what, const str
 		const uint32_t pid = w | (uint32_t) Decode[w] << 24;
 		const uint32_t pif = *(const uint16_t*) (SH7095_FastMap[(pc - 2) >> SH7095_EXT_MAP_GRAN_BITS] + (pc - 2));
 		const struct Entry* en = &Table[x->which][TABLE_INDEX(pc)];
-		uint32_t* const site = e->p;
-		a64(e, 0xD503201F);  // nop, or the branch
+		a64ins* const site = a64_link_site(e);
 		if (!e->full) {
 			if (en->fast && en->pc == pc && en->pipe_id == pid && en->pipe_if == pif) {
 				linkBranch(site, linkTarget(en));
@@ -1367,7 +1370,7 @@ static void emitThunksCold(struct Ctx* x)
 {
 	struct A64* e = &x->e;
 	// The block's memory-state exits.
-	uint32_t* memTramp = e->p;
+	a64ins* memTramp = e->p;
 	x->memTramp = memTramp;
 	a64_patch(a64_b(e), StubExitMem[x->which]);
 	for (unsigned i = 0; i < x->nmemExits; i++) {
@@ -1394,7 +1397,7 @@ static void emitThunksCold(struct Ctx* x)
 			break;
 		case TH_ICABORT: {
 			a64_patch(t->site, e->p);
-			uint32_t* stale = NULL;
+			a64ins* stale = NULL;
 			if (t->expect) {
 				// (A lookup after this one in the step that would leave: before this one's done.)
 				imm(x, 1, t->expect);
@@ -1574,12 +1577,12 @@ static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* 
 	if (size == 1) {
 		a64_lsr_w_imm(e, 9, 1, 25);
 	} else {
-		a64(e, 0x13800000 | 1u << 16 | 25u << 10 | 1u << 5 | 9);  // ror w9, w1, #25
+		a64_ror_w_imm(e, 9, 1, 25);
 		a64_ubfm_w(e, 9, 9, 0, size == 4 ? 8 : 7);
 	}
 	a64_cmp_w_imm(e, 9, 3);
-	uint32_t* slow = a64_bcond(e, A64_NE);
-	uint32_t* code = NULL;
+	a64ins* slow = a64_bcond(e, A64_NE);
+	a64ins* code = NULL;
 	a64_ubfm_w(e, 9, 1, 0, 19);
 	if (write) {
 		// A write over compiled code goes the long way, which drops the code.
@@ -1592,27 +1595,31 @@ static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* 
 		code = a64_cbnz_w(e, 10);
 	}
 	if (size == 1) {
-		a64(e, 0x52000000 | 9u << 5 | 9);  // eor w9, w9, #1
+		a64_eor_w_imm(e, 9, 9, 1);
 	}
 	if (write) {
 		ld(x, 10, OFF(park_ops));
 		a64_add_w_imm(e, 10, 10, 1);
 		st(x, 10, OFF(park_ops));
 		if (size == 4) {
-			a64(e, 0x13800000 | 2u << 16 | 16u << 10 | 2u << 5 | 10);  // ror w10, w2, #16
-			a64(e, 0xB8296B4A);  // str w10, [x26, x9]
+			a64_ror_w_imm(e, 10, 2, 16);
+			a64_str_w_reg(e, 10, RRAM, 9);
 		} else {
-			a64(e, (size == 2 ? 0x78296B40u : 0x38296B40u) | 2);  // strh/strb w2, [x26, x9]
+			if (size == 2) {
+				a64_strh_w_reg(e, 2, RRAM, 9);
+			} else {
+				a64_strb_w_reg(e, 2, RRAM, 9);
+			}
 		}
 	} else if (size == 4) {
-		a64(e, 0xB8696B40);  // ldr w0, [x26, x9]
-		a64(e, 0x13800000 | 0u << 16 | 16u << 10 | 0u << 5 | 0);  // ror w0, w0, #16
+		a64_ldr_w_reg(e, 0, RRAM, 9);
+		a64_ror_w_imm(e, 0, 0, 16);
 	} else if (size == 2) {
 		a64_ldrh_w_reg(e, 0, RRAM, 9);
 	} else {
 		a64_ldrb_w_reg(e, 0, RRAM, 9);
 	}
-	uint32_t* done = a64_b(e);
+	a64ins* done = a64_b(e);
 	a64_patch(slow, e->p);
 	if (code) {
 		a64_patch(code, e->p);
@@ -1631,28 +1638,28 @@ static void emitRamReadFast(struct Ctx* x, unsigned size, const void* fn)
 	if (size == 1) {
 		a64_lsr_w_imm(e, 9, 1, 25);
 	} else {
-		a64(e, 0x13800000 | 1u << 16 | 25u << 10 | 1u << 5 | 9);  // ror w9, w1, #25
+		a64_ror_w_imm(e, 9, 1, 25);
 		a64_ubfm_w(e, 9, 9, 0, size == 4 ? 8 : 7);
 	}
 	a64_cmp_w_imm(e, 9, 3);
-	uint32_t* slow = a64_bcond(e, A64_NE);
-	uint32_t* off = a64_cbz_x(e, RRAM);
+	a64ins* slow = a64_bcond(e, A64_NE);
+	a64ins* off = a64_cbz_x(e, RRAM);
 	a64_ubfm_w(e, 9, 1, 0, 19);
 	if (size == 1) {
-		a64(e, 0x52000000 | 9u << 5 | 9);  // eor w9, w9, #1
+		a64_eor_w_imm(e, 9, 9, 1);
 		a64_ldrb_w_reg(e, 0, RRAM, 9);
 	} else if (size == 2) {
 		a64_ldrh_w_reg(e, 0, RRAM, 9);
 	} else {
-		a64(e, 0xB8696B40);  // ldr w0, [x26, x9]
-		a64(e, 0x13800000 | 0u << 16 | 16u << 10 | 0u << 5 | 0);  // ror w0, w0, #16
+		a64_ldr_w_reg(e, 0, RRAM, 9);
+		a64_ror_w_imm(e, 0, 0, 16);
 	}
 	a64_add_w_imm(e, 9, RTS, 1);
 	a64_cmp_w(e, RMA, 9);
 	a64_csel_w(e, RMA, 9, RMA, A64_LT);
 	st(x, RMA, OFF(MA_until));
 	updateMAK(e);
-	uint32_t* done = a64_b(e);
+	a64ins* done = a64_b(e);
 	a64_patch(slow, e->p);
 	a64_patch(off, e->p);
 	callHelper(x, fn);
@@ -2013,11 +2020,11 @@ static void emitSimpleBody(struct Ctx* x, unsigned op, uint16_t w)
 		wbCheck(x, n);
 		wbCheck(x, m);
 		if (op == OP_ADDC_REG_REG) {
-			a64(e, 0x8B000000 | (11 << 16) | (10 << 5) | 10);   // add x10, x10, x11 (zero-extended W)
-			a64(e, 0x8B000000 | (13 << 16) | (10 << 5) | 10);   // add x10, x10, x13
+			a64_add_x(e, 10, 10, 11);   // (zero-extended W)
+			a64_add_x(e, 10, 10, 13);
 		} else {
-			a64(e, 0xCB000000 | (11 << 16) | (10 << 5) | 10);   // sub x10, x10, x11
-			a64(e, 0xCB000000 | (13 << 16) | (10 << 5) | 10);   // sub x10, x10, x13
+			a64_sub_x(e, 10, 10, 11);
+			a64_sub_x(e, 10, 10, 13);
 		}
 		st(x, 10, OFF_R(n));
 		a64_lsr_x_imm(e, 12, 10, 32);
@@ -2259,15 +2266,15 @@ static void fetchDynamic(struct Ctx* x, int addrReg, bool forceFill)
 static void fetchDynamicIc(struct Ctx* x, int r, bool forceFill)
 {
 	struct A64* e = &x->e;
-	uint32_t* odd = forceFill ? NULL : a64_tbnz(e, r, 1);
+	a64ins* odd = forceFill ? NULL : a64_tbnz(e, r, 1);
 	a64_ubfm_w(e, 9, r, 4, 9);
 	a64_add_x_lsl(e, 16, RC, 9, 2);
 	a64_ldr_w(e, 10, 16, OFF(ic_ok));
 	a64_movn_w(e, 11, 0xF, 0);
 	a64_and_w(e, 11, r, 11);
 	a64_cmp_w(e, 10, 11);
-	uint32_t* miss = a64_bcond(e, A64_NE);
-	uint32_t* const back = e->p;
+	a64ins* miss = a64_bcond(e, A64_NE);
+	a64ins* const back = e->p;
 	a64_ubfm_w(e, 9, r, 4, 9);
 	a64_add_x_lsl(e, 16, RC, 9, 3);
 	a64_ldr_x(e, 16, 16, OFF(ic_ptr));
@@ -2282,7 +2289,7 @@ static void fetchDynamicIc(struct Ctx* x, int r, bool forceFill)
 	if (forceFill) {
 		a64_uxth_w(e, 10, 9);
 	}
-	uint32_t* done = a64_b(e);
+	a64ins* done = a64_b(e);
 	// The lookup: a way holding the line as memory does, else the helper.
 	a64_patch(miss, e->p);
 	st(x, r, OFF(jit_ictmp));
@@ -2430,22 +2437,22 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.noFetch = StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000 && !smcNear(A0, BLOCK_MAX * 2 + 8);
 	x.icSeen.n = 0;
 	const int32_t link0 = LinkCount;
-	uint32_t* const start = CodeNext;
+	a64ins* const start = CodeNext;
 	struct A64* e = &x.e;
 
 	// Full entry: the registers from memory; fast entry: only x21.
 	reloadRegs(&x);
 	x.fastEntry = e->p;
 	if (Ic && (c->PC & 2)) {
-		// The word at PC is taken from IBuffer: with the state from memory, checked (IC_ENTRY_WORDS;
-		// a link from a block that took it as compiled goes past).
+		// The word at PC is taken from IBuffer: with the state from memory, checked (IcEntryLen, the
+		// same for every block; a link from a block that took it as compiled goes past).
 		ld(&x, 9, OFF(IBuffer));
 		const uint32_t want = (uint32_t) wordAt(c->PC - 2) << 16 | wordAt(c->PC);
-		a64_movz_w(e, 10, want & 0xFFFF, 0);
-		a64_movk_w(e, 10, want >> 16, 1);
+		a64_mov_w_imm32(e, 10, want);
 		a64_cmp_w(e, 9, 10);
 		struct Thunk* t = newThunk(&x, TH_ICENTRY);
 		t->site = a64_bcond(e, A64_NE);
+		IcEntryLen = (size_t) (e->p - x.fastEntry);
 	}
 	if (Ic) {
 		// (Nothing is pending where a block starts; an exit at its first step writes the snapshot.)
@@ -2515,7 +2522,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				if (!exBefore) {
 					exBefore = lazyExit(&x, &before, NULL);
 				}
-				uint32_t* const fine = a64_bcond(e, A64_EQ);
+				a64ins* const fine = a64_bcond(e, A64_EQ);
 				a64_mov_w_imm(e, 9, 1);
 				st(&x, 9, OFF(jit_icstep));
 				exitSite(exBefore, a64_b(e));
@@ -2649,7 +2656,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 			if (op == OP_BF || op == OP_BT || op == OP_BF_S || op == OP_BT_S) {
 				ld(&x, 10, OFF(SR));
 				const bool onFalse = op == OP_BF || op == OP_BF_S;
-				uint32_t* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
+				a64ins* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
 				const uint16_t wbDone = x.wbDone;
 				const bool helped = x.helped;
 				const bool repZero = x.repZero;
@@ -2732,7 +2739,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	if (!count) {
 		return NULL;
 	}
-	if (e->p[-1] != 0xD61F0220) {
+	if (!a64_ends_br(e, 17)) {
 		// Every way through ends in the chain's BR x17; anything else is a mistake here.
 		linksRollback(link0);
 		return NULL;

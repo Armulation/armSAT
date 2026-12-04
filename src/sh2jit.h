@@ -6,7 +6,7 @@
 
 #include "sh2.h"
 
-// The SH-2 recompiler (AArch64): native blocks that do exactly what the interpreter does, step for
+// The SH-2 recompiler (AArch64 and x86-64): native blocks that do exactly what the interpreter does, step for
 // step, including the run loop's work between steps. sh2JitOn is false where there's no recompiler.
 extern bool sh2JitOn;
 void sh2JitInit(const int32_t* next_event_ts);

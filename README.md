@@ -52,8 +52,9 @@ The core's Mode option (it takes effect on the next start; `SATRUN_MODE` for `sa
 In Fast and Fastest the sound CPU and chip run on a thread of their own, with the same results as on
 the emulation's thread (`ARMSAT_SOUNDTHREAD=0` keeps them there).
 
-On AArch64 the SH-2s and the SCU DSP's programs are recompiled in every mode (`ARMSAT_JIT=0` and
+On AArch64 and x86-64 the SH-2s and the SCU DSP's programs are recompiled in every mode (`ARMSAT_JIT=0` and
 `ARMSAT_DSPJIT=0` leave them to the interpreter). The DSP's recompiler has the interpreter's results.
+Both are written for AArch64; on x86-64, `src/x64a64.h` emits x86 code for the same operations.
 
 ## License
 

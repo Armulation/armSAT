@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * A recompiler for the SCU DSP on AArch64, with the interpreter's results. A block starts where the
+ * A recompiler for the SCU DSP on AArch64 (and x86-64 through x64a64.h), with the interpreter's results. A block starts where the
  * instruction at PC - 1 is the one about to run, not looped, and runs to a jump, BTM or MVI to the PC
  * (with its delay slot), or up to an instruction it leaves to the interpreter (DMA, END/ENDI, LPS).
  * Every instruction takes two cycles, and the block leaves where the interpreter's loop would stop.
@@ -14,11 +14,16 @@
 
 int dspJitOn;
 
-#if defined(__aarch64__) || defined(DSPJIT_EMIT_TEST)
+#if defined(__aarch64__) || (defined(__x86_64__) && __has_include("../armulators/emit/x64/emit.h"))
 
-#include <sys/mman.h>
-
+#if defined(__x86_64__)
+// x0-x30 (-1: a slot): x86 code keeps the DSP, its cycle count, AC, P, CT, the data RAM and PC here
+// (none of the registers C keeps: the entry saves nothing).
+#define A64X64_MAP { RDI, RSI, RDX, RAX, -1, -1, RCX, -1, -1, -1, -1, R8, -1, -1, -1, R9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 }
+#include "x64a64.h"
+#else
 #include "a64emit.h"
+#endif
 
 enum { CODE_SIZE = 1 << 20, MAX_LEN = 64 };
 
@@ -27,29 +32,29 @@ enum { CODE_SIZE = 1 << 20, MAX_LEN = 64 };
 // Kept in registers while compiled code runs; x13, x14 and x17 are scratch, w15 a target address.
 enum { R_DSP = 0, R_CC = 1, R_AC = 2, R_P = 3, R_RX = 4, R_RY = 5, R_CT = 6, R_Z = 7, R_S = 8, R_C = 9, R_V = 10, R_DR = 11, R_ALU = 12, T0 = 13, T1 = 14, R_PC = 15, R_TAB = 16, T2 = 17 };
 
-static uint32_t* Code;
-static uint32_t* Blocks;
+static a64ins* Code;
+static a64ins* Blocks;
 static struct A64 E;
 static void* Block[256];
 static uint8_t NoComp[256];
 static const struct ScuDsp* Prog;
 static void (*Enter)(struct ScuDsp*, void*);
-static uint32_t* ExitNormal;
-static uint32_t* ExitRaw;
-static uint32_t* DispatchDyn;
+static a64ins* ExitNormal;
+static a64ins* ExitRaw;
+static a64ins* DispatchDyn;
 
-static void ldr_w_idx(int rt, int rn, int rm) { a64(&E, 0xB8605800 | (rm << 16) | (rn << 5) | rt); }
-static void str_w_idx(int rt, int rn, int rm) { a64(&E, 0xB8205800 | (rm << 16) | (rn << 5) | rt); }
-static void adds_w(int rd, int rn, int rm) { a64(&E, 0x2B000000 | (rm << 16) | (rn << 5) | rd); }
-static void subs_w(int rd, int rn, int rm) { a64(&E, 0x6B000000 | (rm << 16) | (rn << 5) | rd); }
-static void adds_x(int rd, int rn, int rm) { a64(&E, 0xAB000000 | (rm << 16) | (rn << 5) | rd); }
-static void subs_w_imm(int rd, int rn, uint32_t imm) { a64(&E, 0x71000000 | (imm << 10) | (rn << 5) | rd); }
-static void lsl_x(int rd, int rn, int s) { a64(&E, 0xD3400000 | (((64 - s) & 63) << 16) | ((63 - s) << 10) | (rn << 5) | rd); }
-static void sxtw(int rd, int rn) { a64(&E, 0x93407C00 | (rn << 5) | rd); }
-static void bfxil32(int rd, int rn) { a64(&E, 0xB3407C00 | (rn << 5) | rd); }
-static void orr_x_lsl(int rd, int rn, int rm, int s) { a64(&E, 0xAA000000 | (rm << 16) | (s << 10) | (rn << 5) | rd); }
-static void ror_w(int rd, int rn, int s) { a64(&E, 0x13800000 | (rn << 16) | (s << 10) | (rn << 5) | rd); }
-static void and_ct_mask(void) { a64(&E, 0x1200D400 | (R_CT << 5) | R_CT); }  // and w6, w6, #0x3F3F3F3F
+static void ldr_w_idx(int rt, int rn, int rm) { a64_ldr_w_reg_lsl2(&E, rt, rn, rm); }
+static void str_w_idx(int rt, int rn, int rm) { a64_str_w_reg_lsl2(&E, rt, rn, rm); }
+static void adds_w(int rd, int rn, int rm) { a64_adds_w(&E, rd, rn, rm); }
+static void subs_w(int rd, int rn, int rm) { a64_subs_w(&E, rd, rn, rm); }
+static void adds_x(int rd, int rn, int rm) { a64_adds_x(&E, rd, rn, rm); }
+static void subs_w_imm(int rd, int rn, uint32_t imm) { a64_subs_w_imm(&E, rd, rn, imm); }
+static void lsl_x(int rd, int rn, int s) { a64_lsl_x_imm(&E, rd, rn, s); }
+static void sxtw(int rd, int rn) { a64_sxtw(&E, rd, rn); }
+static void bfxil32(int rd, int rn) { a64_bfxil32_x(&E, rd, rn); }
+static void orr_x_lsl(int rd, int rn, int rm, int s) { a64_orr_x_lsl(&E, rd, rn, rm, s); }
+static void ror_w(int rd, int rn, int s) { a64_ror_w_imm(&E, rd, rn, s); }
+static void and_ct_mask(void) { a64_and_w_imm(&E, R_CT, R_CT, 0x3F3F3F3F); }
 static void ubfx_w(int rd, int rn, int lsb, int w) { a64_ubfm_w(&E, rd, rn, lsb, lsb + w - 1); }
 static void bfi_w(int rd, int rn, int lsb, int w) { a64_bfm_w(&E, rd, rn, (32 - lsb) & 31, w - 1); }
 
@@ -151,9 +156,9 @@ static void general(uint32_t instr)
 		if (alu_op >= 4 && alu_op <= 6) {
 			a64_cset_w(&E, R_C, alu_op == 5 ? A64_LO : A64_HS);
 			a64_cset_w(&E, T1, A64_VS);
-			a64_orr_w(&E, R_V, R_V, T1);
 			a64_cset_w(&E, R_Z, A64_EQ);
 			a64_cset_w(&E, R_S, A64_MI);
+			a64_orr_w(&E, R_V, R_V, T1);
 		} else {
 			if (alu_op <= 3) {
 				a64_movz_w(&E, R_C, 0, 0);
@@ -272,7 +277,7 @@ static void general(uint32_t instr)
 }
 
 // The branch taken when the condition fails, or NULL with *never set when it always fails.
-static uint32_t* condFail(unsigned cond, bool* never)
+static a64ins* condFail(unsigned cond, bool* never)
 {
 	*never = false;
 	if (!(cond & 0x40)) {
@@ -307,7 +312,7 @@ static void mvi(uint32_t instr)
 	const unsigned cond = (instr >> 19) & 0x7F;
 	const uint32_t imm = (cond & 0x40) ? (uint32_t) ((int32_t) (instr << 13) >> 13) : (uint32_t) ((int32_t) (instr << 7) >> 7);
 	bool never;
-	uint32_t* skip = condFail(cond, &never);
+	a64ins* skip = condFail(cond, &never);
 	if (never) {
 		return;
 	}
@@ -354,7 +359,7 @@ static void step(uint32_t instr)
 static void tick(unsigned next)
 {
 	subs_w_imm(R_CC, R_CC, 2);
-	uint32_t* ok = a64_bcond(&E, A64_GT);
+	a64ins* ok = a64_bcond(&E, A64_GT);
 	a64_movz_w(&E, R_PC, next & 0xFF, 0);
 	a64_patch(a64_b(&E), ExitNormal);
 	a64_patch(ok, E.p);
@@ -363,7 +368,7 @@ static void tick(unsigned next)
 static void dispatch(unsigned a)
 {
 	a64_ldr_x(&E, T2, R_TAB, (a & 0xFF) * 8);
-	uint32_t* miss = a64_cbz_x(&E, T2);
+	a64ins* miss = a64_cbz_x(&E, T2);
 	a64_br(&E, T2);
 	a64_patch(miss, E.p);
 	a64_movz_w(&E, R_PC, a & 0xFF, 0);
@@ -375,7 +380,7 @@ static void slotThen(unsigned a, unsigned target, bool dyn)
 {
 	const uint32_t slot = Prog->ProgRAM[(a + 1) & 0xFF] >> 32;
 	subs_w_imm(R_CC, R_CC, 2);
-	uint32_t* ok = simple(slot) ? a64_bcond(&E, A64_GT) : NULL;
+	a64ins* ok = simple(slot) ? a64_bcond(&E, A64_GT) : NULL;
 	if (!dyn) {
 		a64_movz_w(&E, R_PC, target & 0xFF, 0);
 	}
@@ -398,7 +403,7 @@ static void slotThen(unsigned a, unsigned target, bool dyn)
 
 static void* compile(unsigned a0)
 {
-	uint32_t* start = E.p;
+	a64ins* start = E.p;
 	unsigned a = a0;
 	for (unsigned n = 0;; n++, a = (a + 1) & 0xFF) {
 		const uint32_t instr = Prog->ProgRAM[a] >> 32;
@@ -412,7 +417,7 @@ static void* compile(unsigned a0)
 		}
 		if (top == 0xD || (top >= 0xE) || (top >= 8 && ((instr >> 26) & 0xF) == 0xC)) {
 			bool never = false;
-			uint32_t* fail = NULL;
+			a64ins* fail = NULL;
 			if (top == 0xD) {
 				fail = condFail((instr >> 19) & 0x7F, &never);
 				if (!never) {
@@ -456,7 +461,7 @@ static void* compile(unsigned a0)
 static void emitCommon(void)
 {
 	E.p = Code;
-	E.end = Code + CODE_SIZE / 4;
+	E.end = Code + CODE_SIZE / sizeof(a64ins);
 	E.full = false;
 
 	Enter = (void (*)(struct ScuDsp*, void*)) (void*) E.p;
@@ -476,15 +481,15 @@ static void emitCommon(void)
 	a64_br(&E, T2);
 
 	DispatchDyn = E.p;
-	a64(&E, 0xF8607800 | (R_PC << 16) | (R_TAB << 5) | T2);  // ldr x17, [x16, x15, lsl #3]
-	uint32_t* miss = a64_cbz_x(&E, T2);
+	a64_ldr_x_reg_lsl3(&E, T2, R_TAB, R_PC);
+	a64ins* miss = a64_cbz_x(&E, T2);
 	a64_br(&E, T2);
 	a64_patch(miss, E.p);
 
 	// w15 = the address of the instruction about to run.
 	ExitNormal = E.p;
 	a64_add_x_imm(&E, T1, R_DSP, OFF(ProgRAM));
-	a64(&E, 0xF8607800 | (R_PC << 16) | (T1 << 5) | T0);  // ldr x13, [x14, x15, lsl #3]
+	a64_ldr_x_reg_lsl3(&E, T0, T1, R_PC);
 	a64_add_w_imm(&E, R_PC, R_PC, 1);
 
 	// w15 = PC, x13 = the next instruction.
@@ -526,12 +531,11 @@ void dspJitInit(void)
 		return;
 	}
 	if (!Code) {
-		void* p = mmap(NULL, CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (p == MAP_FAILED) {
+		Code = a64_code_alloc(CODE_SIZE);
+		if (!Code) {
 			dspJitOn = 0;
 			return;
 		}
-		Code = p;
 		emitCommon();
 	}
 	dspJitFlush();
