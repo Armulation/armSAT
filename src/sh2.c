@@ -926,6 +926,10 @@ static NO_INLINE void OnChipRegWrite(struct Sh2* c, uint32_t A, uint32_t V, unsi
 			SetPEX(c, PEX_CPUADDR);
 			V |= (uint8_t) V << 8;
 		}
+		if (A < 0x40) {
+			// A write to the division unit waits for a division in progress (SH7604 manual 10.4.1).
+			c->MA_until = MAX(c->MA_until, c->divide_finish_timestamp);
+		}
 		switch (A) {
 		default:
 			SH2_DBG("[SH2-%u] Unhandled %u-byte write to on-chip high register area; address=0x%08x value=0x%08x\n", c->which, size, A, V);
