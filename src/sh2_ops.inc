@@ -708,7 +708,6 @@ switch(SH2_OPSEL)
 	WB_EX_CHECK(n)
 	WB_EX_CHECK(m)
 
-	const uint32 rm = R[m];
 	new_Q = R[n] >> 31;
 	R[n] <<= 1;
 	R[n] |= GetT();
@@ -718,12 +717,12 @@ switch(SH2_OPSEL)
 
 	if(!(GetQ() ^ GetM()))
 	{
-	 R[n] -= rm;
+	 R[n] -= R[m];
 	 new_Q ^= (R[n] > tmp);
 	}
 	else
 	{
-	 R[n] += rm;
+	 R[n] += R[m];
 	 new_Q ^= (R[n] < tmp);
 	}
 
@@ -849,12 +848,11 @@ switch(SH2_OPSEL)
 	b = (int64)opexec_MAC_L_m0 * opexec_MAC_L_m1;
 	sum = a + b;
 
-	if(GetS() && sum > 0x00007FFFFFFFFFFFULL && sum < 0xFFFF800000000000ULL)
+	if(GetS())
 	{
-	 if((int32)(opexec_MAC_L_m0 ^ opexec_MAC_L_m1) < 0)
-	  sum = 0xFFFF800000000000ULL;
-	 else
-	  sum = 0x00007FFFFFFFFFFFULL;
+	 // A 48-bit accumulator (the SH-2 manual's MAC.L): MAC's low 48 bits, signed.
+	 const int64 s48 = (int64)((int64)(a << 16) >> 16) + (int64)b;
+	 sum = s48 > 0x00007FFFFFFFFFFFLL ? 0x00007FFFFFFFFFFFULL : s48 < -0x0000800000000000LL ? 0xFFFF800000000000ULL : (uint64)s48;
 	}
 
 	SetMAC64(sum);

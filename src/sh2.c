@@ -3332,12 +3332,9 @@ void sh2JitMacL(struct Sh2* c, uint32_t nm)
 	a = c->MACL | ((uint64_t) c->MACH << 32);
 	b = (int64_t) m0 * m1;
 	sum = a + b;
-	if ((c->SR & 0x002) && sum > 0x00007FFFFFFFFFFFULL && sum < 0xFFFF800000000000ULL) {
-		if ((int32_t) (m0 ^ m1) < 0) {
-			sum = 0xFFFF800000000000ULL;
-		} else {
-			sum = 0x00007FFFFFFFFFFFULL;
-		}
+	if (c->SR & 0x002) {
+		const int64_t s48 = ((int64_t) (a << 16) >> 16) + (int64_t) b;
+		sum = s48 > 0x00007FFFFFFFFFFFLL ? 0x00007FFFFFFFFFFFULL : s48 < -0x0000800000000000LL ? 0xFFFF800000000000ULL : (uint64_t) s48;
 	}
 	c->MACL = sum;
 	c->MACH = sum >> 32;

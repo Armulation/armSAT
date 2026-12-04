@@ -2144,6 +2144,9 @@ static void emitSimpleBody(struct Ctx* x, unsigned op, uint16_t w)
 		a64_ubfm_w(e, 13, 11, 0, 0);           // T
 		a64_lsl_w_imm(e, 10, 10, 1);
 		a64_orr_w(e, 10, 10, 13);              // Rn = Rn << 1 | T (tmp)
+		if (m == n) {
+			a64_orr_w(e, 14, 10, 10);          // (Rm is Rn after the shift, as the manual's DIV1 has it)
+		}
 		a64_ubfm_w(e, 3, 11, 9, 9);            // M
 		a64_ubfm_w(e, 4, 11, 8, 8);            // Q
 		a64_eor_w(e, 12, 12, 3);               // new Q ^= M
