@@ -1688,9 +1688,10 @@ static INLINE uint32_t typeMask(unsigned size)
 	return size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF;
 }
 
-// A data read (isInstr 0; MOV.W/MOV.L @(disp,PC) too, which CCR's OD governs as for any data access),
-// or an instruction fetch through the cache (1, Exact: it waits for the bus itself, where data reads
-// only mark when their data is there).
+// A data read (isInstr 0); a read that CCR's OD/ID bits treat as an instruction fetch although it
+// happens in the memory stage (isInstr -1: MOV.W/MOV.L @(disp,PC), exception vectors and RTE's
+// pops, as a hardware-tested SH-2 model has it); or an instruction fetch through the cache (1,
+// Exact: it waits for the bus itself, where the others only mark when their data is there).
 static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isInstr)
 {
 	uint32_t retval = 0;
@@ -2139,8 +2140,8 @@ typedef int64_t int64;
 #define MemRead8(A, outval) { outval = MemRead(c, (A), 1, 0); }
 #define MemRead16(A, outval) { outval = MemRead(c, (A), 2, 0); }
 #define MemRead32(A, outval) { outval = MemRead(c, (A), 4, 0); }
-#define MemRead16_I(A, outval) { outval = MemRead(c, (A), 2, 0); }
-#define MemRead32_I(A, outval) { outval = MemRead(c, (A), 4, 0); }
+#define MemRead16_I(A, outval) { outval = MemRead(c, (A), 2, (c->CCR & CCR_CE) ? -1 : 0); }
+#define MemRead32_I(A, outval) { outval = MemRead(c, (A), 4, (c->CCR & CCR_CE) ? -1 : 0); }
 #define MemWrite8(A, V) MemWrite(c, (A), (V), 1);
 #define MemWrite16(A, V) MemWrite(c, (A), (V), 2);
 #define MemWrite32(A, V) MemWrite(c, (A), (V), 4);
@@ -2271,8 +2272,8 @@ typedef int64_t int64;
 	{ \
 		timestamp += 2; \
 		timestamp = MAX(MA_until, timestamp); \
-		MemRead32(((vecnum) + 0) << 2, new_PC); \
-		MemRead32(((vecnum) + 1) << 2, R[15]); \
+		MemRead32_I(((vecnum) + 0) << 2, new_PC); \
+		MemRead32_I(((vecnum) + 1) << 2, R[15]); \
 	}
 
 #define Exception(exnum, vecnum, new_PC) \
@@ -2286,7 +2287,7 @@ typedef int64_t int64;
 		MemWrite32(R[15], PC); \
 		timestamp++; \
 		timestamp++; \
-		MemRead32(VBR + ((vecnum) << 2), new_PC); \
+		MemRead32_I(VBR + ((vecnum) << 2), new_PC); \
 		timestamp++; \
 		if (SH2_MODE == SH2_MODE_FASTEST) { \
 			c->storm_rte = stormHandler(new_PC); \
@@ -2479,8 +2480,8 @@ uint32_t sh2JitStale(struct Sh2* c, uint32_t A)
 	}
 	return 0;
 }
-uint32_t sh2JitRead16I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 2, 0); }
-uint32_t sh2JitRead32I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 4, 0); }
+uint32_t sh2JitRead16I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 2, (c->CCR & CCR_CE) ? -1 : 0); }
+uint32_t sh2JitRead32I(struct Sh2* c, uint32_t A) { return MemRead(c, A, 4, (c->CCR & CCR_CE) ? -1 : 0); }
 void sh2JitWrite8(struct Sh2* c, uint32_t A, uint32_t V) { MemWrite(c, A, V, 1); }
 void sh2JitWrite16(struct Sh2* c, uint32_t A, uint32_t V) { MemWrite(c, A, V, 2); }
 void sh2JitWrite32(struct Sh2* c, uint32_t A, uint32_t V) { MemWrite(c, A, V, 4); }

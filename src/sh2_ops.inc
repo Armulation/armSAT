@@ -1660,10 +1660,10 @@ switch(SH2_OPSEL)
 	RESUME_VAR(uint32, opexec_new_PC);
 	RESUME_VAR(uint32, opexec_new_SR);
 
-	MemRead32(R[15], opexec_new_PC);
+	MemRead32_I(R[15], opexec_new_PC);
 	R[15] += 4;
 
-	MemRead32(R[15], opexec_new_SR)
+	MemRead32_I(R[15], opexec_new_SR)
 	R[15] += 4;
 
 #ifdef MDFN_ENABLE_DEV_BUILD
