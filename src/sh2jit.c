@@ -23,6 +23,27 @@
 
 bool sh2JitOn;
 
+// ---- Code written over (sh2.h)
+
+uint8_t sh2CodeMap[0x80000];
+uint8_t sh2CodeSmc[0x1000];
+void (*sh2CodeDrop)(void);
+
+void sh2CodeChanged(void)
+{
+	memset(sh2CodeMap, 0, sizeof(sh2CodeMap));
+	if (sh2CodeDrop) {
+		sh2CodeDrop();
+	}
+}
+
+void sh2CodeHit(uint32_t A)
+{
+	uint8_t* const n = &sh2CodeSmc[(A & 0xFFFFF) >> 8];
+	*n += *n < 255;
+	sh2CodeChanged();
+}
+
 #if defined(__aarch64__) || (defined(__x86_64__) && __has_include("../arqulators/emit/x64/emit.h"))
 
 #if defined(__x86_64__)
@@ -134,7 +155,6 @@ static a64ins* CodeBlocks;
 // Fastest's: the high work RAM (x26) and its code map (x27, the others' MA_until).
 #define RRAM 26
 #define RMAP 27
-extern uint16_t WorkRAMH[];
 
 static int32_t Turn;
 // Fastest: compiled code without the write-back, fetch and multiplier timing, and with the turn's
@@ -311,11 +331,11 @@ static void makeStubs(void)
 	a64_csel_x(e, 20, 10, 20, A64_EQ);
 	a64_mov_x_imm(e, RMEMP, (uintptr_t) &SH7095_mem_timestamp);
 	if (Lean) {
-		a64_mov_x_imm(e, RRAM, (uintptr_t) WorkRAMH);
+		a64_mov_x_imm(e, RRAM, (uintptr_t) SH2_JIT_RAM);
 	} else {
 		a64_ldr_x(e, RRAM, 19, OFF(jit_ram));
 	}
-	a64_mov_x_imm(e, RMAP, (uintptr_t) satCodeMap);
+	a64_mov_x_imm(e, RMAP, (uintptr_t) sh2CodeMap);
 	a64_br(e, 1);
 
 	// Exit: back to C (this CPU's state already written; the other's written by its jit_mat if it
@@ -776,12 +796,12 @@ void sh2JitInit(const int32_t* next_event_ts)
 			return;
 		}
 	}
-	Turn = satTurn();
-	Lean = satMode == SAT_MODE_FASTEST;
-	Ic = satMode == SAT_MODE_BALANCED;
-	satCodeDrop = dropCode;
-	memset(satCodeMap, 0, sizeof(satCodeMap));
-	memset(satCodeSmc, 0, sizeof(satCodeSmc));
+	Turn = SH2_TURN();
+	Lean = SH2_MODE == SH2_MODE_FASTEST;
+	Ic = SH2_MODE == SH2_MODE_BALANCED;
+	sh2CodeDrop = dropCode;
+	memset(sh2CodeMap, 0, sizeof(sh2CodeMap));
+	memset(sh2CodeSmc, 0, sizeof(sh2CodeSmc));
 	makeStubs();
 	chunkAt(CodeBlocks);
 	memset(Table, 0, sizeof(Table));
@@ -925,11 +945,11 @@ struct Ctx {
 	} icSeen;
 };
 
-// Whether the work RAM's code from A to A + n changes itself (sat.h satCodeSmc).
+// Whether the work RAM's code from A to A + n changes itself (sat.h sh2CodeSmc).
 static bool smcNear(uint32_t A, uint32_t n)
 {
 	for (uint32_t r = (A & 0xFFFFF) >> 8; r <= ((A + n) & 0xFFFFF) >> 8; r++) {
-		if (satCodeSmc[r] >= SAT_CODE_SMC) {
+		if (sh2CodeSmc[r] >= SH2_CODE_SMC) {
 			return true;
 		}
 	}
@@ -1672,7 +1692,7 @@ static void emitWbRead(struct Ctx* x, unsigned n, unsigned size)
 	const void* const fn = size == 1 ? (const void*) sh2JitRead8 : size == 2 ? (const void*) sh2JitRead16 : (const void*) sh2JitRead32;
 	if (Lean) {
 		emitRamAccess(x, size, false, fn);
-	} else if (satMode == SAT_MODE_FAST) {
+	} else if (SH2_MODE == SH2_MODE_FAST) {
 		emitRamReadFast(x, size, fn);
 	} else {
 		callHelper(x, fn);
@@ -2753,10 +2773,10 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	if (x.noFetch) {
 		// (With the word past the last instruction, a delay slot or what the end's state carries.)
 		for (uint32_t a = A0; a <= A + 2; a += 2) {
-			satCodeMap[(a & 0xFFFFF) >> 1] = 1;
+			sh2CodeMap[(a & 0xFFFFF) >> 1] = 1;
 		}
 		for (unsigned i = 0; i < x.nmarks; i++) {
-			satCodeMap[(x.marks[i] & 0xFFFFF) >> 1] = 1;
+			sh2CodeMap[(x.marks[i] & 0xFFFFF) >> 1] = 1;
 		}
 	}
 	__builtin___clear_cache((char*) start, (char*) e->p);

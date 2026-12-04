@@ -26,6 +26,7 @@
 #include <stdlib.h>
 
 struct Sh2 CPU[2];
+uintptr_t SH7095_FastMap[1u << (32 - SH7095_EXT_MAP_GRAN_BITS)];
 int32_t SH7095_mem_timestamp;
 uint32_t SH7095_BusLock;
 uint32_t SH7095_DB;
@@ -101,10 +102,10 @@ void sh2Init(struct Sh2* c, unsigned which, unsigned dmaEvent, uint8_t (*exIVecF
 		IcArea[h] = (h | 1) == 0xC1 ? 0xC00 : (h | 1) == 0x5 ? 0x800 : !h ? 0x400 : 0xFFFF;
 	}
 	icClear(c);
-	satIcOk[which] = c->ic_ok;
-	satIcK[which] = c->ic_k;
+	sh2IcOk[which] = c->ic_ok;
+	sh2IcK[which] = c->ic_k;
 	c->ic_area = IcArea;
-	satIcWay[which] = c->ic_way;
+	sh2IcWay[which] = c->ic_way;
 	c->which = which;
 	c->event_id_dma = dmaEvent;
 	c->ExIVecFetch = exIVecFetch;
@@ -197,24 +198,24 @@ void sh2TruePowerOn(struct Sh2* c)
 void sh2SetActive(struct Sh2* c, bool active)
 {
 	IDLE_HOOK(c);
-	if (active && c->timestamp == SS_EVENT_DISABLED_TS) {
+	if (active && c->timestamp == SH2_TS_DISABLED) {
 		c->timestamp = SH7095_mem_timestamp;
 		c->FRT.lastts = c->timestamp;
 		c->DMA_Timestamp = SH7095_mem_timestamp;
 		c->DMA_SGEndTimestamp = SH7095_mem_timestamp;
-		SS_SetEventNT(&events[c->event_id_dma], SH7095_mem_timestamp + 1);
+		SH2_DMA_EVENT(c, SH7095_mem_timestamp + 1);
 		sh2Reset(c, true, false);
-	} else if (!active && c->timestamp != SS_EVENT_DISABLED_TS) {
+	} else if (!active && c->timestamp != SH2_TS_DISABLED) {
 		sh2Reset(c, true, false);
-		c->timestamp = SS_EVENT_DISABLED_TS;
-		SS_SetEventNT(&events[c->event_id_dma], SS_EVENT_DISABLED_TS);
+		c->timestamp = SH2_TS_DISABLED;
+		SH2_DMA_EVENT(c, SH2_TS_DISABLED);
 	}
 }
 
 void sh2AdjustTS(struct Sh2* c, int32_t delta)
 {
 	IDLE_HOOK(c);
-	if (UNLIKELY(c->timestamp == SS_EVENT_DISABLED_TS)) {
+	if (UNLIKELY(c->timestamp == SH2_TS_DISABLED)) {
 		return;
 	}
 	c->timestamp += delta;
@@ -269,11 +270,11 @@ static void DMA_CheckEnterBurstHack(struct Sh2* c)
 static INLINE void busCs(uint32_t A, uint32_t* DB, unsigned size, bool write, bool burstHax, int32_t* dmaHax)
 {
 	if (A < 0x02000000) {
-		satBusCs0(A, DB, size, write, burstHax, dmaHax);
+		SH2_BUS_CS0(A, DB, size, write, burstHax, dmaHax);
 	} else if (A >= 0x06000000) {
-		satBusCs3(A, DB, size, write, burstHax, dmaHax);
+		SH2_BUS_CS3(A, DB, size, write, burstHax, dmaHax);
 	} else {
-		satBusCs12(A, DB, size, write, burstHax, dmaHax);
+		SH2_BUS_CS12(A, DB, size, write, burstHax, dmaHax);
 	}
 }
 
@@ -288,21 +289,21 @@ static INLINE void BSC_BusWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned 
 		// CS0, configured as 16-bit
 		if (size == 4) {
 			DB = (DB & 0xFFFF0000) | (V >> 16);
-			satBusCs0(A, &DB, 2, true, BurstHax, SH2DMAHax);
+			SH2_BUS_CS0(A, &DB, 2, true, BurstHax, SH2DMAHax);
 			DB = (DB & 0xFFFF0000) | (uint16_t) V;
-			satBusCs0(A | 2, &DB, 2, true, BurstHax, SH2DMAHax);
+			SH2_BUS_CS0(A | 2, &DB, 2, true, BurstHax, SH2DMAHax);
 		} else {
 			const uint32_t shift = ((A & 1) ^ (2 - size)) << 3;
 			const uint32_t mask = (0xFFFFu >> ((2 - size) * 8)) << shift;
 			DB = (DB & ~mask) | (V << shift);
-			satBusCs0(A, &DB, size, true, BurstHax, SH2DMAHax);
+			SH2_BUS_CS0(A, &DB, size, true, BurstHax, SH2DMAHax);
 		}
 	} else if (A >= 0x06000000) {
 		// CS3; 32-bit
 		const uint32_t shift = ((A & 3) ^ (4 - size)) << 3;
 		const uint32_t mask = (0xFFFFFFFFu >> ((4 - size) * 8)) << shift;
 		DB = (DB & ~mask) | (V << shift);
-		satBusCs3(A, &DB, size, true, BurstHax, SH2DMAHax);
+		SH2_BUS_CS3(A, &DB, size, true, BurstHax, SH2DMAHax);
 		if (!BurstHax) {
 			if (!SH2DMAHax) {
 				if (SH7095_mem_timestamp < c->BSC.sdram_finish_time) {
@@ -319,7 +320,7 @@ static INLINE void BSC_BusWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned 
 		const uint32_t shift = ((A & 3) ^ (4 - size)) << 3;
 		const uint32_t mask = (0xFFFFFFFFu >> ((4 - size) * 8)) << shift;
 		DB = (DB & ~mask) | (V << shift);
-		satBusCs12(A, &DB, size, true, BurstHax, SH2DMAHax);
+		SH2_BUS_CS12(A, &DB, size, true, BurstHax, SH2DMAHax);
 	}
 	SH7095_DB = DB;
 	if (!BurstHax) {
@@ -339,16 +340,16 @@ static INLINE uint32_t BSC_BusRead(struct Sh2* c, uint32_t A, unsigned size, boo
 	}
 	if (A < 0x02000000) {
 		if (size == 4) {
-			satBusCs0(A, &DB, 2, false, BurstHax, SH2DMAHax);
+			SH2_BUS_CS0(A, &DB, 2, false, BurstHax, SH2DMAHax);
 			ret = DB << 16;
-			satBusCs0(A | 2, &DB, 2, false, BurstHax, SH2DMAHax);
+			SH2_BUS_CS0(A | 2, &DB, 2, false, BurstHax, SH2DMAHax);
 			ret |= (uint16_t) DB;
 		} else {
-			satBusCs0(A, &DB, size, false, BurstHax, SH2DMAHax);
+			SH2_BUS_CS0(A, &DB, size, false, BurstHax, SH2DMAHax);
 			ret = (DB >> (((A & 1) ^ (2 - size)) << 3)) & typeMask;
 		}
 	} else if (A >= 0x06000000) {
-		satBusCs3(A, &DB, size, false, BurstHax, SH2DMAHax);
+		SH2_BUS_CS3(A, &DB, size, false, BurstHax, SH2DMAHax);
 		ret = (DB >> (((A & 3) ^ (4 - size)) << 3)) & typeMask;
 		if (!BurstHax) {
 			if (!SH2DMAHax) {
@@ -361,7 +362,7 @@ static INLINE uint32_t BSC_BusRead(struct Sh2* c, uint32_t A, unsigned size, boo
 			}
 		}
 	} else {
-		satBusCs12(A, &DB, size, false, BurstHax, SH2DMAHax);
+		SH2_BUS_CS12(A, &DB, size, false, BurstHax, SH2DMAHax);
 		ret = (DB >> (((A & 3) ^ (4 - size)) << 3)) & typeMask;
 	}
 	SH7095_DB = DB;
@@ -538,8 +539,8 @@ static int32_t DMA_Update(struct Sh2* c, int32_t et)
 		return c->DMA_Timestamp + 32;
 	} else if (UNLIKELY(c->ExtHaltDMA)) {
 		c->DMA_Timestamp = et;
-		if (satMode != SAT_MODE_EXACT && !DMA_RunCond(c, 0) && !DMA_RunCond(c, 1)) {
-			return SS_EVENT_DISABLED_TS;
+		if (SH2_MODE != SH2_MODE_EXACT && !DMA_RunCond(c, 0) && !DMA_RunCond(c, 1)) {
+			return SH2_TS_DISABLED;
 		}
 		return c->DMA_Timestamp + 128;
 	} else {
@@ -577,8 +578,8 @@ static int32_t DMA_Update(struct Sh2* c, int32_t et)
 		RecalcPendingIntPEX(c);
 	}
 	// Balanced and Fast: with no channel running, no ticks until a CHCR or DMAOR write starts one.
-	if (satMode != SAT_MODE_EXACT && !DMA_RunCond(c, 0) && !DMA_RunCond(c, 1)) {
-		return SS_EVENT_DISABLED_TS;
+	if (SH2_MODE != SH2_MODE_EXACT && !DMA_RunCond(c, 0) && !DMA_RunCond(c, 1)) {
+		return SH2_TS_DISABLED;
 	}
 	return et + ((et < c->DMA_SGEndTimestamp) ? 32 : 128);
 }
@@ -587,7 +588,7 @@ static int32_t DMA_Update(struct Sh2* c, int32_t et)
 static void DMA_StartSG(struct Sh2* c)
 {
 	c->DMA_SGEndTimestamp = c->DMA_Timestamp + 192;
-	SS_SetEventNT(&events[c->event_id_dma], SH7095_mem_timestamp + 32);
+	SH2_DMA_EVENT(c, SH7095_mem_timestamp + 32);
 	DMA_CheckEnterBurstHack(c);
 }
 
@@ -602,7 +603,7 @@ static NO_INLINE void DMA_RecalcRunning(struct Sh2* c)
 			c->DMA_PenaltyKludgeAmount = MAX((int32_t) c->DMA_PenaltyKludgeAmount, npka);
 		}
 	}
-	if (UNLIKELY(ss_horrible_hacks & HORRIBLEHACK_NOSH2DMAPENALTY)) {
+	if (UNLIKELY(SH2_NO_DMA_PENALTY)) {
 		c->DMA_PenaltyKludgeAmount = 0;
 	}
 }
@@ -739,7 +740,7 @@ static void FRT_WDT_Update(struct Sh2* c)
 				c->WDT.WTCSR &= ~0x08;
 			} else if (UNLIKELY(c->WDT.WTCSR & 0x40)) {
 				// Watchdog timer mode
-				SS_DBG(SS_DBG_WARNING | SS_DBG_SH2, "[SH2-%u] WDT overflow in WDT mode!\n", c->which);
+				SH2_DBG("[SH2-%u] WDT overflow in WDT mode!\n", c->which);
 				c->WDT.RSTCSR |= 0x80;
 				c->WDT.WTCNT = 0;
 				c->WDT.WTCSR = 0;
@@ -759,7 +760,7 @@ static void FRT_WDT_Update(struct Sh2* c)
 void sh2SetFTI(struct Sh2* c, bool state)
 {
 	IDLE_HOOK(c);
-	if (UNLIKELY(c->timestamp == SS_EVENT_DISABLED_TS)) {
+	if (UNLIKELY(c->timestamp == SH2_TS_DISABLED)) {
 		c->FRT.FTI = state;
 		return;
 	}
@@ -927,7 +928,7 @@ static NO_INLINE void OnChipRegWrite(struct Sh2* c, uint32_t A, uint32_t V, unsi
 		}
 		switch (A) {
 		default:
-			SS_DBG(SS_DBG_WARNING | SS_DBG_SH2, "[SH2-%u] Unhandled %u-byte write to on-chip high register area; address=0x%08x value=0x%08x\n", c->which, size, A, V);
+			SH2_DBG("[SH2-%u] Unhandled %u-byte write to on-chip high register area; address=0x%08x value=0x%08x\n", c->which, size, A, V);
 			break;
 
 		// Division unit
@@ -945,7 +946,7 @@ static NO_INLINE void OnChipRegWrite(struct Sh2* c, uint32_t A, uint32_t V, unsi
 		case 0x28:
 		case 0x08:
 			c->DVCR = V & 0x3;
-			if (satMode != SAT_MODE_EXACT) {
+			if (SH2_MODE != SH2_MODE_EXACT) {
 				// (Exact leaves this to the DMA controller's next tick, as Mednafen does.)
 				RecalcPendingIntPEX(c);
 			}
@@ -991,7 +992,7 @@ static NO_INLINE void OnChipRegWrite(struct Sh2* c, uint32_t A, uint32_t V, unsi
 			const unsigned ch = (A >> 4) & 1;
 			c->DMACH[ch].CHCR = (V & ~2) | (c->DMACH[ch].CHCR & (V | c->DMACH[ch].CHCRM) & 2);
 			if ((c->DMACH[ch].CHCR & 0x1) && (c->DMACH[ch].CHCR & 0x3E8) != 0x200) {
-				SS_DBG(SS_DBG_WARNING | SS_DBG_SH2, "[SH2-%u] Unhandled CHCR on DMA channel %u: 0x%08x\n", c->which, ch, c->DMACH[ch].CHCR);
+				SH2_DBG("[SH2-%u] Unhandled CHCR on DMA channel %u: 0x%08x\n", c->which, ch, c->DMACH[ch].CHCR);
 			}
 			DMA_RecalcRunning(c);
 			DMA_StartSG(c);
@@ -1061,7 +1062,7 @@ static NO_INLINE void OnChipRegWrite(struct Sh2* c, uint32_t A, uint32_t V, unsi
 		}
 		switch (A & 0xFF) {
 		default:
-			SS_DBG(SS_DBG_WARNING | SS_DBG_SH2, "[SH2-%u] Unhandled %u-byte write to on-chip low register area; address=0x%08x value=0x%08x\n", c->which, size, A, V);
+			SH2_DBG("[SH2-%u] Unhandled %u-byte write to on-chip low register area; address=0x%08x value=0x%08x\n", c->which, size, A, V);
 			break;
 
 		// Free-running timer
@@ -1225,7 +1226,7 @@ static INLINE uint32_t OnChipRegRead(struct Sh2* c, uint32_t A, unsigned size)
 		}
 		switch (A) {
 		default:
-			SS_DBG(SS_DBG_WARNING | SS_DBG_SH2, "[SH2-%u] Unhandled %u-byte read from on-chip high register area; address=0x%08x\n", c->which, size, A);
+			SH2_DBG("[SH2-%u] Unhandled %u-byte read from on-chip high register area; address=0x%08x\n", c->which, size, A);
 			break;
 		case 0x20:
 		case 0x22:
@@ -1362,7 +1363,7 @@ static INLINE uint32_t OnChipRegRead(struct Sh2* c, uint32_t A, unsigned size)
 		} else {
 			switch (Am) {
 			default:
-				SS_DBG(SS_DBG_WARNING | SS_DBG_SH2, "[SH2-%u] Unhandled %u-byte read from on-chip low register area; address=0x%08x\n", c->which, size, A);
+				SH2_DBG("[SH2-%u] Unhandled %u-byte read from on-chip low register area; address=0x%08x\n", c->which, size, A);
 				break;
 			// FRT; 16-bit reads' upper-byte weirdness is not emulated.
 			case 0x10:
@@ -1607,14 +1608,14 @@ static INLINE uint32_t Cache_ReadAddressArray(struct Sh2* c, uint32_t A)
 
 static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isInstr);
 
-uint32_t* satIcOk[2];
+uint32_t* sh2IcOk[2];
 static INLINE uint32_t icKey(uint32_t A)
 {
 	return IcArea[(A >> 19) & 0x3FF] | ((A >> 10) & 0x3FF);
 }
-uint16_t* satIcK[2];
-uint32_t (*satIcWay[2])[4];
-uint8_t satIcLines[0x10000];
+uint16_t* sh2IcK[2];
+uint32_t (*sh2IcWay[2])[4];
+uint8_t sh2IcLines[0x10000];
 
 static INLINE void icDrop(struct Sh2* c, unsigned s)
 {
@@ -1661,7 +1662,7 @@ static INLINE void icNote(struct Sh2* c, uint32_t A, unsigned way)
 	if (icSame(line, A & 0x07FFFFF0)) {
 		c->ic_ok[s] = c->ic_way[s][way] = A & ~0xFu;
 		c->ic_k[s] = icKey(A);
-		satIcLines[(A >> 4) & 0xFFFF] = 1;
+		sh2IcLines[(A >> 4) & 0xFFFF] = 1;
 	}
 }
 
@@ -1705,7 +1706,7 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 	switch (region) {
 	case 0:
 		if (LIKELY(c->CCR & CCR_CE)) {
-			if (satMode <= SAT_MODE_FAST && (((A >> 21) & 0x3F) == 1 || (A & 0x06000000) == 0x06000000 || !(A & 0x07F00000))) {
+			if (SH2_MODE <= SH2_MODE_FAST && (((A >> 21) & 0x3F) == 1 || (A & 0x06000000) == 0x06000000 || !(A & 0x07F00000))) {
 				// Fast: no data cache. A read of the work RAMs or the BIOS is a hit, from memory.
 				const uint32_t A27 = A & 0x07FFFFFF;
 				const uintptr_t m = SH7095_FastMap[A27 >> SH7095_EXT_MAP_GRAN_BITS];
@@ -1850,7 +1851,6 @@ static INLINE void MemWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned size
 	}
 }
 
-extern uint16_t WorkRAMH[];
 
 static void SetCCR(struct Sh2* c, uint8_t V)
 {
@@ -1872,7 +1872,7 @@ static void SetCCR(struct Sh2* c, uint8_t V)
 		V &= ~CCR_CP;
 	}
 	c->CCR = V;
-	c->jit_ram = (V & CCR_CE) ? WorkRAMH : NULL;
+	c->jit_ram = (V & CCR_CE) ? SH2_JIT_RAM : NULL;
 	c->CCRC_Replace_AND = (c->CCR & CCR_TW) ? 0x1 : 0x3F;
 	c->CCRC_Replace_OR[0] = (c->CCR & CCR_OD) ? -1 : 0;
 	c->CCRC_Replace_OR[1] = (c->CCR & CCR_ID) ? -1 : 0;
@@ -1900,7 +1900,7 @@ void sh2Reset(struct Sh2* c, bool power_on_reset, bool from_internal_wdt)
 	if (c == &CPU[1] && !SlaveInside) {
 		SlaveFresh = true;
 	}
-	if (c->timestamp == SS_EVENT_DISABLED_TS) {
+	if (c->timestamp == SH2_TS_DISABLED) {
 		return;
 	}
 	if (power_on_reset) {
@@ -1990,7 +1990,7 @@ void sh2SetIRL(struct Sh2* c, unsigned level)
 void sh2ForceInternalEventUpdates(struct Sh2* c)
 {
 	IDLE_HOOK(c);
-	if (UNLIKELY(c->timestamp == SS_EVENT_DISABLED_TS)) {
+	if (UNLIKELY(c->timestamp == SH2_TS_DISABLED)) {
 		return;
 	}
 	FRT_WDT_Update(c);
@@ -2116,6 +2116,8 @@ static const uint8_t InstrDecodeTab[65536] = {
 #define MDFN_LIKELY LIKELY
 #define MDFN_UNLIKELY UNLIKELY
 #define SS_DBGTI(...) ((void) 0)
+// Mednafen's messages in sh2_ops.inc go to the machine's.
+#define SS_DBG(which, ...) SH2_DBG(__VA_ARGS__)
 #define DBG_AddBranchTrace(...) ((void) 0)
 #define DebugMode 0
 #define EmulateICache eic
@@ -2282,7 +2284,7 @@ typedef int64_t int64;
 		timestamp++; \
 		MemRead32(VBR + ((vecnum) << 2), new_PC); \
 		timestamp++; \
-		if (satMode == SAT_MODE_FASTEST) { \
+		if (SH2_MODE == SH2_MODE_FASTEST) { \
 			c->storm_rte = stormHandler(new_PC); \
 		} \
 	}
@@ -2417,11 +2419,11 @@ void sh2SlaveSettle(void)
 
 // ---- Save states
 
-void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load)
+void sh2StateAction(struct Sh2* c, SH2_STATE* sm, bool load)
 {
 	IDLE_HOOK(c);
 	// The CPU's state up to its fixed identity (which, event, vector function).
-	stateBytes(sm, load, c, offsetof(struct Sh2, which));
+	SH2_STATE_BYTES(sm, load, c, offsetof(struct Sh2, which));
 	if (load) {
 		SetCCR(c, c->CCR);
 		icClear(c);
@@ -2832,7 +2834,7 @@ static void idleTry(unsigned w)
 {
 	const struct Sh2* c = &CPU[w];
 	struct IdleLoop* I = &Idle[w];
-	if (!sh2IdleOn || c->timestamp == SS_EVENT_DISABLED_TS || (int32_t) c->PC < 0) {
+	if (!sh2IdleOn || c->timestamp == SH2_TS_DISABLED || (int32_t) c->PC < 0) {
 		I->countdown = 256;
 		return;
 	}
@@ -3052,7 +3054,7 @@ static NO_INLINE void masterIdle(const int32_t next_event_ts)
 	int64_t bound = next_event_ts;
 	if (IdleMode[1] == IDLE_ON) {
 		bound = MIN(bound, Park.limit);
-	} else if (CPU[1].timestamp != SS_EVENT_DISABLED_TS) {
+	} else if (CPU[1].timestamp != SH2_TS_DISABLED) {
 		return;
 	}
 	if (SH7095_mem_timestamp > c->timestamp) {
@@ -3197,7 +3199,7 @@ static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t tu
 		m->jit_turn_until = MIN(*next_event_ts, m->timestamp + turn);
 		do {
 			// (In its loop but with the slave at work, nothing can be skipped: native code.)
-			if (UNLIKELY(IdleMode[0]) && (IdleMode[0] == IDLE_DETECT || (!MasterTried && (IdleMode[1] == IDLE_ON || CPU[1].timestamp == SS_EVENT_DISABLED_TS)))) {
+			if (UNLIKELY(IdleMode[0]) && (IdleMode[0] == IDLE_DETECT || (!MasterTried && (IdleMode[1] == IDLE_ON || CPU[1].timestamp == SH2_TS_DISABLED)))) {
 				sh2StepCpu(m);
 				if (UNLIKELY(m->DMA_PenaltyKludgeAccum)) {
 					m->timestamp += m->DMA_PenaltyKludgeAccum;
@@ -3238,7 +3240,7 @@ static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t tu
 			}
 			if (LIKELY(!IdleMode[1])) {
 				while (LIKELY(m->timestamp > CPU[1].timestamp)) {
-					if (UNLIKELY(((CPU[1].Pipe_ID >> 24) | 0x80) == 0xFF) && satMode == SAT_MODE_FASTEST && sh2SlaveStorm(m->timestamp)) {
+					if (UNLIKELY(((CPU[1].Pipe_ID >> 24) | 0x80) == 0xFF) && SH2_MODE == SH2_MODE_FASTEST && sh2SlaveStorm(m->timestamp)) {
 						break;
 					}
 					if (!sh2JitRun(&CPU[1], 1)) {
@@ -3265,10 +3267,10 @@ static NO_INLINE int32_t jitTurns(const int32_t* next_event_ts, const int32_t tu
 int32_t sh2RunSlice(const int32_t* next_event_ts)
 {
 	int32_t eff_ts;
-	Sync = satMode == SAT_MODE_EXACT;
-	TurnIc = satMode == SAT_MODE_BALANCED;
+	Sync = SH2_MODE == SH2_MODE_EXACT;
+	TurnIc = SH2_MODE == SH2_MODE_BALANCED;
 	if (!Sync) {
-		return sh2JitOn ? jitTurns(next_event_ts, satTurn()) : runTurns(next_event_ts, satTurn());
+		return sh2JitOn ? jitTurns(next_event_ts, SH2_TURN()) : runTurns(next_event_ts, SH2_TURN());
 	}
 	// Exact (Mednafen's loop with instruction-cache emulation): a master step, then the slave up to
 	// it; inside the step the slave catches up before each of the master's bus accesses.

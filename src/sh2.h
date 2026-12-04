@@ -8,7 +8,8 @@
 #ifndef SH2_H
 #define SH2_H
 
-#include "sat.h"
+#include "sh2base.h"
+#include "sh2config.h"
 
 enum {
 	PEX_POWERON = 0,
@@ -264,6 +265,57 @@ extern bool sh2IdleOn;
 void sh2ParkSync(void);
 void sh2IdleStats(uint64_t found[2], uint64_t turns[2], uint64_t* steps);
 void sh2SlaveSettle(void);
-void sh2StateAction(struct Sh2* c, struct StateMem* sm, bool load);
+void sh2StateAction(struct Sh2* c, SH2_STATE* sm, bool load);
+
+// Where the recompiler's code came from in the cached RAM (the Saturn's high work RAM) (a byte per word, nonzero where a
+// compiled block took its instructions), so a write there drops the code; and, by 256 bytes, how
+// often an SH-2 has written over its code there (code that changes itself is compiled to compare
+// its instructions with memory as it runs instead).
+extern uint8_t sh2CodeMap[0x80000];
+extern uint8_t sh2CodeSmc[0x1000];
+enum { SH2_CODE_SMC = 3 };
+extern void (*sh2CodeDrop)(void);
+void sh2CodeChanged(void);
+void sh2CodeHit(uint32_t A);
+// A write to RAM the SH-2s may run from (the machine calls these): the lines noted in its cache set go for both SH-2s when they may be the one
+// written (sh2.h ic_ok, ic_way; compared by the work RAM's offset).
+extern uint32_t* sh2IcOk[2];
+extern uint16_t* sh2IcK[2];
+extern uint32_t (*sh2IcWay[2])[4];
+extern uint8_t sh2IcLines[0x10000];  // nonzero where a line with this offset may be noted
+static INLINE void sh2IcWrite(uint32_t A)
+{
+	if (LIKELY(!sh2IcLines[(A >> 4) & 0xFFFF])) {
+		return;
+	}
+	sh2IcLines[(A >> 4) & 0xFFFF] = 0;
+	const unsigned s = (A >> 4) & 0x3F;
+	for (unsigned c = 0; c < 2; c++) {
+		if (!((sh2IcOk[c][s] ^ A) & 0x000FFFF0)) {
+			sh2IcOk[c][s] = 1;
+			sh2IcK[c][s] = 0;
+		}
+		uint32_t* const w = sh2IcWay[c][s];
+		for (unsigned k = 0; k < 4; k++) {
+			if (!((w[k] ^ A) & 0x000FFFF0)) {
+				w[k] = 1;
+			}
+		}
+	}
+}
+static INLINE void sh2CodeWrite(uint32_t A, unsigned size)
+{
+	sh2IcWrite(A);
+	if (UNLIKELY(sh2CodeMap[(A & 0xFFFFF) >> 1] | sh2CodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
+		sh2CodeChanged();
+	}
+}
+static INLINE void sh2CodeWriteCpu(uint32_t A, unsigned size)
+{
+	sh2IcWrite(A);
+	if (UNLIKELY(sh2CodeMap[(A & 0xFFFFF) >> 1] | sh2CodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
+		sh2CodeHit(A);
+	}
+}
 
 #endif

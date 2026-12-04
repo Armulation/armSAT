@@ -6,21 +6,7 @@
 #ifndef SAT_H
 #define SAT_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
-
-#define MAX(a, b) ((a) > (b) ? (a) : (b))
-#define MIN(a, b) ((a) < (b) ? (a) : (b))
-#define LIKELY(x) __builtin_expect(!!(x), 1)
-#define UNLIKELY(x) __builtin_expect(!!(x), 0)
-#define INLINE inline __attribute__((always_inline))
-#define NO_INLINE __attribute__((noinline))
-
-#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "arqSAT expects a little-endian host"
-#endif
+#include "sh2base.h"
 
 typedef int32_t sscpu_timestamp_t;
 
@@ -61,27 +47,7 @@ void SS_Reset(bool powering_up);
 // Runs the events due by the bus time (for memory handlers whose state the events change).
 void satCheckEventsByMemTS(void);
 
-// Memory as the SH-2s see it: 16-bit units in host order, each a big-endian halfword (Mednafen's
-// ne16 layout), so a halfword read is one load and the fast map serves instruction fetches.
-#define SH7095_EXT_MAP_GRAN_BITS 16
-extern uintptr_t SH7095_FastMap[1u << (32 - SH7095_EXT_MAP_GRAN_BITS)];
 void SS_SetPhysMemMap(uint32_t Astart, uint32_t Aend, uint16_t* ptr, uint32_t length, bool is_writeable);
-
-static INLINE uint8_t ne16_rbo_be8(const void* base, size_t off) { return ((const uint8_t*) base)[off ^ 1]; }
-static INLINE uint16_t ne16_rbo_be16(const void* base, size_t off) { return *(const uint16_t*) ((const uint8_t*) base + off); }
-static INLINE uint32_t ne16_rbo_be32(const void* base, size_t off)
-{
-	const uint16_t* p = (const uint16_t*) ((const uint8_t*) base + off);
-	return (uint32_t) p[0] << 16 | p[1];
-}
-static INLINE void ne16_wbo_be8(void* base, size_t off, uint8_t v) { ((uint8_t*) base)[off ^ 1] = v; }
-static INLINE void ne16_wbo_be16(void* base, size_t off, uint16_t v) { *(uint16_t*) ((uint8_t*) base + off) = v; }
-static INLINE void ne16_wbo_be32(void* base, size_t off, uint32_t v)
-{
-	uint16_t* p = (uint16_t*) ((uint8_t*) base + off);
-	p[0] = v >> 16;
-	p[1] = v;
-}
 
 // Bus access from the SH-2s' bus controller (sat.c): the data bus value DB in and out.
 void satBusCs0(uint32_t A, uint32_t* DB, unsigned size, bool write, bool burstHax, int32_t* dmaHax);
@@ -107,61 +73,11 @@ void stateBytes(struct StateMem* sm, bool load, void* p, size_t n);
 // read and written in line, and a turn ends only where a block of code does. It trades accuracy for
 // speed and is not checked against the others. Set before satInit(); satModeNamed() takes "fastest",
 // "fast", "balanced" or "exact" (any case), else Exact.
-enum { SAT_MODE_FASTEST = -1, SAT_MODE_FAST, SAT_MODE_BALANCED, SAT_MODE_EXACT };
+enum { SAT_MODE_FASTEST = SH2_MODE_FASTEST, SAT_MODE_FAST = SH2_MODE_FAST, SAT_MODE_BALANCED = SH2_MODE_BALANCED, SAT_MODE_EXACT = SH2_MODE_EXACT };
 // The SH-2s' turn in cycles (0 in Exact).
 int satTurn(void);
 extern int satMode;
 
-// Where the recompiler's code came from in the high work RAM (a byte per word, nonzero where a
-// compiled block took its instructions), so a write there drops the code; and, by 256 bytes, how
-// often an SH-2 has written over its code there (code that changes itself is compiled to compare
-// its instructions with memory as it runs instead).
-extern uint8_t satCodeMap[0x80000];
-extern uint8_t satCodeSmc[0x1000];
-enum { SAT_CODE_SMC = 3 };
-extern void (*satCodeDrop)(void);
-void satCodeChanged(void);
-void satCodeHit(uint32_t A);
-// A write to a work RAM: the lines noted in its cache set go for both SH-2s when they may be the one
-// written (sh2.h ic_ok, ic_way; compared by the work RAM's offset).
-extern uint32_t* satIcOk[2];
-extern uint16_t* satIcK[2];
-extern uint32_t (*satIcWay[2])[4];
-extern uint8_t satIcLines[0x10000];  // nonzero where a line with this offset may be noted
-static INLINE void satIcWrite(uint32_t A)
-{
-	if (LIKELY(!satIcLines[(A >> 4) & 0xFFFF])) {
-		return;
-	}
-	satIcLines[(A >> 4) & 0xFFFF] = 0;
-	const unsigned s = (A >> 4) & 0x3F;
-	for (unsigned c = 0; c < 2; c++) {
-		if (!((satIcOk[c][s] ^ A) & 0x000FFFF0)) {
-			satIcOk[c][s] = 1;
-			satIcK[c][s] = 0;
-		}
-		uint32_t* const w = satIcWay[c][s];
-		for (unsigned k = 0; k < 4; k++) {
-			if (!((w[k] ^ A) & 0x000FFFF0)) {
-				w[k] = 1;
-			}
-		}
-	}
-}
-static INLINE void satCodeWrite(uint32_t A, unsigned size)
-{
-	satIcWrite(A);
-	if (UNLIKELY(satCodeMap[(A & 0xFFFFF) >> 1] | satCodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
-		satCodeChanged();
-	}
-}
-static INLINE void satCodeWriteCpu(uint32_t A, unsigned size)
-{
-	satIcWrite(A);
-	if (UNLIKELY(satCodeMap[(A & 0xFFFFF) >> 1] | satCodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
-		satCodeHit(A);
-	}
-}
 int satModeNamed(const char* name);
 
 // Debug output (SATDBG=mask).
