@@ -533,6 +533,8 @@ static const uint8_t CommandTail[0x20] = {
 	[CMD_SNDOFF] = 27,
 	[CMD_CDON] = 39,
 	[CMD_CDOFF] = 43,
+	[CMD_CKCHG352] = 28,
+	[CMD_CKCHG320] = 28,
 	[CMD_NMIREQ] = 38,
 	[CMD_RESENAB] = 30,
 	[CMD_RESDISA] = 30,
@@ -645,18 +647,14 @@ sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp)
 					VDP1_Reset(false);
 					VDP2_Reset(false);
 					SCU_Reset(false);
-					// Change the clock
 					PendingClockDivisor = (ExecutingCommand == CMD_CKCHG352) ? CLOCK_DIVISOR_28M : CLOCK_DIVISOR_26M;
-					// Wait for a few vblanks
-					SMPC_WAIT_UNTIL_COND(!vb);
-					SMPC_WAIT_UNTIL_COND(vb);
-					SMPC_WAIT_UNTIL_COND(!vb);
-					SMPC_WAIT_UNTIL_COND(vb);
+					// The system is held in reset until 406480 clocks after the command write (sstests; the manual's 100 ms or more).
+					SMPC_EAT_CLOCKS(406480 - 120);
 					SMPC_WAIT_UNTIL_COND(!PendingClockDivisor);
-					SMPC_WAIT_UNTIL_COND(!vb);
-					SMPC_WAIT_UNTIL_COND(vb);
-					SMPC_WAIT_UNTIL_COND(vsync);
-					// NMI to the master SH-2
+					SOUND_Reset(false);
+					VDP1_Reset(false);
+					VDP2_Reset(false);
+					SCU_Reset(false);
 					sh2SetNMI(&CPU[0], false);
 					sh2SetNMI(&CPU[0], true);
 				} else if (ExecutingCommand == CMD_INTBACK) {

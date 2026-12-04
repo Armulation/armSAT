@@ -641,7 +641,6 @@ void VDP2_Init(bool IsPAL)
 	VDP2REND_Init(IsPAL);
 }
 
-// Mednafen TODO: reset versus power-on values.
 void VDP2_Reset(bool powering_up)
 {
 	memset(RawRegs, 0, sizeof(RawRegs));
@@ -655,11 +654,18 @@ void VDP2_Reset(bool powering_up)
 	VRes = 0;
 	InterlaceMode = 0;
 	VRAMSize = 0;
+	// Reset leaves VCNT at 0x1E6 and HCNT at 0x1B0, both in sync (sstests).
 	InternalVB = true;
-	Out_VB = false;
+	Out_VB = true;
+	VCounter = 0x1E6 - (0x200 - VTimings[PAL][0][VPHASE__COUNT - 1]);
 	VPhase = VPHASE_ACTIVE;
-	VCounter = 0;
+	while (VCounter >= VTimings[PAL][0][VPhase]) {
+		VPhase++;
+	}
+	HPhase = HPHASE_HSYNC;
+	HCounter = 0x1B0 - (0x200 - HTimings[0][HPHASE__COUNT - 1]);
 	Odd = true;
+	CRTLineCounter = 0x80000000u;
 	for (size_t i = 0; i < 2; i++) {
 		sh2SetExtHaltDMAKludgeFromVDP2(&CPU[i], false);
 	}
@@ -680,8 +686,6 @@ void VDP2_Reset(bool powering_up)
 		Window[w].YIn = false;
 	}
 	if (powering_up) {
-		HPhase = 0;
-		HCounter = 0;
 		Latched_VCNT = 0;
 		Latched_HCNT = 0;
 		HVIsExLatched = false;
