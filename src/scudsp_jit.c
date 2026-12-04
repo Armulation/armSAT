@@ -14,7 +14,7 @@
 
 int dspJitOn;
 
-#if defined(__aarch64__) || (defined(__x86_64__) && __has_include("../armulators/emit/x64/emit.h"))
+#if defined(__aarch64__) || (defined(__x86_64__) && __has_include("../arqulators/emit/x64/emit.h"))
 
 #if defined(__x86_64__)
 // x0-x30 (-1: a slot): x86 code keeps the DSP, its cycle count, AC, P, CT, the data RAM and PC here
@@ -525,7 +525,7 @@ void dspJitFlush(void)
 
 void dspJitInit(void)
 {
-	const char* env = getenv("ARMSAT_DSPJIT");
+	const char* env = getenv("ARQ_SAT_DSPJIT");
 	dspJitOn = env ? atoi(env) : 1;
 	if (!dspJitOn) {
 		return;

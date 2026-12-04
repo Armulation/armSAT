@@ -21,7 +21,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
-#include "../armulators/emit/x64/emit.h"
+#include "../arqulators/emit/x64/emit.h"
 
 typedef uint8_t a64ins;
 
