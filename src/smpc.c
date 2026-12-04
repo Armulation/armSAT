@@ -60,6 +60,8 @@ static struct {
 			uint8_t second;    // BCD; 0x00-0x59
 		};
 	};
+	bool SetPending;
+	uint8_t SetRaw[7];
 } RTC;
 
 static uint8_t SaveMem[4];
@@ -169,6 +171,7 @@ static uint8_t U8_to_BCD(uint8_t v)
 void SMPC_SetRTC(const struct tm* ht, uint8_t lang)
 {
 	RTC.ClockAccum = 0;
+	RTC.SetPending = false;
 	if (!ht) {
 		RTC.Valid = false;
 		RTC.year[0] = 0x19;
@@ -535,6 +538,12 @@ static const uint8_t CommandTail[0x20] = {
 	[CMD_RESDISA] = 30,
 };
 
+static void RTC_ApplySet(void)
+{
+	memcpy(RTC.raw, RTC.SetRaw, sizeof(RTC.raw));
+	RTC.SetPending = false;
+}
+
 enum { SubPhaseBias = __COUNTER__ + 1 };
 sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp)
 {
@@ -591,7 +600,11 @@ sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp)
 				}
 				// The RTC's increment
 				while (UNLIKELY(RTC.ClockAccum >= (4000000ULL << 32))) {
-					RTC_IncTime();
+					if (RTC.SetPending) {
+						RTC_ApplySet();
+					} else {
+						RTC_IncTime();
+					}
 					RTC.ClockAccum -= (4000000ULL << 32);
 				}
 				continue;
@@ -649,6 +662,9 @@ sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp)
 				} else if (ExecutingCommand == CMD_INTBACK) {
 					SR &= ~SR_NPE;
 					if (IREG[0] & 0xF) {
+						if (RTC.SetPending) {
+							RTC_ApplySet();
+						}
 						SMPC_EAT_CLOCKS(952);
 						OREG[0] = (RTC.Valid << 7) | (!ResetNMIEnable << 6);
 						for (unsigned i = 0; i < 7; i++) {
@@ -882,11 +898,10 @@ sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp)
 				} else if (ExecutingCommand == CMD_SETTIME) {
 					// All values or none, in regard to emulator exit/power toggle (Mednafen).
 					SMPC_EAT_CLOCKS(380);
-					RTC.ClockAccum = 0;  // SETTIME resets the sub-second count.
+					// The new time loads at the next second's tick or status read; the second runs on (sstests).
 					RTC.Valid = true;
-					for (unsigned i = 0; i < 7; i++) {
-						RTC.raw[i] = IREG[i];
-					}
+					RTC.SetPending = true;
+					memcpy(RTC.SetRaw, IREG, sizeof(RTC.SetRaw));
 				} else if (ExecutingCommand == CMD_SETSMEM) {
 					SMPC_EAT_CLOCKS(234);
 					for (unsigned i = 0; i < 4; i++) {

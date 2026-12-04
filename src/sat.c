@@ -586,7 +586,7 @@ static bool RestoreEvents(const int32_t* times, const uint8_t* order)
 
 bool satStateAction(struct StateMem* sm, bool load)
 {
-	static const char magic[8] = "armSAT1";
+	static const char magic[8] = "armSAT2";
 	if (!load) {
 		sh2SlaveSettle();
 	}
