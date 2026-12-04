@@ -189,6 +189,11 @@ static int SlaveCatchUp(void)
 {
 	struct Sh2* const s = &CPU[1];
 	while (LIKELY(CPU[0].timestamp > s->timestamp)) {
+		if (UNLIKELY(s->jit_icstep)) {
+			s->jit_icstep = 0;
+			sh2StepCpu(s);
+			continue;
+		}
 		if (UNLIKELY(Lean) && ((s->Pipe_ID >> 24) | 0x80) == 0xFF && sh2SlaveStorm(CPU[0].timestamp)) {
 			break;
 		}
@@ -2499,7 +2504,11 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				if (!exBefore) {
 					exBefore = lazyExit(&x, &before, NULL);
 				}
-				exitSite(exBefore, a64_bcond(e, A64_NE));
+				uint32_t* const fine = a64_bcond(e, A64_EQ);
+				a64_mov_w_imm(e, 9, 1);
+				st(&x, 9, OFF(jit_icstep));
+				exitSite(exBefore, a64_b(e));
+				a64_patch(fine, e->p);
 			}
 			if (op == OP_BSR || op == OP_BSRF_REG || op == OP_JSR_REGINDIR) {
 				imm(&x, 9, A + 4);
