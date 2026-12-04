@@ -148,6 +148,7 @@ void sh2TruePowerOn(struct Sh2* c)
 	c->CCRC_Replace_OR[1] = 0;
 	c->CCRC_Replace_AND = 0;
 	c->CCR = 0;
+	c->jit_ram = NULL;
 	c->IPRA = c->IPRB = c->VCRWDT = c->VCRA = c->VCRB = c->VCRC = c->VCRD = c->ICR = 0;
 	c->BSC.BCR1 &= 0x8000;
 	c->BSC.BCR2 = 0;
@@ -1846,6 +1847,8 @@ static INLINE void MemWrite(struct Sh2* c, uint32_t A, uint32_t V, unsigned size
 	}
 }
 
+extern uint16_t WorkRAMH[];
+
 static void SetCCR(struct Sh2* c, uint8_t V)
 {
 	// (A hit's lookup is the same whatever the replacement and way bits say.)
@@ -1866,6 +1869,7 @@ static void SetCCR(struct Sh2* c, uint8_t V)
 		V &= ~CCR_CP;
 	}
 	c->CCR = V;
+	c->jit_ram = (V & CCR_CE) ? WorkRAMH : NULL;
 	c->CCRC_Replace_AND = (c->CCR & CCR_TW) ? 0x1 : 0x3F;
 	c->CCRC_Replace_OR[0] = (c->CCR & CCR_OD) ? -1 : 0;
 	c->CCRC_Replace_OR[1] = (c->CCR & CCR_ID) ? -1 : 0;

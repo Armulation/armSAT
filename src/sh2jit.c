@@ -253,6 +253,9 @@ static void emitReload(struct A64* e, unsigned which)
 		a64_sub_w(e, RMAK, RMA, 9);
 	}
 	a64_ldr_w(e, REP, RC, OFF(EPending));
+	if (!Lean) {
+		a64_ldr_x(e, RRAM, RC, OFF(jit_ram));
+	}
 	emitLimit(e, which);
 }
 
@@ -293,7 +296,11 @@ static void makeStubs(void)
 	a64_cmp_x(e, 19, 20);
 	a64_csel_x(e, 20, 10, 20, A64_EQ);
 	a64_mov_x_imm(e, RMEMP, (uintptr_t) &SH7095_mem_timestamp);
-	a64_mov_x_imm(e, RRAM, (uintptr_t) WorkRAMH);
+	if (Lean) {
+		a64_mov_x_imm(e, RRAM, (uintptr_t) WorkRAMH);
+	} else {
+		a64_ldr_x(e, RRAM, 19, OFF(jit_ram));
+	}
 	a64_mov_x_imm(e, RMAP, (uintptr_t) satCodeMap);
 	a64_br(e, 1);
 
@@ -1597,12 +1604,50 @@ static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* 
 	tsStep(x);
 }
 
+// Fast: a read of the high work RAM in line while the cache is on (x26 nonzero), as MemRead() has it
+// without a data cache (ea in w1, the value into w0 unextended past its size's load); else the helper.
+static void emitRamReadFast(struct Ctx* x, unsigned size, const void* fn)
+{
+	struct A64* e = &x->e;
+	if (size == 1) {
+		a64_lsr_w_imm(e, 9, 1, 25);
+	} else {
+		a64(e, 0x13800000 | 1u << 16 | 25u << 10 | 1u << 5 | 9);  // ror w9, w1, #25
+		a64_ubfm_w(e, 9, 9, 0, size == 4 ? 8 : 7);
+	}
+	a64_cmp_w_imm(e, 9, 3);
+	uint32_t* slow = a64_bcond(e, A64_NE);
+	uint32_t* off = a64_cbz_x(e, RRAM);
+	a64_ubfm_w(e, 9, 1, 0, 19);
+	if (size == 1) {
+		a64(e, 0x52000000 | 9u << 5 | 9);  // eor w9, w9, #1
+		a64_ldrb_w_reg(e, 0, RRAM, 9);
+	} else if (size == 2) {
+		a64_ldrh_w_reg(e, 0, RRAM, 9);
+	} else {
+		a64(e, 0xB8696B40);  // ldr w0, [x26, x9]
+		a64(e, 0x13800000 | 0u << 16 | 16u << 10 | 0u << 5 | 0);  // ror w0, w0, #16
+	}
+	a64_add_w_imm(e, 9, RTS, 1);
+	a64_cmp_w(e, RMA, 9);
+	a64_csel_w(e, RMA, 9, RMA, A64_LT);
+	st(x, RMA, OFF(MA_until));
+	updateMAK(e);
+	uint32_t* done = a64_b(e);
+	a64_patch(slow, e->p);
+	a64_patch(off, e->p);
+	callHelper(x, fn);
+	a64_patch(done, e->p);
+}
+
 // WB_READx(n, ea in w1)
 static void emitWbRead(struct Ctx* x, unsigned n, unsigned size)
 {
 	const void* const fn = size == 1 ? (const void*) sh2JitRead8 : size == 2 ? (const void*) sh2JitRead16 : (const void*) sh2JitRead32;
 	if (Lean) {
 		emitRamAccess(x, size, false, fn);
+	} else if (satMode == SAT_MODE_FAST) {
+		emitRamReadFast(x, size, fn);
 	} else {
 		callHelper(x, fn);
 	}

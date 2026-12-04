@@ -204,6 +204,7 @@ struct Sh2 {
 	uint32_t jit_ictmp;  // the recompiler's: a register kept over a fetch's lookup
 	uint32_t jit_ts0, jit_snap0;  // and the timestamp and snapshot where a branch's step began
 	uint32_t jit_icstep;  // nonzero: the code left a step for the interpreter to do
+	uint16_t* jit_ram;  // Fast's compiled code: the high work RAM, NULL while the cache is off (its reads then go the long way)
 	// The recompiler's: where this CPU's native code goes on when the other CPU hands back (NULL
 	// outside native code), and its block table.
 	void* jit_resume;
