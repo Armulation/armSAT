@@ -666,6 +666,24 @@ static INLINE void FRT_ClockFRC(struct Sh2* c)
 	FRT_CheckOCR(c);
 }
 
+// n FRC clocks: between overflows and compare matches a clock only counts, so FRC jumps to the next.
+static void FRT_ClockFRCs(struct Sh2* c, uint32_t n)
+{
+	while (n) {
+		const uint32_t f = c->FRT.FRC;
+		uint32_t k = 0x10000 - f;
+		k = MIN(k, ((c->FRT.OCR[0] - f - 1) & 0xFFFF) + 1u);
+		k = MIN(k, ((c->FRT.OCR[1] - f - 1) & 0xFFFF) + 1u);
+		if (k > n) {
+			c->FRT.FRC = f + n;
+			return;
+		}
+		c->FRT.FRC = f + k - 1;
+		n -= k;
+		FRT_ClockFRC(c);
+	}
+}
+
 static const uint8_t wdt_cstab[8] = { 1, 6, 7, 8, 9, 10, 12, 13 };
 
 // After WDT.WTCSR, WDT.WTCNT, FRT.TCR, FRT.OCR[0], FRT.OCR[1] change by a register write or similar,
@@ -705,9 +723,7 @@ static void FRT_WDT_Update(struct Sh2* c)
 	if ((c->FRT.TCR & 0x3) != 0x3) {
 		const uint32_t frt_clockshift = 3 + ((c->FRT.TCR & 0x3) << 1);
 		uint32_t divided_clocks = (c->FRT_WDT_ClockDivider >> frt_clockshift) - (PreAddCD >> frt_clockshift);
-		while (divided_clocks-- > 0) {
-			FRT_ClockFRC(c);
-		}
+		FRT_ClockFRCs(c, divided_clocks);
 	}
 	if (c->WDT.WTCSR & 0x28) {
 		const unsigned wdt_clockshift = wdt_cstab[c->WDT.WTCSR & 0x7];
