@@ -46,7 +46,7 @@ add_library(arq_sat STATIC
 )
 target_include_directories(arq_sat PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(arq_sat PUBLIC arqulators-disc arqulators-emit m Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(arq_sat PUBLIC arqulators-common arqulators-disc arqulators-emit m Threads::Threads ${CMAKE_DL_LIBS})
 target_include_directories(arq_sat PRIVATE deps/libco)
 target_compile_options(arq_sat PRIVATE -O2)
 set_target_properties(arq_sat PROPERTIES C_VISIBILITY_PRESET hidden)
