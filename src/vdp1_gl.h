@@ -10,7 +10,7 @@
 
 #include "gfx.h"
 
-// The VDP1's frame buffers drawn a second time on the GPU, at a multiple of their size, with Armulators'
+// The VDP1's frame buffers drawn a second time on the GPU, at a multiple of their size, with Arqulators'
 // gfx (Vulkan or GL): the commands the software VDP1 runs (vdp1.c, which keeps the timing and the frame
 // buffers the game reads) are drawn here too, and the displayed frame buffer is read back for the VDP2 to
 // mix. A pixel is the frame buffer's 16-bit word, so palette codes, priorities and the MSB survive as they

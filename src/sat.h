@@ -19,7 +19,7 @@
 #define NO_INLINE __attribute__((noinline))
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "armSAT expects a little-endian host"
+#error "arqSAT expects a little-endian host"
 #endif
 
 typedef int32_t sscpu_timestamp_t;

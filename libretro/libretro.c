@@ -59,7 +59,7 @@ unsigned retro_api_version(void)
 void retro_get_system_info(struct retro_system_info* info)
 {
 	memset(info, 0, sizeof(*info));
-	info->library_name = "armSAT";
+	info->library_name = "arqSAT";
 	info->library_version = "0.1";
 	info->valid_extensions = "cue|chd|m3u|zip|ccd|iso";
 	info->need_fullpath = true;
@@ -140,25 +140,25 @@ static struct retro_core_option_v2_category categories[] = {
 };
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
-	{ "armsat_mode", "Mode", NULL,
+	{ "arq_sat_mode", "Mode", NULL,
 		"Exact follows the hardware's timing. Balanced and Fast loosen it for speed. Fastest is inaccurate: it drops "
 		"timing the others keep. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Exact", NULL }, { "Balanced", NULL }, { "Fast", NULL }, { "Fastest", NULL }), "Exact" },
-	{ "armsat_region", "System Region", NULL, "Auto takes the disc's. Applies when a game next starts.",
+	{ "arq_sat_region", "System Region", NULL, "Auto takes the disc's. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Auto", NULL }, { "Japan", NULL }, { "North America", NULL }, { "Europe", NULL }), "Auto" },
-	{ "armsat_cart", "Cartridge", NULL, "Auto gives a game the cartridge it's known to need, else backup memory. Applies when a game next starts.",
+	{ "arq_sat_cart", "Cartridge", NULL, "Auto gives a game the cartridge it's known to need, else backup memory. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Auto", NULL }, { "None", NULL }, { "Backup Memory", NULL }, { "1 MB RAM", NULL }, { "4 MB RAM", NULL }), "Auto" },
-	{ "armsat_language", "BIOS Language", NULL, "Set with the clock, from the host's, when a game starts.",
+	{ "arq_sat_language", "BIOS Language", NULL, "Set with the clock, from the host's, when a game starts.",
 		NULL, "system", CHOICES({ "English", NULL }, { "German", NULL }, { "French", NULL }, { "Spanish", NULL }, { "Italian", NULL }, { "Japanese", NULL }), "English" },
-	{ "armsat_renderer", "Renderer", NULL,
+	{ "arq_sat_renderer", "Renderer", NULL,
 		"Software draws everything on the CPU. OpenGL and Vulkan draw the sprites and polygons on the GPU too, at the "
 		"Resolution below; backgrounds keep their own. Applies when a game next starts.",
 		NULL, "video", CHOICES({ "Software", NULL }, { "OpenGL", NULL }, { "Vulkan", NULL }), "Software" },
-	{ "armsat_resolution", "Resolution", NULL, "How many times the console's the OpenGL renderer's picture is. Applies when a game next starts.",
+	{ "arq_sat_resolution", "Resolution", NULL, "How many times the console's the OpenGL renderer's picture is. Applies when a game next starts.",
 		NULL, "video", CHOICES({ "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }), "2x" },
-	{ "armsat_h_overscan", "Horizontal Overscan", NULL, "Show keeps the picture's side borders; Crop cuts them.",
+	{ "arq_sat_h_overscan", "Horizontal Overscan", NULL, "Show keeps the picture's side borders; Crop cuts them.",
 		NULL, "video", CHOICES({ "Show", NULL }, { "Crop", NULL }), "Show" },
-	{ "armsat_h_blend", "Horizontal Blend", NULL, "Softens dithering by blending neighbouring pixels.",
+	{ "arq_sat_h_blend", "Horizontal Blend", NULL, "Softens dithering by blending neighbouring pixels.",
 		NULL, "video", CHOICES({ "Off", NULL }, { "On", NULL }), "Off" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
@@ -261,7 +261,7 @@ static uint8_t* readSystemFile(const char* name, size_t* size)
 
 static void applyVideoOptions(void)
 {
-	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionOn("armsat_h_overscan", "Crop"), optionOn("armsat_h_blend", "On"));
+	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionOn("arq_sat_h_overscan", "Crop"), optionOn("arq_sat_h_blend", "On"));
 }
 
 // The cartridge's backup memory to and from <saves>/<game>.bcr.
@@ -314,13 +314,13 @@ static void cartBackupSave(void)
 	}
 }
 
-// ---- The GPU renderer: Armulators' gfx on the frontend's OpenGL context or Vulkan device, the VDP1 drawn
+// ---- The GPU renderer: Arqulators' gfx on the frontend's OpenGL context or Vulkan device, the VDP1 drawn
 // there (vdp1_gl.c), and the picture drawn straight into the frontend's
 
 static struct retro_hw_render_callback hw;
 static const struct retro_hw_render_interface_vulkan* vulkan;
 static GfxDevice* gpu;
-// Compiled programs (GL program binaries, Vulkan pipelines) are kept in system/armSAT/cache, so a game started
+// Compiled programs (GL program binaries, Vulkan pipelines) are kept in system/arqSAT/cache, so a game started
 // again doesn't compile them again.
 static char cacheDir[4096];
 
@@ -329,7 +329,7 @@ static void gfxSaid(void* user, const char* message)
 	(void) user;
 	struct retro_log_callback log;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) && log.log) {
-		log.log(RETRO_LOG_WARN, "armSAT: gfx: %s\n", message);
+		log.log(RETRO_LOG_WARN, "arqSAT: gfx: %s\n", message);
 	}
 }
 
@@ -355,7 +355,7 @@ static void gpuStart(GfxDevice* device, const char* error)
 	if (!device || !vdp1GlInit(device, glScale, why, sizeof(why))) {
 		struct retro_log_callback log;
 		if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) && log.log) {
-			log.log(RETRO_LOG_ERROR, "armSAT: GPU renderer: %s; the software renderer's picture is shown\n", device ? why : error);
+			log.log(RETRO_LOG_ERROR, "arqSAT: GPU renderer: %s; the software renderer's picture is shown\n", device ? why : error);
 		}
 		return;
 	}
@@ -396,9 +396,9 @@ static void cacheFolder(void)
 	const char* system = NULL;
 	cacheDir[0] = 0;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
-		snprintf(cacheDir, sizeof(cacheDir), "%s/armSAT", system);
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqSAT", system);
 		mkdir(cacheDir, 0755);
-		snprintf(cacheDir, sizeof(cacheDir), "%s/armSAT/cache", system);
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqSAT/cache", system);
 		mkdir(cacheDir, 0755);
 	}
 }
@@ -445,7 +445,7 @@ static bool askVulkan(void)
 	}
 	struct retro_hw_render_context_negotiation_interface support = { RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN, 0 };
 	if (environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT, &support) && support.interface_version >= 2) {
-		static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "armSAT", 1, "armSAT", 1, VK_API_VERSION_1_1 };
+		static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "arqSAT", 1, "arqSAT", 1, VK_API_VERSION_1_1 };
 		environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, (void*) gfxVkNegotiation(&app));
 	}
 	return true;
@@ -487,14 +487,14 @@ bool retro_load_game(const struct retro_game_info* info)
 	discIndex = 0;
 	disc = discOpenIndex(info->path, 0);
 	if (!disc) {
-		log_cb(RETRO_LOG_ERROR, "armSAT: can't read %s\n", info->path);
+		log_cb(RETRO_LOG_ERROR, "arqSAT: can't read %s\n", info->path);
 		return false;
 	}
 	satIdentify(disc, &game);
-	log_cb(RETRO_LOG_INFO, "armSAT: product %s, areas %s\n", game.sgid, game.sgarea);
+	log_cb(RETRO_LOG_INFO, "arqSAT: product %s, areas %s\n", game.sgid, game.sgarea);
 
 	unsigned area = game.saturn ? game.area : SMPC_AREA_NA;
-	const char* region = option("armsat_region");
+	const char* region = option("arq_sat_region");
 	if (region && !strcmp(region, "Japan")) {
 		area = SMPC_AREA_JP;
 	} else if (region && !strcmp(region, "North America")) {
@@ -518,12 +518,12 @@ bool retro_load_game(const struct retro_game_info* info)
 		}
 	}
 	if (!bios) {
-		log_cb(RETRO_LOG_ERROR, "armSAT: no BIOS in the system folder (%s)\n", jpBios ? "sega_101.bin" : "mpr-17933.bin");
+		log_cb(RETRO_LOG_ERROR, "arqSAT: no BIOS in the system folder (%s)\n", jpBios ? "sega_101.bin" : "mpr-17933.bin");
 		return false;
 	}
 
 	int cart = game.cartKnown ? game.cartType : CART_BACKUP_MEM;
-	const char* c = option("armsat_cart");
+	const char* c = option("arq_sat_cart");
 	if (c && !strcmp(c, "None")) {
 		cart = CART_NONE;
 	} else if (c && !strcmp(c, "Backup Memory")) {
@@ -539,12 +539,12 @@ bool retro_load_game(const struct retro_game_info* info)
 		const char* name = cart == CART_ROM_18811 ? "mpr-18811-mx.ic1" : "mpr-19367-mx.ic1";
 		rom = readSystemFile(name, &romSize);
 		if (!rom) {
-			log_cb(RETRO_LOG_ERROR, "armSAT: this disc needs its ROM cartridge, %s, in the system folder\n", name);
+			log_cb(RETRO_LOG_ERROR, "arqSAT: this disc needs its ROM cartridge, %s, in the system folder\n", name);
 			free(bios);
 			return false;
 		}
 	}
-	satMode = satModeNamed(option("armsat_mode"));
+	satMode = satModeNamed(option("arq_sat_mode"));
 	const bool ok = satInit(bios, biosSize, area, cart, rom, romSize, game.hacks);
 	free(bios);
 	free(rom);
@@ -553,7 +553,7 @@ bool retro_load_game(const struct retro_game_info* info)
 	}
 	static const char* const languages[] = { "English", "German", "French", "Spanish", "Italian", "Japanese" };
 	uint8_t lang = 0;
-	const char* l = option("armsat_language");
+	const char* l = option("arq_sat_language");
 	for (uint8_t i = 0; l && i < 6; i++) {
 		if (!strcmp(l, languages[i])) {
 			lang = i;
@@ -571,19 +571,19 @@ bool retro_load_game(const struct retro_game_info* info)
 	// The picture's buffers, for the OpenGL renderer's resolution when the frontend gives a context.
 	glScale = 1;
 	hw.context_type = RETRO_HW_CONTEXT_NONE;
-	if (optionOn("armsat_renderer", "OpenGL") || optionOn("armsat_renderer", "Vulkan")) {
-		const char* r = option("armsat_resolution");
+	if (optionOn("arq_sat_renderer", "OpenGL") || optionOn("arq_sat_renderer", "Vulkan")) {
+		const char* r = option("arq_sat_resolution");
 		glScale = r ? atoi(r) : 2;
 		glScale = glScale < 1 ? 1 : glScale > 4 ? 4 : glScale;
-		const bool got = optionOn("armsat_renderer", "Vulkan") && askVulkan();
-		if (!got && !(optionOn("armsat_renderer", "OpenGL") && askContext())) {
+		const bool got = optionOn("arq_sat_renderer", "Vulkan") && askVulkan();
+		if (!got && !(optionOn("arq_sat_renderer", "OpenGL") && askContext())) {
 			glScale = 1;
 		}
 	}
 	// The VDP2's mixing: on the GPU from 3x up, where mixing that many pixels on the CPU costs more than
-	// the GPU's pass does (ARMSAT_GPUMIX=1 or 0 says which, for testing).
+	// the GPU's pass does (ARQ_SAT_GPUMIX=1 or 0 says which, for testing).
 	{
-		const char* const mix = getenv("ARMSAT_GPUMIX");
+		const char* const mix = getenv("ARQ_SAT_GPUMIX");
 		VDP2REND_SetCompose(hw.context_type != RETRO_HW_CONTEXT_NONE && (mix ? atoi(mix) != 0 : glScale >= 3));
 	}
 	{

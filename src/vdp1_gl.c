@@ -151,7 +151,7 @@ bool vdp1GlShow(const uint32_t* pixels, int w, int h, GfxTexture* target)
 	}
 	if (!P.program) {
 		P.program = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(show_vert), .fragment = GFX_CODE(show_frag),
-		                                                          .bindings = { GFX_BIND_TEXTURE }, .name = "armSAT picture" });
+		                                                          .bindings = { GFX_BIND_TEXTURE }, .name = "arqSAT picture" });
 		if (!P.program) {
 			return false;
 		}
@@ -193,32 +193,32 @@ bool vdp1GlInit(GfxDevice* device, int scale, char* error, size_t errorSize)
 	const int w = FB_W * G.scale, h = FB_H * G.scale;
 	G.program = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(vdp1_vert), .fragment = GFX_CODE(vdp1_frag),
 	                                                          .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
-	                                                          .constantBytes = sizeof(float), .name = "armSAT VDP1" });
+	                                                          .constantBytes = sizeof(float), .name = "arqSAT VDP1" });
 	// At 1x, the lines' path, where there's compute (it's left out if its programs can't be made).
 	if (G.scale == 1) {
-		const char* const wide = getenv("ARMSAT_VDP1_WIDE");
+		const char* const wide = getenv("ARQ_SAT_VDP1_WIDE");
 		X.wide = gfxCaps(D)->atomics64 && gfxCaps(D)->fragmentStores && !(wide && !atoi(wide));
 		const struct GfxCode stepping = GFX_CODE(vdp1lines_comp), wideStepping = GFX_CODE(wide_vdp1lines_comp);
 		const struct GfxCode resolving = GFX_CODE(vdp1resolve_frag), wideResolving = GFX_CODE(wide_vdp1resolve_frag);
 		X.stepper = gfxCreateProgram(D, &(struct GfxProgramInfo) { .compute = X.wide ? wideStepping : stepping,
 		                                                         .bindings = { GFX_BIND_STORAGE, GFX_BIND_STORAGE, GFX_BIND_STORAGE, GFX_BIND_TEXTURE,
 		                                                                       GFX_BIND_STORAGE },
-		                                                         .constantBytes = 2 * sizeof(uint32_t), .name = "armSAT VDP1 lines" });
+		                                                         .constantBytes = 2 * sizeof(uint32_t), .name = "arqSAT VDP1 lines" });
 		X.winnerBytes = (size_t) FB_W * FB_H * (X.wide ? sizeof(uint64_t) : sizeof(uint32_t));
 		X.winners = gfxCreateBuffer(D, &(struct GfxBufferInfo) { X.winnerBytes, GFX_BUFFER_STORAGE, GFX_MEMORY_GPU });
 		if (X.stepper && X.winners && gfxCaps(D)->fragmentStores) {
 			X.resolve = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(show_vert),
 			                                                           .fragment = X.wide ? wideResolving : resolving,
 			                                                           .bindings = { GFX_BIND_STORAGE, GFX_BIND_STORAGE },
-			                                                           .constantBytes = sizeof(uint32_t), .name = "armSAT VDP1 last words" });
+			                                                           .constantBytes = sizeof(uint32_t), .name = "arqSAT VDP1 last words" });
 		}
 		clearWinners();
 		X.points = X.stepper ? gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(vdp1points_vert), .fragment = GFX_CODE(vdp1points_frag),
-		                                                                    .bindings = { GFX_BIND_TEXTURE }, .specs = 1, .name = "armSAT VDP1 pixels" })
+		                                                                    .bindings = { GFX_BIND_TEXTURE }, .specs = 1, .name = "arqSAT VDP1 pixels" })
 		                   : NULL;
 		if (X.points && gfxCaps(D)->framebufferFetch) {
 			X.fetching = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(vdp1points_vert), .fragment = GFX_CODE(fetch_vdp1points_frag),
-			                                                            .bindings = { GFX_BIND_TARGET }, .specs = 1, .name = "armSAT VDP1 pixels reading" });
+			                                                            .bindings = { GFX_BIND_TARGET }, .specs = 1, .name = "arqSAT VDP1 pixels reading" });
 		}
 		if (X.stepper && X.points) {
 			X.lineWords = malloc((size_t) LINES_MOST * 8 * sizeof *X.lineWords);
@@ -876,7 +876,7 @@ bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, GfxTexture* target
 		C.program = gfxCreateProgram(D, &(struct GfxProgramInfo) { .vertex = GFX_CODE(compose_vert), .fragment = GFX_CODE(compose_frag),
 		                                                          .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE,
 		                                                                        GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
-		                                                          .constantBytes = 12, .name = "armSAT VDP2 mixing" });
+		                                                          .constantBytes = 12, .name = "arqSAT VDP2 mixing" });
 		C.texA = texture(COMPOSE_WIDTH, 5 * COMPOSE_LINES, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
 		C.texB = texture(COMPOSE_WIDTH, 5 * COMPOSE_LINES, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
 		C.texPal = texture(2048, COMPOSE_PALETTES, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
@@ -884,7 +884,7 @@ bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, GfxTexture* target
 		C.texParams = texture(COMPOSE_PARAMS, COMPOSE_LINES, GFX_FORMAT_R32F, GFX_TEXTURE_SAMPLED);
 		C.verts = malloc((size_t) COMPOSE_LINES * 6 * 3 * sizeof(float));
 		if (!C.program || !C.texA || !C.texB || !C.texPal || !C.texMix || !C.texParams || !C.verts) {
-			fprintf(stderr, "armSAT: the VDP2's mixing on the GPU: %s\n", gfxError(D));
+			fprintf(stderr, "arqSAT: the VDP2's mixing on the GPU: %s\n", gfxError(D));
 			return false;
 		}
 		C.failed = false;

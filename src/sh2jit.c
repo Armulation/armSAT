@@ -174,10 +174,10 @@ static const uint8_t* Decode;
 static uint64_t StatBlocks, StatRuns, StatInstrs, StatFlushes, StatBytes, StatHotBytes, StatDrops;
 enum { ST_INSTR, ST_X_OTHER, ST_X_EVENT, ST_X_FRT, ST_X_PIPE, ST_X_CHAIN, ST_X_END, ST__COUNT };
 static uint64_t Stats[2][ST__COUNT];
-// With ARMSAT_JITSTATS: the steps left to the interpreter, by op (Pipe_ID's top byte).
+// With ARQ_SAT_JITSTATS: the steps left to the interpreter, by op (Pipe_ID's top byte).
 static uint64_t InterpOps[256];
 static bool WantStats;
-// Compiled once a state has come up this often (ARMSAT_JITHOT).
+// Compiled once a state has come up this often (ARQ_SAT_JITHOT).
 static uint16_t Threshold = 2;
 
 static struct Entry* lookupOrCompile(struct Sh2* c, unsigned which, bool mayFlush);
@@ -661,7 +661,7 @@ static void makeStubs(void)
 	}
 	CodeBlocks = e->p;
 	__builtin___clear_cache((char*) Code, (char*) e->p);
-	if (getenv("ARMSAT_JITSTATS")) {
+	if (getenv("ARQ_SAT_JITSTATS")) {
 		fprintf(stderr, "stubs: exit +%lx dispatch +%lx resume +%lx +%lx exitlazy +%lx +%lx exitmem +%lx +%lx switch +%lx +%lx end +%lx\n",
 			(long) ((char*) StubExit - (char*) Code), (long) ((char*) StubDispatch - (char*) Code), (long) ((char*) StubResume[0] - (char*) Code), (long) ((char*) StubResume[1] - (char*) Code),
 			(long) ((char*) StubExitLazy[0] - (char*) Code), (long) ((char*) StubExitLazy[1] - (char*) Code), (long) ((char*) StubExitMem[0] - (char*) Code), (long) ((char*) StubExitMem[1] - (char*) Code),
@@ -774,11 +774,11 @@ void sh2JitInit(const int32_t* next_event_ts)
 		CPU[w].jit_next_event = NextEvent;
 		CPU[w].jit_held = 0;
 	}
-	// On by default; ARMSAT_JIT=0 leaves the SH-2s to the interpreter.
-	sh2JitOn = !getenv("ARMSAT_JIT") || atoi(getenv("ARMSAT_JIT"));
-	WantStats = getenv("ARMSAT_JITSTATS") != NULL;
-	if (getenv("ARMSAT_JITHOT")) {
-		Threshold = atoi(getenv("ARMSAT_JITHOT"));
+	// On by default; ARQ_SAT_JIT=0 leaves the SH-2s to the interpreter.
+	sh2JitOn = !getenv("ARQ_SAT_JIT") || atoi(getenv("ARQ_SAT_JIT"));
+	WantStats = getenv("ARQ_SAT_JITSTATS") != NULL;
+	if (getenv("ARQ_SAT_JITHOT")) {
+		Threshold = atoi(getenv("ARQ_SAT_JITHOT"));
 	}
 }
 
@@ -2686,9 +2686,9 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	__builtin___clear_cache((char*) ColdNext, (char*) x.cold.p);
 	StatBytes += (uintptr_t) e->p - (uintptr_t) start + (uintptr_t) x.cold.p - (uintptr_t) ColdNext;
 	StatHotBytes += (uintptr_t) x.thunkStart - (uintptr_t) start;
-	// ARMSAT_JITDUMP=file: the 200th block compiled, raw, with its SH-2 address in a comment line.
-	if (StatBlocks == (getenv("ARMSAT_JITDUMPN") ? (uint64_t) atoll(getenv("ARMSAT_JITDUMPN")) : 200) && getenv("ARMSAT_JITDUMP")) {
-		FILE* f = fopen(getenv("ARMSAT_JITDUMP"), "wb");
+	// ARQ_SAT_JITDUMP=file: the 200th block compiled, raw, with its SH-2 address in a comment line.
+	if (StatBlocks == (getenv("ARQ_SAT_JITDUMPN") ? (uint64_t) atoll(getenv("ARQ_SAT_JITDUMPN")) : 200) && getenv("ARQ_SAT_JITDUMP")) {
+		FILE* f = fopen(getenv("ARQ_SAT_JITDUMP"), "wb");
 		if (f) {
 			fwrite(start, 1, (uintptr_t) e->p - (uintptr_t) start, f);
 			fclose(f);

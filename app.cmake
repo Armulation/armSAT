@@ -1,15 +1,15 @@
-# What the standalone app (Armulators' app/) is for this core: its names, Android package, look and the
+# What the standalone app (Arqulators' app/) is for this core: its names, Android package, look and the
 # games it opens. CMake writes them into app-info.h for the C code.
-set(APP_ID armsat)
-set(APP_NAME armSAT)
-set(APP_WORDMARK ARMSAT)
+set(APP_ID arq_sat)
+set(APP_NAME arqSAT)
+set(APP_WORDMARK ARQSAT)
 set(APP_ACCENT Gray)
-set(APP_JAVA_PACKAGE org.armsat.app)
-set(APP_JAVA_CLASS Armsat)
+set(APP_JAVA_PACKAGE org.arq_sat.app)
+set(APP_JAVA_CLASS Arq_sat)
 # Its version, and how it's built: the CMake option that turns it on, and its target.
 set(APP_VERSION 0.1)
-set(APP_BUILD_OPTION ARMSAT_APP)
-set(APP_BUILD_TARGET armsat-app)
+set(APP_BUILD_OPTION ARQ_SAT_APP)
+set(APP_BUILD_TARGET arq_sat-app)
 # For the desktop: what it is, and the files it opens.
 set(APP_COMMENT "Sega Saturn emulator")
 set(APP_MIME application/x-cue application/x-chd application/zip)

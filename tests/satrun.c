@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * satrun bios frames [disc]: runs headless. SATRUN_SHOTS=prefix saves pictures (PPM) at
- * SATRUN_AT=frame,frame...; ARMSAT_JIT=0 turns the SH-2 recompiler off (AArch64); SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
+ * SATRUN_AT=frame,frame...; ARQ_SAT_JIT=0 turns the SH-2 recompiler off (AArch64); SATRUN_THREAD=0 draws the VDP2 picture inline; SATRUN_STATE=frame saves the state there and at the end loads it, runs
  * the rest again and checks the pictures come out the same; SATRUN_PAD=from-to:mask,... holds pad 1's buttons (SMPC_SetPad's order)
  * over frames; SATRUN_CART=hex overrides the cartridge (CART_*) Mednafen's table picks; SATRUN_RTC=0 leaves the clock unset (=seconds since 1970 sets a fixed time); SATRUN_EVERY=n prints the frame, the master SH-2's PC and a hash of the
  * picture every n frames; SATRUN_PARK=0 doesn't skip through the SH-2s' wait loops;
@@ -256,7 +256,7 @@ static uint64_t hashPicture(const struct SatFrame* f)
 }
 
 // SATRUN_DSPFUZZ=n: after the first frame, n random SCU DSP programs (no DMA), loaded and started
-// through its ports, each run for 8192 cycles; then exit. With ARMSAT_DSPJIT=2 the recompiler is checked on them.
+// through its ports, each run for 8192 cycles; then exit. With ARQ_SAT_DSPJIT=2 the recompiler is checked on them.
 static uint32_t fuzzRand(uint64_t* s)
 {
 	*s = *s * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 	if (sh2JitOn) {
 		uint64_t blocks, runs, instrs;
 		sh2JitStats(&blocks, &runs, &instrs);
-		if (getenv("ARMSAT_JITSTATS")) {
+		if (getenv("ARQ_SAT_JITSTATS")) {
 			sh2JitPrintStats();
 		}
 		printf("recompiler: %llu blocks (%llu instructions), %llu block runs\n", (unsigned long long) blocks, (unsigned long long) instrs, (unsigned long long) runs);
