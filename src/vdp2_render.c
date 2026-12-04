@@ -3164,7 +3164,7 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool 
 		} else if (crt_line < bwthresh) {
 			if (wdcq == 0) {
 				DoWakeupIfNecessary = true;
-			} else if ((wdcq + 1) >= 64 && DoWakeupIfNecessary) {
+			} else if ((wdcq + 1) >= 8 && DoWakeupIfNecessary) {
 				sem_post(&WakeupSem);
 				DoWakeupIfNecessary = false;
 			}
