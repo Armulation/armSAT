@@ -521,6 +521,20 @@ static void RTC_IncTime(void)
 	}
 }
 
+// Clocks from OREG31's write to the end of a short command (sstests; the manual's 30/40 µs minimum).
+static const uint8_t CommandTail[0x20] = {
+	[CMD_MSHON] = 31,
+	[CMD_SSHON] = 31,
+	[CMD_SSHOFF] = 31,
+	[CMD_SNDON] = 27,
+	[CMD_SNDOFF] = 27,
+	[CMD_CDON] = 39,
+	[CMD_CDOFF] = 43,
+	[CMD_NMIREQ] = 38,
+	[CMD_RESENAB] = 30,
+	[CMD_RESDISA] = 30,
+};
+
 enum { SubPhaseBias = __COUNTER__ + 1 };
 sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp)
 {
@@ -589,6 +603,7 @@ sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp)
 			SMPC_EAT_CLOCKS(92);
 			if (ExecutingCommand < 0x20) {
 				OREG[0x1F] = ExecutingCommand;
+				SMPC_EAT_CLOCKS(CommandTail[ExecutingCommand]);
 				if (ExecutingCommand == CMD_MSHON) {
 				} else if (ExecutingCommand == CMD_SNDON) {
 					if (!SoundCPUOn) {
