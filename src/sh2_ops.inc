@@ -836,11 +836,11 @@ switch(SH2_OPSEL)
 	RESUME_VAR(int32, opexec_MAC_L_m0);
 	RESUME_VAR(int32, opexec_MAC_L_m1);
 	{
-	 // Order confirmed.
-	 MemRead32(R[instr_nyb1], opexec_MAC_L_m0);
-	 R[instr_nyb1] += 4;
+	 // @Rn first (the manual, and a hardware-tested SH-2 model).
 	 MemRead32(R[instr_nyb2], opexec_MAC_L_m1);
 	 R[instr_nyb2] += 4;
+	 MemRead32(R[instr_nyb1], opexec_MAC_L_m0);
+	 R[instr_nyb1] += 4;
 	}
 	uint64 a, b, sum;
 
@@ -848,11 +848,12 @@ switch(SH2_OPSEL)
 	b = (int64)opexec_MAC_L_m0 * opexec_MAC_L_m1;
 	sum = a + b;
 
-	if(GetS())
+	if(GetS() && sum > 0x00007FFFFFFFFFFFULL && sum < 0xFFFF800000000000ULL)
 	{
-	 // A 48-bit accumulator (the SH-2 manual's MAC.L): MAC's low 48 bits, signed.
-	 const int64 s48 = (int64)((int64)(a << 16) >> 16) + (int64)b;
-	 sum = s48 > 0x00007FFFFFFFFFFFLL ? 0x00007FFFFFFFFFFFULL : s48 < -0x0000800000000000LL ? 0xFFFF800000000000ULL : (uint64)s48;
+	 if((int32)(opexec_MAC_L_m0 ^ opexec_MAC_L_m1) < 0)
+	  sum = 0xFFFF800000000000ULL;
+	 else
+	  sum = 0x00007FFFFFFFFFFFULL;
 	}
 
 	SetMAC64(sum);
@@ -869,11 +870,11 @@ switch(SH2_OPSEL)
 	RESUME_VAR(int16, opexec_MAC_W_m0);
 	RESUME_VAR(int16, opexec_MAC_W_m1);
 	{
-	 // Order confirmed.
+	 // @Rn first (the manual, and a hardware-tested SH-2 model).
+	 MemRead16(R[instr_nyb2], opexec_MAC_W_m1);
+	 R[instr_nyb2] += 2;
 	 MemRead16(R[instr_nyb1], opexec_MAC_W_m0);
 	 R[instr_nyb1] += 2;
-         MemRead16(R[instr_nyb2], opexec_MAC_W_m1);
-	 R[instr_nyb2] += 2;
 	}
 
 	if(GetS())

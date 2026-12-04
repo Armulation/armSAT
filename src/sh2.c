@@ -3304,10 +3304,10 @@ void sh2JitMacW(struct Sh2* c, uint32_t nm)
 {
 	const unsigned n = (nm >> 4) & 0xF, m = nm & 0xF;
 	int16_t m0, m1;
-	m0 = MemRead(c, c->R[m], 2, 0);
-	c->R[m] += 2;
 	m1 = MemRead(c, c->R[n], 2, 0);
 	c->R[n] += 2;
+	m0 = MemRead(c, c->R[m], 2, 0);
+	c->R[m] += 2;
 	if (c->SR & 0x002) {
 		const int32_t b = (int32_t) m0 * m1;
 		uint64_t sum = (int64_t) (int32_t) c->MACL + b;
@@ -3329,17 +3329,20 @@ void sh2JitMacL(struct Sh2* c, uint32_t nm)
 {
 	const unsigned n = (nm >> 4) & 0xF, m = nm & 0xF;
 	int32_t m0, m1;
-	m0 = MemRead(c, c->R[m], 4, 0);
-	c->R[m] += 4;
 	m1 = MemRead(c, c->R[n], 4, 0);
 	c->R[n] += 4;
+	m0 = MemRead(c, c->R[m], 4, 0);
+	c->R[m] += 4;
 	uint64_t a, b, sum;
 	a = c->MACL | ((uint64_t) c->MACH << 32);
 	b = (int64_t) m0 * m1;
 	sum = a + b;
-	if (c->SR & 0x002) {
-		const int64_t s48 = ((int64_t) (a << 16) >> 16) + (int64_t) b;
-		sum = s48 > 0x00007FFFFFFFFFFFLL ? 0x00007FFFFFFFFFFFULL : s48 < -0x0000800000000000LL ? 0xFFFF800000000000ULL : (uint64_t) s48;
+	if ((c->SR & 0x002) && sum > 0x00007FFFFFFFFFFFULL && sum < 0xFFFF800000000000ULL) {
+		if ((int32_t) (m0 ^ m1) < 0) {
+			sum = 0xFFFF800000000000ULL;
+		} else {
+			sum = 0x00007FFFFFFFFFFFULL;
+		}
 	}
 	c->MACL = sum;
 	c->MACH = sum >> 32;
