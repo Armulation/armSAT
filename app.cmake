@@ -10,7 +10,6 @@ set(APP_JAVA_CLASS Arq_sat)
 set(APP_VERSION 0.1)
 set(APP_BUILD_OPTION ARQ_SAT_APP)
 set(APP_BUILD_TARGET arq_sat-app)
-set(APP_BUILD_ARGS -DARQ_SAT_VULKAN=ON)
 # For the desktop: what it is, and the files it opens.
 set(APP_COMMENT "Sega Saturn emulator")
 set(APP_MIME application/x-cue application/x-chd application/zip)

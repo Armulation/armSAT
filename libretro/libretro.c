@@ -14,14 +14,9 @@
 #include "libretro.h"
 #include "options.h"
 #include "vdp1_gl.h"
-#include "gles.h"
-#ifdef ARQ_SAT_VULKAN
-#include "vkgl.h"
-#include "libretro_vulkan.h"
-#ifdef ARQULATORS_APP_VULKAN
-#include "vulkan-present.h"
-#endif
-#endif
+#include "gfx-gl.h"
+#include "gfx-vulkan.h"
+#include <sys/stat.h>
 #include "parts.h"
 #include "vdp2_render.h"
 
@@ -319,37 +314,99 @@ static void cartBackupSave(void)
 	}
 }
 
-// ---- The OpenGL renderer: the frontend's context, the VDP1 drawn in it (vdp1_gl.c) and the picture
-// drawn into its frame buffer
+// ---- The GPU renderer: Arqulators' gfx on the frontend's OpenGL context or Vulkan device, the VDP1 drawn
+// there (vdp1_gl.c), and the picture drawn straight into the frontend's
 
 static struct retro_hw_render_callback hw;
+static const struct retro_hw_render_interface_vulkan* vulkan;
+static GfxDevice* gpu;
+// Compiled programs (GL program binaries, Vulkan pipelines) are kept in system/arqSAT/cache, so a game started
+// again doesn't compile them again.
+static char cacheDir[4096];
+
+static void gfxSaid(void* user, const char* message)
+{
+	(void) user;
+	struct retro_log_callback log;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) && log.log) {
+		log.log(RETRO_LOG_WARN, "arqSAT: gfx: %s\n", message);
+	}
+}
 
 static void* glProc(const char* name)
 {
 	return (void*) hw.get_proc_address(name);
 }
 
-static void hwReset(void)
+static void gpuStop(void)
 {
-	char error[256] = "";
-	if (!vdp1GlInit(glProc, glScale, error, sizeof(error))) {
+	vdp1GlShutdown();
+	if (gpu) {
+		gfxDestroy(gpu);
+	}
+	gpu = NULL;
+}
+
+// The renderer on the device the frontend's context gave, or why there's none.
+static void gpuStart(GfxDevice* device, const char* error)
+{
+	gpu = device;
+	char why[256] = "";
+	if (!device || !vdp1GlInit(device, glScale, why, sizeof(why))) {
 		struct retro_log_callback log;
 		if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) && log.log) {
-			log.log(RETRO_LOG_ERROR, "arqSAT: OpenGL renderer: %s; the software renderer's picture is shown\n", error);
+			log.log(RETRO_LOG_ERROR, "arqSAT: GPU renderer: %s; the software renderer's picture is shown\n", device ? why : error);
 		}
 		return;
 	}
 	VDP1_GpuSync();
 }
 
-static void hwDestroy(void)
+static void glReset(void)
 {
-	vdp1GlShutdown();
+	char error[256] = "";
+	gpuStop();
+	struct GfxGlOptions const options = { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL };
+	gpuStart(gfxGlCreate(&options, error, sizeof(error)), error);
 }
 
-// A context like the frontend's: GLES 3.0, or a 3.3 core profile (it runs GLSL ES 3.00 shaders).
+static void vulkanReset(void)
+{
+	char error[256] = "the frontend's Vulkan interface is missing or of another version";
+	gpuStop();
+	vulkan = NULL;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void*) &vulkan) || !vulkan ||
+	    vulkan->interface_type != RETRO_HW_RENDER_INTERFACE_VULKAN || vulkan->interface_version != RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION) {
+		vulkan = NULL;
+		gpuStart(NULL, error);
+		return;
+	}
+	struct GfxVkOptions const options = { .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL };
+	gpuStart(gfxVkCreateLibretro(vulkan, &options, error, sizeof(error)), error);
+}
+
+static void contextDestroy(void)
+{
+	gpuStop();
+	vulkan = NULL;
+}
+
+static void cacheFolder(void)
+{
+	const char* system = NULL;
+	cacheDir[0] = 0;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqSAT", system);
+		mkdir(cacheDir, 0755);
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqSAT/cache", system);
+		mkdir(cacheDir, 0755);
+	}
+}
+
+// A context like the frontend's: GLES 3.0, or a 3.3 core profile (both run gfx's GLSL).
 static bool askContext(void)
 {
+	cacheFolder();
 	unsigned preferred = RETRO_HW_CONTEXT_NONE;
 	environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
 	const bool core = preferred == RETRO_HW_CONTEXT_OPENGL_CORE || preferred == RETRO_HW_CONTEXT_OPENGL;
@@ -357,8 +414,8 @@ static bool askContext(void)
 	hw.context_type = core ? RETRO_HW_CONTEXT_OPENGL_CORE : RETRO_HW_CONTEXT_OPENGLES3;
 	hw.version_major = 3;
 	hw.version_minor = core ? 3 : 0;
-	hw.context_reset = hwReset;
-	hw.context_destroy = hwDestroy;
+	hw.context_reset = glReset;
+	hw.context_destroy = contextDestroy;
 	hw.bottom_left_origin = true;
 	if (environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
 		return true;
@@ -372,104 +429,49 @@ static bool askContext(void)
 	return false;
 }
 
-#ifdef ARQ_SAT_VULKAN
-// The frontend's Vulkan device: the renderer's GL done on it (vkgl.c), the picture handed over with
-// set_image.
-static const struct retro_hw_render_interface_vulkan* vulkan;
-static struct Gles* vulkanGles;
-
-static void vulkanLock(void* handle) { vulkan->lock_queue(handle); }
-static void vulkanUnlock(void* handle) { vulkan->unlock_queue(handle); }
-static uint32_t vulkanSyncIndex(void* handle) { return vulkan->get_sync_index(handle); }
-static uint32_t vulkanSyncIndexMask(void* handle) { return vulkan->get_sync_index_mask(handle); }
-static void vulkanWaitSyncIndex(void* handle) { vulkan->wait_sync_index(handle); }
-static void* vulkanProc(const char* name) { return glesProc(vulkanGles, name); }
-
-static void vulkanReset(void)
-{
-	struct retro_log_callback log = { NULL };
-	environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log);
-	if (!environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void*) &vulkan) || !vulkan ||
-	    vulkan->interface_type != RETRO_HW_RENDER_INTERFACE_VULKAN || vulkan->interface_version != RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION) {
-		vulkan = NULL;
-		return;
-	}
-	struct VkglFrontend fe = { vulkan->instance, vulkan->gpu, vulkan->device, vulkan->queue, vulkan->queue_index,
-	                           vulkan->get_instance_proc_addr, vulkan->get_device_proc_addr, vulkan->handle,
-	                           vulkan->lock_queue ? vulkanLock : NULL, vulkan->unlock_queue ? vulkanUnlock : NULL,
-	                           vulkanSyncIndex, vulkanSyncIndexMask, vulkanWaitSyncIndex, VK_FORMAT_UNDEFINED, NULL };
-#ifdef ARQULATORS_APP_VULKAN
-	fe.preferredPictureFormat = VK_FORMAT_B8G8R8A8_UNORM;
-	environ_cb(ARQULATORS_ENVIRONMENT_VULKAN_SHARING, &fe.sharing);
-#endif
-	char error[256] = "";
-	if (!vkglCreate(&fe, error, sizeof(error))) {
-		if (log.log) {
-			log.log(RETRO_LOG_ERROR, "arqSAT: Vulkan renderer: %s\n", error);
-		}
-		return;
-	}
-	glesUseVulkan(true);
-	vulkanGles = glesCreateContext(error, sizeof(error));
-	if (!vulkanGles || !vdp1GlInit(vulkanProc, glScale, error, sizeof(error))) {
-		if (log.log) {
-			log.log(RETRO_LOG_ERROR, "arqSAT: Vulkan renderer: %s; the software renderer's picture is shown\n", error);
-		}
-		return;
-	}
-	VDP1_GpuSync();
-}
-
-static void vulkanDestroy(void)
-{
-	vdp1GlShutdown();
-	glesDestroy(vulkanGles);
-	vulkanGles = NULL;
-	vkglDestroy();
-	glesUseVulkan(false);
-	vulkan = NULL;
-}
-
-static const VkApplicationInfo* vulkanApplication(void)
-{
-	static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "arqSAT", 1, "arqSAT", 1, VK_API_VERSION_1_1 };
-	return &app;
-}
-
-// The frontend's device made here when the frontend lets the core make it, with what vkgl draws
-// better with that the GPU has.
-static bool vulkanDevice(struct retro_vulkan_context* context, VkInstance instance, VkPhysicalDevice gpu, VkSurfaceKHR surface,
-                         PFN_vkGetInstanceProcAddr get, retro_vulkan_create_device_wrapper_t create, void* opaque)
-{
-	struct VkglDevice d;
-	if (!vkglMakeDevice(instance, gpu, surface, get, create, opaque, &d)) {
-		return false;
-	}
-	*context = (struct retro_vulkan_context) { d.gpu, d.device, d.queue, d.queueFamily, d.presentQueue, d.presentFamily };
-	return true;
-}
-
+// The frontend's Vulkan device. Where the frontend lets the core have a say in making it, gfx asks for what it
+// draws better with.
 static bool askVulkan(void)
 {
+	cacheFolder();
 	hw = (struct retro_hw_render_callback) { 0 };
 	hw.context_type = RETRO_HW_CONTEXT_VULKAN;
 	hw.version_major = VK_API_VERSION_1_0;
 	hw.context_reset = vulkanReset;
-	hw.context_destroy = vulkanDestroy;
+	hw.context_destroy = contextDestroy;
 	if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
 		hw.context_type = RETRO_HW_CONTEXT_NONE;
 		return false;
 	}
 	struct retro_hw_render_context_negotiation_interface support = { RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN, 0 };
 	if (environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT, &support) && support.interface_version >= 2) {
-		static const struct retro_hw_render_context_negotiation_interface_vulkan negotiation = {
-			RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN, 2, vulkanApplication, NULL, NULL, NULL, vulkanDevice,
-		};
-		environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, (void*) &negotiation);
+		static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "arqSAT", 1, "arqSAT", 1, VK_API_VERSION_1_1 };
+		environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, (void*) gfxVkNegotiation(&app));
 	}
 	return true;
 }
-#endif
+
+// The frontend's picture for this frame, w x h: with GL its frame buffer, drawn bottom row first as GL shows it;
+// with Vulkan the image set_image hands over (pictureGiven).
+static GfxTexture* pictureTarget(int w, int h)
+{
+	if (!gpu) {
+		return NULL;
+	}
+	if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
+		return gfxVkPicture(gpu, w, h, GFX_FORMAT_RGBA8);
+	}
+	return gfxGlScreen(gpu, (unsigned) hw.get_current_framebuffer(), w, h);
+}
+
+static void pictureGiven(GfxTexture* picture)
+{
+	if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
+		gfxVkShow(gpu, picture);
+	} else {
+		gfxGlPresent(gpu);
+	}
+}
 
 bool retro_load_game(const struct retro_game_info* info)
 {
@@ -573,10 +575,7 @@ bool retro_load_game(const struct retro_game_info* info)
 		const char* r = option("arq_sat_resolution");
 		glScale = r ? atoi(r) : 2;
 		glScale = glScale < 1 ? 1 : glScale > 4 ? 4 : glScale;
-		bool got = false;
-#ifdef ARQ_SAT_VULKAN
-		got = optionOn("arq_sat_renderer", "Vulkan") && askVulkan();
-#endif
+		const bool got = optionOn("arq_sat_renderer", "Vulkan") && askVulkan();
 		if (!got && !(optionOn("arq_sat_renderer", "OpenGL") && askContext())) {
 			glScale = 1;
 		}
@@ -689,6 +688,10 @@ void retro_run(void)
 	// (The larger picture only while the GPU's VDP1 is up; the buffers are sized for it either way.)
 	const int scale = vdp1GlOn() ? vdp1GlScale() : 1;
 	struct SatFrame f = { pixels, 704 * scale, lineWidths, 0, 0, 0, 0, sound, 4096, 0, false, false, scale };
+	// (The frontend has drawn in its GL context since the last frame, and the VDP1 draws during it.)
+	if (gpu && hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+		gfxGlForget(gpu);
+	}
 	satEmulateFrame(&f);
 	// Which of its lines the GPU mixes (all of them, most often: then nothing is copied or uploaded).
 	const struct Vdp2Compose* const comp = hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlOn() ? VDP2REND_Compose() : NULL;
@@ -708,37 +711,19 @@ void retro_run(void)
 		lastW = w;
 		lastH = h;
 	}
-	if (hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlOn()) {
-		// Into the frontend's frame buffer, or with Vulkan into the image handed to it.
-		bool flipped = true;
-		unsigned fb;
-#ifdef ARQ_SAT_VULKAN
-		if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
-			fb = vkglFrontendFramebuffer(w, h);
-			flipped = false;
-		} else
-#endif
-		{
-			fb = (unsigned) hw.get_current_framebuffer();
-		}
+	// Into the frontend's picture: the lines mixed on the CPU first, then the GPU's lines over them.
+	GfxTexture* const target = hw.context_type != RETRO_HW_CONTEXT_NONE ? pictureTarget(w, h) : NULL;
+	if (target && vdp1GlOn()) {
 		if (onCpu) {
-			vdp1GlShow(out, w, h, fb, flipped);
+			vdp1GlShow(out, w, h, target);
 		}
 		if (onGpu) {
-			vdp2GlCompose(comp, w, h, fb, flipped, onCpu);
+			vdp2GlCompose(comp, w, h, target, onCpu);
 		}
-#ifdef ARQ_SAT_VULKAN
-		if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
-			// (The frontend keeps the pointer and reads it when the frame is shown.)
-			static struct retro_vulkan_image image;
-			VkImage handle;
-			if (vulkan && vkglPicture(&handle, &image.image_view, &image.image_layout, &image.create_info)) {
-				vulkan->set_image(vulkan->handle, &image, 0, NULL, vulkan->queue_index);
-			}
-		}
-#endif
+		pictureGiven(target);
 		video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
-	} else if (hw.context_type != RETRO_HW_CONTEXT_NONE && vdp1GlShow(out, w, h, (unsigned) hw.get_current_framebuffer(), true)) {
+	} else if (target && vdp1GlShow(out, w, h, target)) {
+		pictureGiven(target);
 		video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
 	} else {
 		video_cb(out, w, h, w * sizeof(uint32_t));

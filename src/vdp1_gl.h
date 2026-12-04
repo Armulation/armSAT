@@ -8,11 +8,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// The VDP1's frame buffers drawn a second time on the GPU, at a multiple of their size: the commands
-// the software VDP1 runs (vdp1.c, which keeps the timing and the frame buffers the game reads) are
-// drawn here too, and the displayed frame buffer is read back for the VDP2 to mix. A pixel is the
-// frame buffer's 16-bit word (its low byte in red, its high byte in green), so palette codes,
-// priorities and the MSB survive as they are.
+#include "gfx.h"
+
+// The VDP1's frame buffers drawn a second time on the GPU, at a multiple of their size, with Arqulators'
+// gfx (Vulkan or GL): the commands the software VDP1 runs (vdp1.c, which keeps the timing and the frame
+// buffers the game reads) are drawn here too, and the displayed frame buffer is read back for the VDP2 to
+// mix. A pixel is the frame buffer's 16-bit word, so palette codes, priorities and the MSB survive as they
+// are.
 //
 // Not drawn here (the software's frame buffer is shown instead while they're on): the 8-bit, rotated
 // and double-interlace frame buffer modes.
@@ -30,10 +32,25 @@ struct Vdp1GlQuad {
 	int w, h;
 	bool flipH, flipV;
 	int32_t sysClipX, sysClipY, userClip[4];
+	bool eos;  // FBCR's even/odd select, for high-speed shrink
 };
 
-// With a GLES 3 context current on this thread (and on it for every call below). scale 1 to 8.
-bool vdp1GlInit(void* (*proc)(const char* name), int scale, char* error, size_t errorSize);
+// One of a command's lines as vdp1.c's SetupDrawLine() begins it, after its pre-clip: the ends (13 bits
+// each), their gouraud words, a sprite's texel columns at the ends and its texture row, and the most
+// pixels it can draw from its first one inside the clip until it stops. A line whose pixels vdp1.c made
+// itself has them at made in vdp1GlDrawLines' made (pairs of words as vdp1lines.comp writes them,
+// pixels of them), else made is -1.
+struct Vdp1GlLine {
+	uint16_t x0, y0, x1, y1;
+	uint16_t g0, g1;
+	uint16_t t0, t1;
+	uint16_t row;
+	uint32_t pixels;
+	int32_t made;
+};
+
+// On the device the host made (and with every call below on the thread it draws on). scale 1 to 8.
+bool vdp1GlInit(GfxDevice* device, int scale, char* error, size_t errorSize);
 void vdp1GlShutdown(void);
 bool vdp1GlOn(void);
 int vdp1GlScale(void);
@@ -43,6 +60,12 @@ void vdp1GlUpload(int which, const uint16_t* fb);
 bool vdp1GlTextureKept(uint64_t key);
 // Into frame buffer `which`.
 void vdp1GlDraw(int which, const struct Vdp1GlQuad* q);
+// At 1x the GPU can draw a command's own lines, pixel for pixel as the VDP1 does, where it has compute
+// (vdp1lines.comp): then the commands come here instead, q for the command (its corners unused) and its
+// lines in the order the VDP1 draws them. vdp1GlSetExact(false) keeps the smooth path at 1x too.
+bool vdp1GlExact(void);
+void vdp1GlSetExact(bool on);
+void vdp1GlDrawLines(int which, const struct Vdp1GlQuad* q, const struct Vdp1GlLine* lines, int count, const uint32_t* made);
 void vdp1GlErase(int which, int x0, int y0, int x1, int y1, uint16_t word);
 void vdp1GlPoke(int which, int x, int y, uint16_t word);
 // Frame buffer `which` is the displayed one from now on.
@@ -50,21 +73,20 @@ void vdp1GlDisplay(int which);
 // The displayed frame buffer's line into rows: scale rows 512 * scale words apart, the first
 // width * scale words of each filled. False when it isn't on.
 bool vdp1GlLine(int line, int width, uint16_t* rows);
-// The finished picture (w x h 0xRRGGBB words, its top row first) drawn into a frame buffer, for a
-// frontend that shows what the core draws in its context; bottomLeft when that frame buffer's first
-// row is the bottom one. Works once vdp1GlInit() has found the GL functions, whether or not the rest
-// of it succeeded.
-bool vdp1GlShow(const uint32_t* pixels, int w, int h, unsigned frameBuffer, bool bottomLeft);
+// The finished picture (w x h 0xRRGGBB words, its top row first) drawn into target, the frontend's
+// picture (gfxGlScreen's or gfxVkPicture's), for a frontend that shows what the core draws. Works once
+// vdp1GlInit() has the device, whether or not the rest of it succeeded.
+bool vdp1GlShow(const uint32_t* pixels, int w, int h, GfxTexture* target);
 
 struct Vdp2Compose;
 // The frame's lines left for the GPU (vdp2_render.h) mixed with the displayed frame buffer's sprites
-// into a frame buffer, at the picture's size: w x h pixels, its lines scale rows each. over: the lines
-// mixed on the CPU were drawn there first (vdp1GlShow) and are kept.
-bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, unsigned frameBuffer, bool bottomLeft, bool over);
+// into target, at the picture's size: w x h pixels, its lines scale rows each. over: the lines mixed on
+// the CPU were drawn there first (vdp1GlShow) and are kept.
+bool vdp2GlCompose(const struct Vdp2Compose* c, int w, int h, GfxTexture* target, bool over);
 
-// For tests: a frame buffer of its own, w x h, to mix into (kept until the size changes), and its
-// pixels read back as 0xRRGGBB words, the top row first (when it was drawn into with bottomLeft false).
-unsigned vdp1GlTarget(int w, int h);
+// For tests: a target of its own, w x h, to mix into (kept until the size changes), and its pixels read
+// back as 0xRRGGBB words, the top row first.
+GfxTexture* vdp1GlTarget(int w, int h);
 void vdp1GlReadTarget(int w, int h, uint32_t* pixels, int pitch);
 
 #endif
