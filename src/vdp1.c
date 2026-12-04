@@ -1911,6 +1911,9 @@ void VDP1_Reset(bool powering_up)
 		SysClipY = 0;
 		LocalX = 0;
 		LocalY = 0;
+		// LOPR and COPR keep their values through a reset (sstests).
+		LOPR = 0;
+		CurCommandAddr = 0;
 	}
 
 	FBDrawWhich = 0;
@@ -1918,8 +1921,6 @@ void VDP1_Reset(bool powering_up)
 	FBManualPending = false;
 	FBVBErasePending = false;
 	FBVBEraseActive = false;
-	LOPR = 0;
-	CurCommandAddr = 0;
 	RetCommandAddr = -1;
 	DrawingActive = false;
 	CycleCounter = 0;
