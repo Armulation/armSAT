@@ -708,6 +708,7 @@ switch(SH2_OPSEL)
 	WB_EX_CHECK(n)
 	WB_EX_CHECK(m)
 
+	const uint32 rm = R[m];
 	new_Q = R[n] >> 31;
 	R[n] <<= 1;
 	R[n] |= GetT();
@@ -717,12 +718,12 @@ switch(SH2_OPSEL)
 
 	if(!(GetQ() ^ GetM()))
 	{
-	 R[n] -= R[m];
+	 R[n] -= rm;
 	 new_Q ^= (R[n] > tmp);
 	}
 	else
 	{
-	 R[n] += R[m];
+	 R[n] += rm;
 	 new_Q ^= (R[n] < tmp);
 	}
 
