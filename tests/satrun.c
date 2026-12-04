@@ -9,6 +9,7 @@
  * picture every n frames; SATRUN_PARK=0 doesn't skip through the SH-2s' wait loops;
  * SATRUN_FROM=frame times (and profiles) only the frames after it; SATRUN_MODE=fast|balanced|exact picks the mode (sat.h, Exact by default); SATRUN_WAV=path saves the sound; SATDBG=mask turns on Mednafen's debug messages (sat.h SS_DBG_*). */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/time.h>
@@ -131,6 +132,30 @@ static void profStart(void)
 	ev.sigev_notify = SIGEV_THREAD_ID;
 	ev.sigev_signo = SIGPROF;
 	ev._sigev_un._tid = gettid();
+	// SATRUN_PROFTASK=n: the nth thread (by thread id) instead.
+	if (getenv("SATRUN_PROFTASK")) {
+		int want = atoi(getenv("SATRUN_PROFTASK")), tids[64], n = 0;
+		DIR* d = opendir("/proc/self/task");
+		for (struct dirent* de; d && (de = readdir(d)) && n < 64;) {
+			if (de->d_name[0] != '.') {
+				tids[n++] = atoi(de->d_name);
+			}
+		}
+		if (d) {
+			closedir(d);
+		}
+		for (int i = 0; i < n; i++) {
+			for (int j = i + 1; j < n; j++) {
+				if (tids[j] < tids[i]) {
+					int t = tids[i]; tids[i] = tids[j]; tids[j] = t;
+				}
+			}
+		}
+		if (want < n) {
+			ev._sigev_un._tid = tids[want];
+			fprintf(stderr, "profiling thread %d of %d\n", want, n);
+		}
+	}
 	if (timer_create(CLOCK_THREAD_CPUTIME_ID, &ev, &profTimer) == 0) {
 		const struct itimerspec it = { { 0, 100000 }, { 0, 100000 } };
 		timer_settime(profTimer, 0, &it, NULL);
