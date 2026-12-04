@@ -1793,6 +1793,10 @@ static INLINE uint32_t MemRead(struct Sh2* c, uint32_t A, unsigned size, int isI
 		// Direct cache address/tag access; bits 0, 1, 3, 29, 30, 31 are some sort of open bus
 		// (unemulated).
 		retval = Cache_ReadAddressArray(c, A);
+		if (size != 4) {
+			// A byte or word read sees the low halfword on both halves of the bus (hardware-tested).
+			retval = ((retval & 0xFFFF) * 0x10001u) >> ((4 - size - (A & 3)) * 8);
+		}
 		break;
 	case 4:
 	case 6:
