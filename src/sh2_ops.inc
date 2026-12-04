@@ -842,6 +842,8 @@ switch(SH2_OPSEL)
 	 MemRead32(R[instr_nyb1], opexec_MAC_L_m0);
 	 R[instr_nyb1] += 4;
 	}
+	MA_until = MAX(MA_until, MM_until);
+	MM_until = MA_until + 4;
 	uint64 a, b, sum;
 
 	a = GetMAC64();
@@ -876,6 +878,8 @@ switch(SH2_OPSEL)
 	 MemRead16(R[instr_nyb1], opexec_MAC_W_m0);
 	 R[instr_nyb1] += 2;
 	}
+	MA_until = MAX(MA_until, MM_until);
+	MM_until = MA_until + 2;
 
 	if(GetS())
 	{
@@ -1622,6 +1626,8 @@ switch(SH2_OPSEL)
 	 CONST_VAR(unsigned, m) = instr_nyb2;
 	 const unsigned sri = (instr >> 4) & 0x3;
 
+	 if(sri < 2)
+	  MA_until = MAX(MAX(MA_until, MM_until), timestamp + 1);
 	 SysRegs[sri] = R[m];
 	}
 	PART_OP_INTDIS
@@ -1639,6 +1645,8 @@ switch(SH2_OPSEL)
 	 R[instr_nyb2] += 4;
 
 	 MemRead32(ea, SysRegs[(instr >> 4) & 0x3]);
+	 if(((instr >> 4) & 0x3) < 2)
+	  MA_until = MAX(MA_until, MM_until);
 	}
 	PART_OP_INTDIS
 	//printf(" LDS.L: (0x%08x)->0x%08x\n", ea, SysRegs[sri]);
@@ -1798,6 +1806,9 @@ switch(SH2_OPSEL)
 	 CONST_VAR(unsigned, n) = instr_nyb2;
 	 const unsigned sri = (instr >> 4) & 0x3;
 
+	 // MACH and MACL wait for the multiplier (programming manual 7.7).
+	 if(sri < 2)
+	  MA_until = MAX(MAX(MA_until, MM_until), timestamp + 1);
 	 R[n] = SysRegs[sri];
 	}
 	PART_OP_INTDIS
@@ -1818,6 +1829,8 @@ switch(SH2_OPSEL)
 
 	 //printf(" STS.L: 0x%08x->(0x%08x)\n", SysRegs[sri], ea);
 
+	 if(sri < 2)
+	  MA_until = MAX(MA_until, MM_until);
 	 MemWrite32(ea, SysRegs[sri]);
 	}
 	PART_OP_INTDIS

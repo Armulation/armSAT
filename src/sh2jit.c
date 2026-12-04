@@ -1587,6 +1587,26 @@ static void emitMulTiming(struct Ctx* x, unsigned extra)
 	updateMAK(e);
 }
 
+// MA_until = max(MA_until, MM_until[, timestamp + 1]): an access to MACH or MACL waits for the
+// multiplier (memory kept current).
+static void emitMacWait(struct Ctx* x, bool own)
+{
+	struct A64* e = &x->e;
+	if (Lean) {
+		return;
+	}
+	ld(x, 9, OFF(MM_until));
+	a64_cmp_w(e, RMA, 9);
+	a64_csel_w(e, RMA, RMA, 9, A64_GT);
+	if (own) {
+		a64_add_w_imm(e, 10, RTS, 1);
+		a64_cmp_w(e, RMA, 10);
+		a64_csel_w(e, RMA, RMA, 10, A64_GT);
+	}
+	st(x, RMA, OFF(MA_until));
+	updateMAK(e);
+}
+
 // Fastest: a read or write of the high work RAM in line (ea in w1; a read's value into w0 unextended
 // past its size's load, a write's from w2), anything else through the helper. A write still counts
 // against a wait loop.
@@ -2604,10 +2624,16 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 			static const uint32_t ctrlOff[3] = { OFF(SR), OFF(GBR), OFF(VBR) };
 			switch (op) {
 			case OP_STS:
+				if (r < 2) {
+					emitMacWait(&x, true);
+				}
 				ld(&x, 10, sysOff[r]);
 				st(&x, 10, OFF_R(n));
 				break;
 			case OP_LDS:
+				if (r < 2) {
+					emitMacWait(&x, true);
+				}
 				ld(&x, 10, OFF_R(n));
 				st(&x, 10, sysOff[r]);
 				break;
@@ -2628,6 +2654,9 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				ld(&x, 1, OFF_R(n));
 				a64_sub_w_imm(e, 1, 1, 4);
 				st(&x, 1, OFF_R(n));
+				if (r < 2) {
+					emitMacWait(&x, false);
+				}
 				ld(&x, 2, sysOff[r]);
 				emitWrite(&x, 4);
 				break;
@@ -2637,6 +2666,9 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				st(&x, 10, OFF_R(n));
 				callHelper(&x, (const void*) sh2JitRead32);
 				st(&x, 0, sysOff[r]);
+				if (r < 2) {
+					emitMacWait(&x, false);
+				}
 				break;
 			}
 			emitDoIDIF(&x, A + 4, w2, true);

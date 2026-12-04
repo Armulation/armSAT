@@ -3312,6 +3312,8 @@ void sh2JitMacW(struct Sh2* c, uint32_t nm)
 	c->R[n] += 2;
 	m0 = MemRead(c, c->R[m], 2, 0);
 	c->R[m] += 2;
+	c->MA_until = MAX(c->MA_until, c->MM_until);
+	c->MM_until = c->MA_until + 2;
 	if (c->SR & 0x002) {
 		const int32_t b = (int32_t) m0 * m1;
 		uint64_t sum = (int64_t) (int32_t) c->MACL + b;
@@ -3337,6 +3339,8 @@ void sh2JitMacL(struct Sh2* c, uint32_t nm)
 	c->R[n] += 4;
 	m0 = MemRead(c, c->R[m], 4, 0);
 	c->R[m] += 4;
+	c->MA_until = MAX(c->MA_until, c->MM_until);
+	c->MM_until = c->MA_until + 4;
 	uint64_t a, b, sum;
 	a = c->MACL | ((uint64_t) c->MACH << 32);
 	b = (int64_t) m0 * m1;
