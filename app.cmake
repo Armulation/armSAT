@@ -3,7 +3,7 @@
 set(APP_ID arq_sat)
 set(APP_NAME arqSAT)
 set(APP_WORDMARK ARQSAT)
-set(APP_ACCENT Gray)
+set(APP_ACCENT Brown)
 set(APP_JAVA_PACKAGE org.arq_sat.app)
 set(APP_JAVA_CLASS Arq_sat)
 # Its version, and how it's built: the CMake option that turns it on, and its target.

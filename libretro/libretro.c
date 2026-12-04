@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include "archive.h"
 #include "disc.h"
 #include "game.h"
 #include "libretro.h"
@@ -30,6 +31,10 @@ static retro_log_printf_t log_cb;
 static bool loaded;
 static bool pal;
 static char gamePath[4096];
+// The disc's image: the game's path, or the image in its archive (Arqulators' archive.h), as the
+// Archives option says
+static char imagePath[8300];
+static struct Archive* archive;
 static char cartPath[4096];  // the cartridge's backup memory file
 static struct Disc* disc;
 static int discs, discIndex;
@@ -61,7 +66,7 @@ void retro_get_system_info(struct retro_system_info* info)
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqSAT";
 	info->library_version = "0.1";
-	info->valid_extensions = "cue|chd|m3u|zip|ccd|iso";
+	info->valid_extensions = "cue|chd|m3u|zip|7z|ccd|iso|mds|ecm";
 	info->need_fullpath = true;
 	info->block_extract = true;
 }
@@ -91,7 +96,7 @@ static bool setEject(bool eject)
 		CDB_SetDisc(true, NULL);
 	} else {
 		discClose(disc);
-		disc = discOpenIndex(gamePath, discIndex);
+		disc = discOpenIndex(imagePath, discIndex);
 		CDB_SetDisc(false, disc);
 	}
 	return true;
@@ -144,6 +149,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Exact follows the hardware's timing. Balanced and Fast loosen it for speed. Fastest is inaccurate: it drops "
 		"timing the others keep. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Exact", NULL }, { "Balanced", NULL }, { "Fast", NULL }, { "Fastest", NULL }), "Exact" },
+	{ "arq_sat_archives", "Archives", NULL,
+		"How a disc in a .zip or .7z is read. In Place reads it from the archive as it is (a .7z, or a CHD "
+		"inside, goes to RAM). RAM refuses a disc it has no room for; Compressed RAM needs about a quarter "
+		"less. Applies when a game next starts.",
+		NULL, "system", { { "In Place", NULL }, { "RAM", NULL }, { "RAM, compressed", "Compressed RAM" }, { "Storage", NULL }, { NULL, NULL } }, "In Place" },
 	{ "arq_sat_region", "System Region", NULL, "Auto takes the disc's. Applies when a game next starts.",
 		NULL, "system", CHOICES({ "Auto", NULL }, { "Japan", NULL }, { "North America", NULL }, { "Europe", NULL }), "Auto" },
 	{ "arq_sat_cart", "Cartridge", NULL, "Auto gives a game the cartridge it's known to need, else backup memory. Applies when a game next starts.",
@@ -483,11 +493,35 @@ bool retro_load_game(const struct retro_game_info* info)
 		return false;
 	}
 	snprintf(gamePath, sizeof(gamePath), "%s", info->path);
-	discs = hasExtension(info->path, ".m3u") ? discCount(info->path) : 1;
+	snprintf(imagePath, sizeof(imagePath), "%s", info->path);
+	if (archiveIs(info->path)) {
+		const char* where = option("arq_sat_archives");
+		enum ArchiveMode mode = !where || !strcmp(where, "In Place") ? ARCHIVE_IN_PLACE : !strcmp(where, "RAM, compressed") ? ARCHIVE_RAM_COMPRESSED :
+		                        !strcmp(where, "Storage") ? ARCHIVE_STORAGE : ARCHIVE_RAM;
+		const char* folder = NULL;
+		if (mode == ARCHIVE_STORAGE && (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder)) {
+			folder = NULL;
+		}
+		char text[512];
+		archive = archiveOpen(info->path, mode, folder, text, sizeof(text));
+		if (archive) {
+			snprintf(imagePath, sizeof(imagePath), "%s", archiveImage(archive));
+			archiveDescribe(archive, text, sizeof(text));
+		}
+		struct retro_message message = { text, 600 };
+		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+		log_cb(archive ? RETRO_LOG_INFO : RETRO_LOG_ERROR, "arqSAT: %s\n", text);
+		if (!archive) {
+			return false;
+		}
+	}
+	discs = hasExtension(imagePath, ".m3u") ? discCount(imagePath) : 1;
 	discIndex = 0;
-	disc = discOpenIndex(info->path, 0);
+	disc = discOpenIndex(imagePath, 0);
 	if (!disc) {
 		log_cb(RETRO_LOG_ERROR, "arqSAT: can't read %s\n", info->path);
+		archiveClose(archive);
+		archive = NULL;
 		return false;
 	}
 	satIdentify(disc, &game);
@@ -615,6 +649,8 @@ void retro_unload_game(void)
 	VDP1_Close();
 	discClose(disc);
 	disc = NULL;
+	archiveClose(archive);
+	archive = NULL;
 	loaded = false;
 }
 

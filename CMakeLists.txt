@@ -18,16 +18,16 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-stack-protector)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-if(EXISTS ${CMAKE_SOURCE_DIR}/deps/libchdr/CMakeLists.txt)
-	add_subdirectory(deps/libchdr EXCLUDE_FROM_ALL)
-	set(ARQ_SAT_CHD chdr-static)
+# Arqulators, from the arqulators submodule (git submodule update --init): the discs and archives
+# (disc.h, archive.h) with libchdr, libretro's pieces, gfx and the app
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/CMakeLists.txt)
+	message(FATAL_ERROR "arqSAT builds with the arqulators submodule: git submodule update --init")
 endif()
+add_subdirectory(arqulators)
 
 add_library(arq_sat STATIC
 	src/cart.c
 	src/cdb.c
-	src/disc.c
-	src/zsrc.c
 	src/game.c
 	src/m68k.c
 	src/sat.c
@@ -46,8 +46,8 @@ add_library(arq_sat STATIC
 )
 target_include_directories(arq_sat PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(arq_sat PUBLIC ${ARQ_SAT_CHD} miniz m Threads::Threads ${CMAKE_DL_LIBS})
-target_include_directories(arq_sat PRIVATE deps/libchdr/deps/miniz-3.1.1 deps/libco)
+target_link_libraries(arq_sat PUBLIC arqulators-disc arqulators-emit m Threads::Threads ${CMAKE_DL_LIBS})
+target_include_directories(arq_sat PRIVATE deps/libco)
 target_compile_options(arq_sat PRIVATE -O2)
 set_target_properties(arq_sat PROPERTIES C_VISIBILITY_PRESET hidden)
 # The SMPC, VDP1 and CD block coroutines fall through case labels on purpose (as in Mednafen).
@@ -55,12 +55,8 @@ set_source_files_properties(src/cdb.c PROPERTIES COMPILE_OPTIONS "-Wno-implicit-
 set_source_files_properties(src/smpc.c src/vdp1.c PROPERTIES COMPILE_OPTIONS -Wno-implicit-fallthrough)
 set_source_files_properties(deps/libco/libco.c PROPERTIES COMPILE_OPTIONS -Wno-parentheses)
 
-# The GPU renderer (src/vdp1_gl.c) draws with Arqulators' gfx, on Vulkan or GL. gfx comes from the arqulators
-# submodule (git submodule update --init), and its shaders are compiled to SPIR-V, and to GLSL for GL, as it
-# builds. gfx needs C++ for AMD's Vulkan Memory Allocator.
-if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/cmake/gfx.cmake)
-	message(FATAL_ERROR "The GPU renderer takes gfx from the arqulators submodule: git submodule update --init")
-endif()
+# The GPU renderer (src/vdp1_gl.c) draws with Arqulators' gfx, on Vulkan or GL, and its shaders are compiled
+# to SPIR-V, and to GLSL for GL, as it builds. gfx needs C++ for AMD's Vulkan Memory Allocator.
 enable_language(CXX)
 include(arqulators/cmake/gfx.cmake)
 arqulators_gfx()
@@ -78,16 +74,13 @@ add_executable(satrun tests/satrun.c)
 set_target_properties(satrun PROPERTIES LINKER_LANGUAGE ${ARQ_SAT_LINKER_LANGUAGE})
 target_link_libraries(satrun arq_sat)
 
-add_library(arq_sat_libretro SHARED libretro/libretro.c libretro/options.c)
-target_include_directories(arq_sat_libretro PRIVATE libretro)
-target_link_libraries(arq_sat_libretro arq_sat)
+add_library(arq_sat_libretro SHARED libretro/libretro.c)
+target_link_libraries(arq_sat_libretro arq_sat arqulators-libretro)
 set_target_properties(arq_sat_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE ${ARQ_SAT_LINKER_LANGUAGE})
 
-# arq_sat, the standalone app: Arqulators' (arqulators/app, the only part that needs the submodule)
-# with the core linked in, named by app.cmake
+# arq_sat, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake
 option(ARQ_SAT_APP "Build arq_sat, the standalone SDL2 app" OFF)
 if(ARQ_SAT_APP)
-	add_subdirectory(arqulators)
 	set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
 	arqulators_app(arq_sat-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
