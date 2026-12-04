@@ -906,6 +906,10 @@ struct Ctx {
 	// Fastest: a helper has been called since the limit was last looked at (what it did may have
 	// moved the limit, or need the run loop at once), so the next instruction's boundary looks.
 	bool helped;
+	// Fastest: EPending (x28) is known to be 0 here, and with it the snapshot (x29): no helper since a
+	// snapshot taken whole was looked at.
+	bool repZero;
+	bool snapWhole;
 	// More of the work RAM's words its code depends on (the places it goes on to without fetching).
 	uint32_t marks[2 * BLOCK_MAX + 8];
 	unsigned nmarks;
@@ -1072,6 +1076,7 @@ static void icSaw(struct Ctx* x, uint32_t L)
 static void callHelper(struct Ctx* x, const void* fn)
 {
 	x->helped = true;
+	x->repZero = false;
 	x->icSeen.n = 0;
 	for (unsigned h = 0; h < NHELPERS; h++) {
 		if (Helpers[h] == fn) {
@@ -1196,7 +1201,10 @@ static void fetchConstIc(struct Ctx* x, uint32_t addr, bool forceFill)
 static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want, bool intPrevent)
 {
 	struct A64* e = &x->e;
-	if (intPrevent) {
+	x->snapWhole = !intPrevent;
+	if (Lean && x->repZero) {
+		// (Nothing pending: x29 stays 0.)
+	} else if (intPrevent) {
 		// DoID(true): the interrupt bit cleared, and nothing pending unless another exception is.
 		imm(x, 9, ~(1u << (PEX_INT + EPENDING_PEXBITS_SHIFT)));
 		a64_and_w(e, RSNAP, REP, 9);
@@ -1229,6 +1237,7 @@ static void emitDoIDIF(struct Ctx* x, uint32_t addr, uint16_t want, bool intPrev
 	struct Thunk* t = newThunk(x, TH_FMISS);
 	t->site = a64_bcond(e, A64_NE);
 	t->back = e->p;
+	x->repZero = false;
 }
 
 // The run loop's work after this CPU's step (s: where the state is), then the checks of the next
@@ -1263,12 +1272,14 @@ static struct Thunk* emitLoopWork(struct Ctx* x, const struct State* s, bool inn
 	x->helped = false;
 	if (Lean && inner && !helped) {
 		// Inside a block only the pipeline's snapshot is looked at.
-		if (s->lazy && !s->inSlot) {
+		if (s->lazy && !s->inSlot && !x->repZero) {
 			ex = lazyExit(x, s, &mat);
 			exitSite(ex, a64_cbnz_w(e, RSNAP));
+			x->repZero = x->snapWhole;
 		}
 		return ex;
 	}
+	x->repZero = false;
 	if (s->lazy) {
 		ex = lazyExit(x, s, &mat);
 	}
@@ -2641,6 +2652,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				uint32_t* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
 				const uint16_t wbDone = x.wbDone;
 				const bool helped = x.helped;
+				const bool repZero = x.repZero;
 				const struct IcSeen icSeen = x.icSeen;
 				const uintptr_t host = SH7095_FastMap[constTarget >> SH7095_EXT_MAP_GRAN_BITS] + constTarget;
 				if (bfLazy) {
@@ -2706,6 +2718,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				a64_patch(notTaken, e->p);
 				x.wbDone = wbDone;
 				x.helped = helped;
+				x.repZero = repZero;
 				x.icSeen = icSeen;
 			} else if (isPcRelOp(op)) {
 				emitPcRel(&x, op, w, A + 4);
