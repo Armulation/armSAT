@@ -1540,7 +1540,10 @@ static INLINE void Cache_AssocPurge(struct Sh2* c, const uint32_t A)
 {
 	const uint32_t ATM = A & (0x7FFFFu << 10);
 	struct Sh2CacheEntry* cent = &c->Cache[(A >> 4) & 0x3F];
-	icClear(c);
+	icDrop(c, (A >> 4) & 0x3F);
+	for (unsigned k = 0; k < 4; k++) {
+		c->ic_way[(A >> 4) & 0x3F][k] = 1;
+	}
 	// The two-way-mode bit in CCR is ignored here.
 	cent->Tag[0] |= (ATM == cent->Tag[0]);
 	cent->Tag[1] |= (ATM == cent->Tag[1]);
