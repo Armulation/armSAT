@@ -268,6 +268,22 @@ static void savePicture(const struct SatFrame* f, const char* path)
 	fclose(out);
 }
 
+// SATRUN_PAD's buttons for a frame.
+static uint16_t padAt(int i)
+{
+	uint16_t pad = 0;
+	for (const char* p = getenv("SATRUN_PAD"); p && *p;) {
+		int from = 0, to = 0;
+		unsigned mask = 0;
+		if (sscanf(p, "%d-%d:%x", &from, &to, &mask) == 3 && i >= from && i <= to) {
+			pad |= mask;
+		}
+		p = strchr(p, ',');
+		p = p ? p + 1 : NULL;
+	}
+	return pad;
+}
+
 static uint64_t hashPicture(const struct SatFrame* f)
 {
 	uint64_t h = 1469598103934665603ULL;
@@ -501,17 +517,7 @@ int main(int argc, char** argv)
 			printf("state saved after frame %d: %zu bytes\n", stateAt, state.len);
 		}
 		satTraceBus = (i == traceAt);
-		uint16_t pad = 0;
-		for (const char* p = getenv("SATRUN_PAD"); p && *p;) {
-			int from = 0, to = 0;
-			unsigned mask = 0;
-			if (sscanf(p, "%d-%d:%x", &from, &to, &mask) == 3 && i >= from && i <= to) {
-				pad |= mask;
-			}
-			p = strchr(p, ',');
-			p = p ? p + 1 : NULL;
-		}
-		SMPC_SetPad(0, pad);
+		SMPC_SetPad(0, padAt(i));
 		satEmulateFrame(&f);
 		{
 			const struct Vdp2Compose* const comp = vdp1GlOn() ? VDP2REND_Compose() : NULL;
@@ -564,7 +570,7 @@ int main(int argc, char** argv)
 		}
 		int same = 0;
 		for (int i = stateAt + 1; i <= frames; i++) {
-			SMPC_SetPad(0, 0);
+			SMPC_SetPad(0, padAt(i));
 			satEmulateFrame(&f);
 			same += hashPicture(&f) == hashes[i];
 		}
