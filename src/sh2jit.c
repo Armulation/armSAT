@@ -829,16 +829,17 @@ struct Blk {
 	uint32_t pc, pid, pif;
 	uint32_t lo, hi;  // its first and last word (the code map's marks, with the marks after)
 	uint32_t src;     // in SrcPool: the words lo..hi, then each mark's address and word
+	uint32_t slo, shi;  // the lowest and highest of those words' offsets in the high work RAM
 	uint8_t nmarks, which;
 	bool live, noFetch;
 	bool byCpu;       // taken out by an SH-2's write
 	int32_t next;     // the next block in its key's list
 };
-enum { BLKS = 1 << 17, BLK_HEADS = 1 << 14, SRC_POOL = 1 << 21, MEMBERS = 1 << 19, REGIONS = 0x1000 };
+enum { BLKS = 1 << 17, BLK_HEADS = 1 << 14, SRC_POOL = 1 << 21, MEMBERS = 1 << 19, REGION_BITS = 6, REGIONS = 0x100000 >> REGION_BITS };
 static struct Blk Blks[BLKS];
 static int32_t BlkCount, BlkHeads[BLK_HEADS];
 static uint32_t SrcPool[SRC_POOL], SrcUsed;
-// By 256 bytes of the high work RAM (as sh2CodeSmc): the code-map blocks with a word there.
+// By 64 bytes of the high work RAM: the code-map blocks with a word there.
 static struct {
 	int32_t blk, next;
 } Members[MEMBERS];
@@ -893,6 +894,9 @@ static void blkCount(const struct Blk* b, int d)
 // Whether a word of the high work RAM (its offset) is one the block was compiled from.
 static bool blkUses(const struct Blk* b, uint32_t off)
 {
+	if (off < b->slo || off > b->shi) {
+		return false;
+	}
 	if (((off - b->lo) & 0xFFFFF) <= ((b->hi - b->lo) & 0xFFFFF)) {
 		return true;
 	}
@@ -906,7 +910,7 @@ static bool blkUses(const struct Blk* b, uint32_t off)
 
 static void blkJoin(int32_t id, uint32_t a)
 {
-	const uint32_t r = (a & 0xFFFFF) >> 8;
+	const uint32_t r = (a & 0xFFFFF) >> REGION_BITS;
 	if (RegionHeads[r] < 0 || Members[RegionHeads[r]].blk != id) {
 		Members[MemberCount].blk = id;
 		Members[MemberCount].next = RegionHeads[r];
@@ -926,6 +930,16 @@ static void blockKeep(unsigned which, const struct Sh2* c, uint32_t lo, uint32_t
 	b->lo = lo;
 	b->hi = hi;
 	b->src = SrcUsed;
+	b->slo = lo & 0xFFFFE;
+	b->shi = hi & 0xFFFFE;
+	if (b->shi < b->slo) {
+		b->slo = 0;
+		b->shi = 0xFFFFE;
+	}
+	for (unsigned i = 0; i < nmarks; i++) {
+		b->slo = MIN(b->slo, marks[i] & 0xFFFFE);
+		b->shi = MAX(b->shi, marks[i] & 0xFFFFE);
+	}
 	b->nmarks = nmarks;
 	b->which = which;
 	b->live = true;
@@ -977,7 +991,7 @@ static void codeKill(uint32_t A, unsigned size, bool cpu)
 {
 	const uint32_t w0 = A & 0xFFFFE, w1 = (A + size - 1) & 0xFFFFE;
 	bool any = false;
-	for (uint32_t r = w0 >> 8; r <= w1 >> 8; r++) {
+	for (uint32_t r = w0 >> REGION_BITS; r <= w1 >> REGION_BITS; r++) {
 		for (int32_t m = RegionHeads[r]; m >= 0; m = Members[m].next) {
 			struct Blk* b = &Blks[Members[m].blk];
 			if (b->live && (blkUses(b, w0) || blkUses(b, w1))) {
