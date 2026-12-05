@@ -1879,6 +1879,25 @@ static void emitMacWait(struct Ctx* x, bool own)
 	updateMAK(e);
 }
 
+// A helper called out of line, from the main path's branches in `from` (0 where there's none): in the
+// cold part, then back to where the main path goes on.
+static void callHelperCold(struct Ctx* x, const void* fn, a64ins* const* from, unsigned n)
+{
+	const struct A64 hot = x->e;
+	x->e = x->cold;
+	for (unsigned i = 0; i < n; i++) {
+		if (from[i]) {
+			a64_patch(from[i], x->e.p);
+		}
+	}
+	callHelper(x, fn);
+	a64ins* const back = a64_b(&x->e);
+	x->cold = x->e;
+	x->e = hot;
+	x->e.full |= x->cold.full;
+	a64_patch(back, x->e.p);
+}
+
 // Fastest: a read or write of the high work RAM in line (ea in w1; a read's value into w0 unextended
 // past its size's load, a write's from w2), anything else through the helper. A write still counts
 // against a wait loop.
@@ -1931,13 +1950,8 @@ static void emitRamAccess(struct Ctx* x, unsigned size, bool write, const void* 
 	} else {
 		a64_ldrb_w_reg(e, 0, RRAM, 9);
 	}
-	a64ins* done = a64_b(e);
-	a64_patch(slow, e->p);
-	if (code) {
-		a64_patch(code, e->p);
-	}
-	callHelper(x, fn);
-	a64_patch(done, e->p);
+	a64ins* const from[2] = { slow, code };
+	callHelperCold(x, fn, from, 2);
 	// (A cycle for the access, which the others' bus timing would add.)
 	tsStep(x);
 }
@@ -1971,11 +1985,8 @@ static void emitRamReadFast(struct Ctx* x, unsigned size, const void* fn)
 	a64_csel_w(e, RMA, 9, RMA, A64_LT);
 	st(x, RMA, OFF(MA_until));
 	updateMAK(e);
-	a64ins* done = a64_b(e);
-	a64_patch(slow, e->p);
-	a64_patch(off, e->p);
-	callHelper(x, fn);
-	a64_patch(done, e->p);
+	a64ins* const from[2] = { slow, off };
+	callHelperCold(x, fn, from, 2);
 }
 
 // WB_READx(n, ea in w1)
