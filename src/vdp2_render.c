@@ -1450,6 +1450,8 @@ static INLINE void T_DrawRBG(const bool TA_bmen, const unsigned TA_bpp, const bo
 {
 	int16_t sfcode_lut[8];
 	MakeSFCodeLUT(TA_PrioMode, TA_CCMode, (rn ? 0 : 4), sfcode_lut);
+	// A cell's fetch depends only on its column, the whole Y and whether it's outside the plane.
+	uint64_t fetched[2] = { ~(uint64_t) 0, ~(uint64_t) 0 };
 	for (unsigned i = 0; LIKELY(i < w); i++) {
 		const unsigned ab = LB.rotabsel[i];
 		struct RotVars* r = &LB.rotv[ab];
@@ -1479,7 +1481,17 @@ static INLINE void T_DrawRBG(const bool TA_bmen, const unsigned TA_bpp, const bo
 		}
 		const uint32_t ix = (Xp + (uint32_t) (((int64_t) kx * (int32_t) (r->Xsp + (r->dX * i))) >> 16)) >> 10;
 		const uint32_t iy = (r->Yp + (uint32_t) (((int64_t) ky * (int32_t) (r->Ysp + (r->dY * i))) >> 16)) >> 10;
-		rot_tp |= tfFetch(tf, true, TA_bpp, TA_bmen, ix, iy);
+		if (TA_bmen) {
+			rot_tp |= tfFetch(tf, true, TA_bpp, TA_bmen, ix, iy);
+		} else {
+			const bool outside = (ix & tf->doxm) | (iy & tf->doym);
+			const uint64_t key = ((uint64_t) (ix >> 3) << 33) | ((uint64_t) iy << 1) | outside;
+			if (key != fetched[ab]) {
+				fetched[ab] = key;
+				tfFetch(tf, true, TA_bpp, TA_bmen, ix, iy);
+			}
+			rot_tp |= outside && (tf->PlaneOver & 2);
+		}
 		LB.rotabsel[i] = rot_tp;
 		bgbuf[i] = MakeNBGRBGPix(tf, TA_bmen, TA_bpp, TA_isrgb, TA_igntp, TA_PrioMode, TA_CCMode, pix_base_or, sfcode_lut, ix, iy);
 	}
