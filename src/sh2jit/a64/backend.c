@@ -7,14 +7,7 @@
 
 #if SH2JIT_A64
 
-#if defined(__x86_64__)
-// x0-x30 (-1: a slot). The ones x86 code keeps here: the CPUs, the timestamp, the bus time, the limit
-// and EPending with its snapshot; x0-x2 for C calls; the most used scratch.
-#define A64X64_MAP { RDI, RSI, RDX, -1, -1, -1, -1, -1, -1, RAX, RCX, R8, R9, -1, -1, -1, -1, -1, -1, RBX, -1, -1, R12, -1, RBP, R13, -1, -1, R14, R15, -1 }
-#include "x64a64.h"
-#else
 #include "a64emit.h"
-#endif
 
 jitins* backendCodeAlloc(size_t size)
 {
@@ -29,13 +22,8 @@ void backendLink(jitins* site, const void* to)
 // A link site back to what a64_link_site wrote (on into the chain's lookup).
 void backendUnlink(jitins* site)
 {
-#if defined(__x86_64__)
-	static const uint8_t nop5[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
-	memcpy(site, nop5, sizeof(nop5));
-#else
 	*site = 0xD503201F;
 	__builtin___clear_cache((char*) site, (char*) (site + 1));
-#endif
 }
 
 // Registers. x19 the CPU running, x20 the other CPU, x21 the host address of the block's first
@@ -1149,65 +1137,7 @@ static void emitThunksCold(struct Ctx* x)
 	}
 }
 
-static bool isSimpleOp(unsigned op)
-{
-	switch (op) {
-	case OP_MOV_IMM_REG: case OP_MOV_REG_REG:
-	case OP_MOV_B_REG_REGINDIR: case OP_MOV_W_REG_REGINDIR: case OP_MOV_L_REG_REGINDIR:
-	case OP_MOV_B_REGINDIR_REG: case OP_MOV_W_REGINDIR_REG: case OP_MOV_L_REGINDIR_REG:
-	case OP_MOV_B_REG_REGINDIRPD: case OP_MOV_W_REG_REGINDIRPD: case OP_MOV_L_REG_REGINDIRPD:
-	case OP_MOV_B_REGINDIRPI_REG: case OP_MOV_W_REGINDIRPI_REG: case OP_MOV_L_REGINDIRPI_REG:
-	case OP_MOV_L_REG_REGINDIRDISP: case OP_MOV_L_REGINDIRDISP_REG:
-	case OP_MOVT_REG: case OP_SWAP_B_REG_REG: case OP_SWAP_W_REG_REG:
-	case OP_ADD_REG_REG: case OP_ADD_IMM_REG: case OP_CMP_EQ_IMM_REG0: case OP_CMP_EQ_REG_REG:
-	case OP_CMP_HS_REG_REG: case OP_CMP_GE_REG_REG: case OP_CMP_HI_REG_REG: case OP_CMP_GT_REG_REG:
-	case OP_CMP_PZ_REG: case OP_CMP_PL_REG: case OP_DT:
-	case OP_EXTS_B_REG_REG: case OP_EXTS_W_REG_REG: case OP_EXTU_B_REG_REG: case OP_EXTU_W_REG_REG:
-	case OP_NEG_REG_REG: case OP_SUB_REG_REG: case OP_AND_REG_REG: case OP_AND_IMM_REG0:
-	case OP_NOT_REG_REG: case OP_OR_REG_REG: case OP_OR_IMM_REG0: case OP_TST_REG_REG:
-	case OP_TST_IMM_REG0: case OP_XOR_REG_REG: case OP_XOR_IMM_REG0:
-	case OP_SHAR_REG: case OP_SHLL_REG: case OP_SHLR_REG: case OP_SHLL2_REG: case OP_SHLR2_REG:
-	case OP_SHLL8_REG: case OP_SHLR8_REG: case OP_SHLL16_REG: case OP_SHLR16_REG:
-	case OP_CLRT: case OP_NOP: case OP_SETT:
-	case OP_MOV_B_REG0_REGINDIRDISP: case OP_MOV_W_REG0_REGINDIRDISP: case OP_MOV_B_REGINDIRDISP_REG0:
-	case OP_MOV_W_REGINDIRDISP_REG0: case OP_MOV_B_REG_IDXREGINDIR: case OP_MOV_W_REG_IDXREGINDIR:
-	case OP_MOV_L_REG_IDXREGINDIR: case OP_MOV_B_IDXREGINDIR_REG: case OP_MOV_W_IDXREGINDIR_REG:
-	case OP_MOV_L_IDXREGINDIR_REG: case OP_MOV_B_REG0_GBRINDIRDISP: case OP_MOV_W_REG0_GBRINDIRDISP:
-	case OP_MOV_L_REG0_GBRINDIRDISP: case OP_MOV_B_GBRINDIRDISP_REG0: case OP_MOV_W_GBRINDIRDISP_REG0:
-	case OP_MOV_L_GBRINDIRDISP_REG0: case OP_XTRCT_REG_REG: case OP_ADDC_REG_REG: case OP_SUBC_REG_REG:
-	case OP_CLRMAC: case OP_MULS_W_REG_REG: case OP_MULU_W_REG_REG: case OP_MAC_L: case OP_MAC_W:
-	case OP_DIV1_REG_REG: case OP_DIV0S_REG_REG: case OP_DIV0U:
-	case OP_ROTL_REG: case OP_ROTR_REG: case OP_ROTCL_REG: case OP_ROTCR_REG:
-		return true;
-	}
-	return false;
-}
 
-// Instructions that only work on registers (and the PC-relative loads, of constants): what one CPU
-// does with them the other can't see.
-static bool isRegisterOp(unsigned op)
-{
-	switch (op) {
-	case OP_MOV_IMM_REG: case OP_MOV_REG_REG: case OP_MOV_W_PCREL_REG: case OP_MOV_L_PCREL_REG: case OP_MOVA_PCREL_REG0:
-	case OP_MOVT_REG: case OP_SWAP_B_REG_REG: case OP_SWAP_W_REG_REG:
-	case OP_ADD_REG_REG: case OP_ADD_IMM_REG: case OP_CMP_EQ_IMM_REG0: case OP_CMP_EQ_REG_REG:
-	case OP_CMP_HS_REG_REG: case OP_CMP_GE_REG_REG: case OP_CMP_HI_REG_REG: case OP_CMP_GT_REG_REG:
-	case OP_CMP_PZ_REG: case OP_CMP_PL_REG: case OP_DT:
-	case OP_EXTS_B_REG_REG: case OP_EXTS_W_REG_REG: case OP_EXTU_B_REG_REG: case OP_EXTU_W_REG_REG:
-	case OP_NEG_REG_REG: case OP_SUB_REG_REG: case OP_AND_REG_REG: case OP_AND_IMM_REG0:
-	case OP_NOT_REG_REG: case OP_OR_REG_REG: case OP_OR_IMM_REG0: case OP_TST_REG_REG:
-	case OP_TST_IMM_REG0: case OP_XOR_REG_REG: case OP_XOR_IMM_REG0:
-	case OP_SHAR_REG: case OP_SHLL_REG: case OP_SHLR_REG: case OP_SHLL2_REG: case OP_SHLR2_REG:
-	case OP_SHLL8_REG: case OP_SHLR8_REG: case OP_SHLL16_REG: case OP_SHLR16_REG:
-	case OP_ROTL_REG: case OP_ROTR_REG: case OP_ROTCL_REG: case OP_ROTCR_REG:
-	case OP_DIV1_REG_REG: case OP_DIV0S_REG_REG: case OP_DIV0U:
-	case OP_CLRT: case OP_NOP: case OP_SETT: case OP_XTRCT_REG_REG: case OP_ADDC_REG_REG: case OP_SUBC_REG_REG:
-	case OP_CLRMAC: case OP_MULS_W_REG_REG: case OP_MULU_W_REG_REG:
-	case OP_BF: case OP_BT: case OP_BF_S: case OP_BT_S: case OP_BRA:
-		return true;
-	}
-	return false;
-}
 
 // Fastest: whether an instruction's boundary only looks at the pipeline's snapshot, not at the
 // limit. Not the slave's before an instruction that reads or writes memory: it may not do that
@@ -1218,17 +1148,7 @@ static bool leanBoundary(const struct Ctx* x, unsigned op)
 	return x->which == 0 || isRegisterOp(op);
 }
 
-// Instructions whose body comes before their DoIDIF, with interrupts held off for the next one
-// (PART_OP_INTDIS), and the 32-bit multiplies (their timing before DoIDIF).
-static bool isIntDisOp(unsigned op)
-{
-	return op == OP_STS || op == OP_LDS || op == OP_STS_L || op == OP_LDS_L || op == OP_STC || op == OP_LDC;
-}
 
-static bool isMulLOp(unsigned op)
-{
-	return op == OP_MUL_L_REG_REG || op == OP_DMULS_L_REG_REG || op == OP_DMULU_L_REG_REG;
-}
 
 // MA_until = max(MA_until, MM_until, timestamp + 1); MM_until = MA_until + extra (memory kept current).
 static void emitMulTiming(struct Ctx* x, unsigned extra)
@@ -1899,10 +1819,6 @@ static void emitSimpleBody(struct Ctx* x, unsigned op, uint16_t w)
 	}
 }
 
-static bool isPcRelOp(unsigned op)
-{
-	return op == OP_MOV_W_PCREL_REG || op == OP_MOV_L_PCREL_REG || op == OP_MOVA_PCREL_REG0;
-}
 
 // MOV.W/MOV.L @(disp,PC),Rn and MOVA: with PC as it is where the instruction runs (pc; ~0 for the PC
 // in memory, in a delay slot whose target is only known at run time).
@@ -2096,10 +2012,6 @@ static void emitSlotAndOn(struct Ctx* x, uint32_t constTarget, uint16_t slotWord
 	}
 }
 
-static uint32_t braTarget(uint32_t A, uint16_t w)
-{
-	return (A + 4) + ((uint32_t) ((int32_t) ((uint32_t) w << 20) >> 20) << 1);
-}
 
 // Whether a branch to T (known when the block is compiled) is taken without its state going
 // into memory: the place's block is branched to, and the state written only where it has to be.
@@ -2140,58 +2052,6 @@ static void emitSlotLazy(struct Ctx* x, uint32_t T, uint16_t slotWord)
 	emitOnLazy(x, T, false);
 }
 
-// Fastest: a loop that only reads one word and tests it, then branches back to its start (from T to
-// the branch at B). Each pass is the same until something else writes that word, and nothing else
-// runs in a CPU's turn, so where the word is in work RAM its time goes on to its limit at once (and the
-// word is read again after). base: the address register, or 16 for GBR.
-struct Poll {
-	bool ok;
-	unsigned base;
-	uint32_t disp;
-};
-
-static struct Poll pollLoop(uint32_t T, uint32_t B)
-{
-	struct Poll p = { false, 0, 0 };
-	unsigned loads = 0, written = 0;
-	if (T >= B || B - T > 6) {
-		return p;
-	}
-	for (uint32_t A = T; A < B; A += 2) {
-		const uint16_t w = wordAt(A);
-		const unsigned n = (w >> 8) & 0xF, m = (w >> 4) & 0xF;
-		if ((w & 0xF00C) == 0x6000 && (w & 3) != 3) {
-			// mov.b/w/l @Rm,Rn
-			p.base = m;
-			p.disp = 0;
-			written |= 1u << n;
-			loads++;
-		} else if ((w & 0xFE00) == 0x8400) {
-			// mov.b/w @(disp,Rm),R0
-			p.base = m;
-			p.disp = (w & 0xF) << ((w >> 8) & 1);
-			written |= 1;
-			loads++;
-		} else if ((w & 0xF000) == 0x5000) {
-			// mov.l @(disp,Rm),Rn
-			p.base = m;
-			p.disp = (w & 0xF) << 2;
-			written |= 1u << n;
-			loads++;
-		} else if ((w & 0xFC00) == 0xC400 && ((w >> 8) & 3) != 3) {
-			// mov.b/w/l @(disp,GBR),R0
-			p.base = 16;
-			p.disp = (w & 0xFF) << ((w >> 8) & 3);
-			written |= 1;
-			loads++;
-		} else if ((w & 0xF00F) != 0x2008 && (w & 0xF00F) != 0x3000 && (w & 0xFF00) != 0xC800 && (w & 0xFF00) != 0x8800) {
-			// (Only tst and cmp/eq besides.)
-			return p;
-		}
-	}
-	p.ok = loads == 1 && (p.base == 16 || !(written & (1u << p.base)));
-	return p;
-}
 
 // The poll's word in work RAM (cached or cache-through): the timestamp to the limit.
 static void emitPollSkip(struct Ctx* x, const struct Poll* p)

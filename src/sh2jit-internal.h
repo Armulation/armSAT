@@ -17,10 +17,10 @@
 #define SH2JIT_A64 1
 typedef uint32_t jitins;
 #elif defined(__x86_64__) && __has_include("../arqulators/emit/x64/emit.h")
-#define SH2JIT_A64 1
+#define SH2JIT_X64 1
 typedef uint8_t jitins;
 #endif
-#if defined(SH2JIT_A64)
+#if defined(SH2JIT_A64) || defined(SH2JIT_X64)
 #define SH2JIT_NATIVE 1
 #else
 #define SH2JIT_NATIVE 0
@@ -80,7 +80,7 @@ _Static_assert(sizeof(struct Entry) == 32, "Entry size");
 extern struct Entry Table[2][1u << TABLE_BITS];
 #define TABLE_INDEX(pc) ((((pc) >> 1) ^ ((pc) >> 17) ^ ((pc) >> 25)) & ((1u << TABLE_BITS) - 1))
 
-// The code memory (x86 code is about 2.5 times as large as AArch64's).
+// The code memory (x86-64 code is larger than AArch64's).
 #define CODE_SIZE ((uint32_t) sizeof(jitins) == 1 ? 256u << 20 : 64u << 20)
 extern jitins* Code;
 extern jitins* CodeBlocks;
@@ -120,6 +120,27 @@ bool smcNear(uint32_t A, uint32_t n);
 bool noFetchAt(uint32_t A0);
 uint16_t wordAt(uint32_t A);
 bool compilableAddr(uint32_t A);
+
+// The ops a backend compiles: in line (simple), only on registers, with interrupts held off for
+// the next one (PART_OP_INTDIS), the 32-bit multiplies, the PC-relative loads.
+bool isSimpleOp(unsigned op);
+bool isRegisterOp(unsigned op);
+bool isIntDisOp(unsigned op);
+bool isMulLOp(unsigned op);
+bool isPcRelOp(unsigned op);
+// BRA's and BSR's target from the instruction at A.
+uint32_t braTarget(uint32_t A, uint16_t w);
+// Fastest: a loop that only reads one word and tests it, then branches back to its start (from T to
+// the branch at B). Each pass is the same until something else writes that word, and nothing else
+// runs in a CPU's turn, so where the word is in work RAM its time goes on to its limit at once (and the
+// word is read again after). base: the address register, or 16 for GBR.
+struct Poll {
+	bool ok;
+	unsigned base;
+	uint32_t disp;
+};
+
+struct Poll pollLoop(uint32_t T, uint32_t B);
 
 // The backend's part.
 // Into compiled code: EnterStub(c, code).
