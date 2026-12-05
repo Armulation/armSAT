@@ -37,6 +37,7 @@ add_library(arq_sat STATIC
 	deps/libco/libco.c
 	src/sh2.c
 	src/sh2jit.c
+	src/sh2jit/a64/backend.c
 	src/smpc.c
 	src/state.c
 	src/vdp1.c
