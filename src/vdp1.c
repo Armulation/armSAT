@@ -1678,6 +1678,7 @@ static pthread_cond_t V1Cond = PTHREAD_COND_INITIALIZER;
 static bool V1Allowed, V1Threaded, V1Started, V1On;
 static uint16_t V1Vram[0x40000];
 static uint32_t V1VramAt;  // VramWrites when the copy was brought up to date
+static uint64_t V1RingPages[V1_RING][2];  // the VRAM pages (of 0x800 words) each command reads
 static int32_t V1LocalX, V1LocalY, V1SysClipX, V1SysClipY;
 static int32_t V1DrawCycles;
 
@@ -1743,13 +1744,62 @@ static INLINE void V1Wait(void)
 	}
 }
 
+static void V1PagesAdd(uint64_t m[2], uint32_t word, uint32_t words)
+{
+	for (uint32_t p = word >> 11; p <= (word + words - 1) >> 11; p++) {
+		m[(p >> 6) & 1] |= (uint64_t) 1 << (p & 63);
+	}
+}
+
+// What a command reads of the VRAM as it draws: word 0 (modes 6 and 7), the Gouraud table, and a
+// sprite's texture and lookup table.
+static void V1Pages(const uint16_t* cmd, uint64_t m[2])
+{
+	const unsigned t = cmd[0] & 0xF;
+	const uint16_t mode = cmd[0x2];
+	m[0] = 1;
+	m[1] = 0;
+	if (t >= 0x8) {
+		return;
+	}
+	if (mode & 0x4) {
+		V1PagesAdd(m, cmd[0xE] << 2, 4);
+	}
+	if (t < 0x4) {
+		const unsigned cm = (mode >> 3) & 0x7;
+		const uint32_t w = ((cmd[0x5] >> 8) & 0x3F) << 3, h = cmd[0x5] & 0xFF;
+		const uint32_t base = (cmd[0x4] << 2) & (cm == 5 ? ~0x7u : ~0u);
+		V1PagesAdd(m, base, MAX(h, 1u) * MAX(w >> spr_w_shift_tab[cm], 1u));
+		if (cm == 1) {
+			V1PagesAdd(m, (cmd[0x3] & ~0x3) << 2, 16);
+		}
+	}
+}
+
 // The command to the worker (run here when there's no thread: the same results).
 static void V1Push(const uint16_t* cmd)
 {
 	if (VramWrites != V1VramAt) {
-		V1Wait();
+		uint64_t dirty[2] = { 0, 0 };
 		for (unsigned page = 0; page < 128; page++) {
 			if (VramWritten[page] > V1VramAt) {
+				dirty[page >> 6] |= (uint64_t) 1 << (page & 63);
+			}
+		}
+		if (V1Started) {
+			// (Only the commands still to draw that read a page written since are waited for.)
+			const uint32_t pub = atomic_load_explicit(&V1Pub, memory_order_relaxed);
+			const uint32_t done = atomic_load_explicit(&V1Done, memory_order_acquire);
+			for (uint32_t i = pub; i != done;) {
+				const uint64_t* r = V1RingPages[--i & (V1_RING - 1)];
+				if ((r[0] & dirty[0]) | (r[1] & dirty[1])) {
+					V1WaitFor(pub - i - 1);
+					break;
+				}
+			}
+		}
+		for (unsigned page = 0; page < 128; page++) {
+			if (dirty[page >> 6] & ((uint64_t) 1 << (page & 63))) {
 				memcpy(&V1Vram[page << 11], &VRAM[page << 11], 0x1000);
 			}
 		}
@@ -1764,6 +1814,7 @@ static void V1Push(const uint16_t* cmd)
 		V1WaitFor(V1_RING / 2);
 	}
 	memcpy(V1Ring[pub & (V1_RING - 1)], cmd, sizeof(V1Ring[0]));
+	V1Pages(cmd, V1RingPages[pub & (V1_RING - 1)]);
 	atomic_store_explicit(&V1Pub, pub + 1, memory_order_seq_cst);
 	if (pub + 1 - atomic_load_explicit(&V1Done, memory_order_relaxed) >= V1_WAKE && atomic_load_explicit(&V1Sleeping, memory_order_seq_cst)) {
 		V1Wake();
