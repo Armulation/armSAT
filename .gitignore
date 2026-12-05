@@ -1,3 +1,5 @@
 build*/
 *.ppm
 *.png
+!/app/icon.png
+!/app/android-res/**/*.png
