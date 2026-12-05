@@ -34,6 +34,8 @@ add_library(arq_sat STATIC
 	src/scsp.c
 	src/scu.c
 	src/scudsp_jit.c
+	src/scudsp_jit/a64/backend.c
+	src/scudsp_jit/x64/backend.c
 	deps/libco/libco.c
 	src/sh2.c
 	src/sh2jit.c
