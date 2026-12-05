@@ -159,6 +159,7 @@ static a64ins* StubIcTry[2];
 static const void* const Helpers[] = {
 	sh2JitRead8, sh2JitRead16, sh2JitRead32, sh2JitRead16I, sh2JitRead32I,
 	sh2JitWrite8, sh2JitWrite16, sh2JitWrite32, sh2JitMacL, sh2JitLdcSr, sh2JitMacW, sh2JitFetch, sh2JitFetchIf, sh2JitStale,
+	sh2JitMacLSum,
 };
 #define NHELPERS (sizeof(Helpers) / sizeof(Helpers[0]))
 static a64ins* StubHelper[2][NHELPERS];
@@ -2348,6 +2349,38 @@ static void emitSimpleBody(struct Ctx* x, unsigned op, uint16_t w)
 		st(x, 10, OFF(MACL));
 		break;
 	case OP_MAC_L:
+		if (Lean) {
+			// Fastest: in line, without the multiplier's timing; with S set the sum saturates in C.
+			ld(x, 1, OFF_R(n));
+			a64_add_w_imm(e, 10, 1, 4);
+			st(x, 10, OFF_R(n));
+			emitRamAccess(x, 4, false, (const void*) sh2JitRead32);
+			st(x, 0, OFF(jit_mac));
+			ld(x, 1, OFF_R(m));
+			a64_add_w_imm(e, 10, 1, 4);
+			st(x, 10, OFF_R(m));
+			emitRamAccess(x, 4, false, (const void*) sh2JitRead32);
+			ld(x, 1, OFF(jit_mac));
+			a64_mov_w(e, 2, 0);
+			ld(x, 9, OFF(SR));
+			imm(x, 10, 2);
+			a64_tst_w(e, 9, 10);
+			a64ins* const sat = a64_bcond(e, A64_NE);
+			a64_smull(e, 10, 1, 2);
+			ld(x, 11, OFF(MACL));
+			ld(x, 12, OFF(MACH));
+			a64_orr_x_lsl(e, 11, 11, 12, 32);
+			a64_add_x(e, 10, 10, 11);
+			st(x, 10, OFF(MACL));
+			a64_lsr_x_imm(e, 10, 10, 32);
+			st(x, 10, OFF(MACH));
+			a64ins* const done = a64_b(e);
+			a64_patch(sat, e->p);
+			callHelper(x, (const void*) sh2JitMacLSum);
+			a64_patch(done, e->p);
+			tsStep(x);
+			break;
+		}
 		imm(x, 1, (n << 4) | m);
 		callHelper(x, (const void*) sh2JitMacL);
 		break;

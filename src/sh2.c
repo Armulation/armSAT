@@ -3331,16 +3331,8 @@ void sh2JitMacW(struct Sh2* c, uint32_t nm)
 }
 
 // MAC.L @Rm+,@Rn+ after its DoIDIF (the recompiler's), as sh2_ops.inc does it.
-void sh2JitMacL(struct Sh2* c, uint32_t nm)
+static void MacLSum(struct Sh2* c, int32_t m0, int32_t m1)
 {
-	const unsigned n = (nm >> 4) & 0xF, m = nm & 0xF;
-	int32_t m0, m1;
-	m1 = MemRead(c, c->R[n], 4, 0);
-	c->R[n] += 4;
-	m0 = MemRead(c, c->R[m], 4, 0);
-	c->R[m] += 4;
-	c->MA_until = MAX(c->MA_until, c->MM_until);
-	c->MM_until = c->MA_until + 4;
 	uint64_t a, b, sum;
 	a = c->MACL | ((uint64_t) c->MACH << 32);
 	b = (int64_t) m0 * m1;
@@ -3354,7 +3346,26 @@ void sh2JitMacL(struct Sh2* c, uint32_t nm)
 	}
 	c->MACL = sum;
 	c->MACH = sum >> 32;
+}
+
+void sh2JitMacL(struct Sh2* c, uint32_t nm)
+{
+	const unsigned n = (nm >> 4) & 0xF, m = nm & 0xF;
+	int32_t m0, m1;
+	m1 = MemRead(c, c->R[n], 4, 0);
+	c->R[n] += 4;
+	m0 = MemRead(c, c->R[m], 4, 0);
+	c->R[m] += 4;
+	c->MA_until = MAX(c->MA_until, c->MM_until);
+	c->MM_until = c->MA_until + 4;
+	MacLSum(c, m0, m1);
 	c->timestamp++;
+}
+
+// MAC.L's sum when it saturates (S), for Fastest's compiled code: m1 from @Rn, m0 from @Rm.
+void sh2JitMacLSum(struct Sh2* c, uint32_t m1, uint32_t m0)
+{
+	MacLSum(c, m0, m1);
 }
 
 // LDC Rm,SR's body (the recompiler's).
