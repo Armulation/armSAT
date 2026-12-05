@@ -1,5 +1,6 @@
-# Each night that main has changed, the libretro core (arq_sat) and the standalone app's AppImages and APK, built by Arqulators'
-# nightly workflow and published to the pre-release tagged nightly, replacing the last.
+# Each night that main has changed, the libretro core (arq_sat) and the standalone app's AppImages and
+# APK, built by Arqulators' nightly workflow and published to the pre-release tagged nightly,
+# replacing the last.
 name: nightly
 
 on:
