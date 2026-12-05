@@ -2741,6 +2741,82 @@ static void emitSlotLazy(struct Ctx* x, uint32_t T, uint16_t slotWord)
 	emitOnLazy(x, T, false);
 }
 
+// Fastest: a loop that only reads one word and tests it, then branches back to its start (from T to
+// the branch at B). Each pass is the same until something else writes that word, and nothing else
+// runs in a CPU's turn, so where the word is in work RAM its time goes on to its limit at once (and the
+// word is read again after). base: the address register, or 16 for GBR.
+struct Poll {
+	bool ok;
+	unsigned base;
+	uint32_t disp;
+};
+
+static struct Poll pollLoop(uint32_t T, uint32_t B)
+{
+	struct Poll p = { false, 0, 0 };
+	unsigned loads = 0, written = 0;
+	if (T >= B || B - T > 6) {
+		return p;
+	}
+	for (uint32_t A = T; A < B; A += 2) {
+		const uint16_t w = wordAt(A);
+		const unsigned n = (w >> 8) & 0xF, m = (w >> 4) & 0xF;
+		if ((w & 0xF00C) == 0x6000 && (w & 3) != 3) {
+			// mov.b/w/l @Rm,Rn
+			p.base = m;
+			p.disp = 0;
+			written |= 1u << n;
+			loads++;
+		} else if ((w & 0xFE00) == 0x8400) {
+			// mov.b/w @(disp,Rm),R0
+			p.base = m;
+			p.disp = (w & 0xF) << ((w >> 8) & 1);
+			written |= 1;
+			loads++;
+		} else if ((w & 0xF000) == 0x5000) {
+			// mov.l @(disp,Rm),Rn
+			p.base = m;
+			p.disp = (w & 0xF) << 2;
+			written |= 1u << n;
+			loads++;
+		} else if ((w & 0xFC00) == 0xC400 && ((w >> 8) & 3) != 3) {
+			// mov.b/w/l @(disp,GBR),R0
+			p.base = 16;
+			p.disp = (w & 0xFF) << ((w >> 8) & 3);
+			written |= 1;
+			loads++;
+		} else if ((w & 0xF00F) != 0x2008 && (w & 0xF00F) != 0x3000 && (w & 0xFF00) != 0xC800 && (w & 0xFF00) != 0x8800) {
+			// (Only tst and cmp/eq besides.)
+			return p;
+		}
+	}
+	p.ok = loads == 1 && (p.base == 16 || !(written & (1u << p.base)));
+	return p;
+}
+
+// The poll's word in work RAM (cached or cache-through): the timestamp to the limit.
+static void emitPollSkip(struct Ctx* x, const struct Poll* p)
+{
+	struct A64* e = &x->e;
+	ld(x, 9, p->base < 16 ? OFF_R(p->base) : OFF(GBR));
+	if (p->disp) {
+		a64_add_w_imm(e, 9, 9, p->disp);
+	}
+	a64_lsr_w_imm(e, 10, 9, 29);
+	a64_cmp_w_imm(e, 10, 1);
+	a64ins* const area = a64_bcond(e, A64_HI);
+	a64_ubfm_w(e, 9, 9, 20, 26);
+	a64_cmp_w_imm(e, 9, 0x60);
+	a64ins* const high = a64_bcond(e, A64_HS);
+	a64_cmp_w_imm(e, 9, 0x02);
+	a64ins* const low = a64_bcond(e, A64_NE);
+	a64_patch(high, e->p);
+	a64_cmp_w(e, RTS, RLIM);
+	a64_csel_w(e, RTS, RLIM, RTS, A64_LT);
+	a64_patch(area, e->p);
+	a64_patch(low, e->p);
+}
+
 static void* compile(struct Sh2* c, unsigned which, void** fast)
 {
 	if (!chunkRoom(true)) {
@@ -3003,6 +3079,12 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 				ld(&x, 10, OFF(SR));
 				const bool onFalse = op == OP_BF || op == OP_BF_S;
 				a64ins* notTaken = onFalse ? a64_tbnz(e, 10, 0) : a64_tbz(e, 10, 0);
+				if (Lean && (op == OP_BF || op == OP_BT)) {
+					const struct Poll poll = pollLoop(constTarget, A);
+					if (poll.ok) {
+						emitPollSkip(&x, &poll);
+					}
+				}
 				const uint16_t wbDone = x.wbDone;
 				const bool helped = x.helped;
 				const bool repZero = x.repZero;
