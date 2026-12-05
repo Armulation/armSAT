@@ -36,7 +36,10 @@ static int LineVisFirst, LineVisLast;
 static uint32_t NextOutLine;
 static bool Clock28M;
 static unsigned VisibleLines;
-static struct VDP2Rend_LIB LIB[256];
+// Two frames' lines (the next frame's are filled while the last's may still be drawn), and the
+// half the drawing reads.
+static struct VDP2Rend_LIB LIB[512];
+static struct VDP2Rend_LIB* RLib = LIB;
 static uint16_t VRAM[262144];
 static uint16_t CRAM[2048];
 
@@ -2642,7 +2645,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 			Window[d].CurXStart = xs;
 			Window[d].CurXEnd = xe;
 			Window[d].CurLineWinAddr += 2 << (InterlaceMode == IM_DOUBLE);
-			Window[d].YMet = LIB[vdp2_line].win_ymet[d];
+			Window[d].YMet = RLib[vdp2_line].win_ymet[d];
 		}
 		WinPieces[0] = Window[0].CurXStart;
 		WinPieces[1] = Window[0].CurXEnd + 1;
@@ -2659,15 +2662,15 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 		if (LIKELY(UserLayerEnableMask & (1u << 6))) {
 			MakeSpriteCCLUT();
 			// (At scale 1 the GPU's row, when it has the line, is the sprite line.)
-			const bool gpuLine = LIB[vdp2_line].vdp1_hi && LIB[vdp2_line].vdp1_scale == 1;
-			DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, gpuLine ? LIB[vdp2_line].vdp1_hi : LIB[vdp2_line].vdp1_line, gpuLine ? false : LIB[vdp2_line].vdp1_hires8, w);
+			const bool gpuLine = RLib[vdp2_line].vdp1_hi && RLib[vdp2_line].vdp1_scale == 1;
+			DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, gpuLine ? RLib[vdp2_line].vdp1_hi : RLib[vdp2_line].vdp1_line, gpuLine ? false : RLib[vdp2_line].vdp1_hires8, w);
 		} else {
 			memset(LB.spr, 0, sizeof(uint64_t) * w);
 		}
 
 		if (BGON & 0x30) {
 			memset(LB.lc, CurLCColor & 0x7F, rbg_w);
-			SetupRotVars(&LIB[vdp2_line], rbg_w);
+			SetupRotVars(&RLib[vdp2_line], rbg_w);
 			if (HRes & 0x2) {
 				for (int i = rbg_w - 1; i >= 0; i--) {
 					LB.lc[(i << 1) + 0] = LB.lc[(i << 1) + 1] = LB.lc[i];
@@ -2839,10 +2842,10 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 					special = MIXIT_SPECIAL_HIRES_CRAM12;
 				}
 			}
-			const bool composed = ComposeOn && !frame->interlaced && special != MIXIT_SPECIAL_GRAD && LIB[vdp2_line].vdp1_gpu && out_line < COMPOSE_LINES && w <= COMPOSE_WIDTH &&
+			const bool composed = ComposeOn && !frame->interlaced && special != MIXIT_SPECIAL_GRAD && RLib[vdp2_line].vdp1_gpu && out_line < COMPOSE_LINES && w <= COMPOSE_WIDTH &&
 				ComposeLine(out_line, vdp2_line, w, tvxo, xoffCompose, (int) out_line * scale - frame->y, rbgdualen, special, CCRTMD, CCMD, back_rgb24,
 					((border_ncf >> 16) & 0xFF) | (border_ncf & 0xFF00) | ((border_ncf & 0xFF) << 16));
-			if (ComposeOn && !composed && LIB[vdp2_line].vdp1_gpu) {
+			if (ComposeOn && !composed && RLib[vdp2_line].vdp1_gpu) {
 				atomic_fetch_add_explicit(&ComposeMissed, 1, memory_order_relaxed);
 			}
 			if (composed) {
@@ -2854,7 +2857,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 				// The layers' lines widened, then each row mixed with its own sprite row: the GPU's
 				// when it has the line (the rows shared out among the row threads), else the
 				// software's widened like the rest (one row mixed, the others copies of it).
-				const struct VDP2Rend_LIB* const lib = &LIB[vdp2_line];
+				const struct VDP2Rend_LIB* const lib = &RLib[vdp2_line];
 				const bool gpuSprites = lib->vdp1_hi && lib->vdp1_scale == scale && LIKELY(UserLayerEnableMask & (1u << 6));
 				const unsigned wide = w * scale;
 				HiRoom(scale);
@@ -2939,6 +2942,8 @@ enum {
 	COMMAND_SET_LEM,
 	COMMAND_SET_BUSYWAIT,
 	COMMAND_RESET,
+	COMMAND_FRAME,
+	COMMAND_END_FRAME,
 };
 
 struct WQ_Entry {
@@ -2965,6 +2970,17 @@ static bool DoWakeupIfNecessary;
 static bool RThreadStarted;
 static pthread_t RThread;
 
+// Frames: the frontend's, and the two drawn into while each is shown a frame late (FrameDelay), the
+// emulation then waiting only for the one before. The emulation's: the frame its lines go to, frames
+// ended; the thread's: frames drawn.
+static struct SatFrame* FrontFrame;
+static struct SatFrame LateFrame[2];
+static bool FrameDelay, DelayThis, DelayLast;
+static struct SatFrame* EmuFrame;
+static uint32_t FramesEnded;
+static unsigned LibHalf;
+static atomic_uint_least32_t FramesDrawn;
+
 static void SleepMS(unsigned ms)
 {
 	struct timespec t = { 0, (long) ms * 1000000 };
@@ -2973,6 +2989,7 @@ static void SleepMS(unsigned ms)
 
 static bool Threaded = true;
 static void RunCommand(const struct WQ_Entry* wqe);
+static void EndLines(unsigned first);
 
 static INLINE void WWQ(uint16_t command, uint32_t arg32, uint16_t arg16)
 {
@@ -3052,6 +3069,15 @@ static void RunCommand(const struct WQ_Entry* wqe)
 		case COMMAND_SET_BUSYWAIT:
 			DoBusyWait = wqe->Arg32;
 			break;
+		case COMMAND_FRAME:
+			frame = (wqe->Arg32 & 2) ? FrontFrame : &LateFrame[wqe->Arg32 & 1];
+			RLib = LIB + ((wqe->Arg32 & 1) << 8);
+			Clock28M = wqe->Arg16;
+			break;
+		case COMMAND_END_FRAME:
+			EndLines(wqe->Arg32);
+			atomic_fetch_add_explicit(&FramesDrawn, 1, memory_order_release);
+			break;
 		}
 }
 
@@ -3112,8 +3138,24 @@ void VDP2REND_SetVideoParams(bool caspect, int sls, int sle, bool show_h_oversca
 void VDP2REND_StartFrame(struct SatFrame* f, bool clock28m, int SurfInterlaceField)
 {
 	NextOutLine = 0;
-	Clock28M = clock28m;
-	frame = f;
+	const unsigned half = FramesEnded & 1;
+	DelayThis = FrameDelay && Threaded && f->scale <= 1 && !ComposeOn;
+	if (DelayThis) {
+		struct SatFrame* late = &LateFrame[half];
+		if (late->pitch != f->pitch || !late->pixels) {
+			free(late->pixels);
+			free(late->lineWidths);
+			late->pixels = calloc((size_t) f->pitch * 576, sizeof(uint32_t));
+			late->lineWidths = calloc(576, sizeof(int32_t));
+			late->pitch = f->pitch;
+		}
+		late->scale = f->scale;
+		DelayThis = late->pixels && late->lineWidths;
+	}
+	FrontFrame = f;
+	struct SatFrame* const frame = DelayThis ? &LateFrame[half] : f;
+	EmuFrame = frame;
+	LibHalf = half << 8;
 	if (SurfInterlaceField >= 0) {
 		frame->lineWidths[0] = 0;
 		frame->interlaced = true;
@@ -3130,18 +3172,21 @@ void VDP2REND_StartFrame(struct SatFrame* f, bool clock28m, int SurfInterlaceFie
 	frame->y = (LineVisFirst << frame->interlaced) * scale;
 	frame->w = 0;
 	frame->h = ((LineVisLast + 1 - LineVisFirst) << frame->interlaced) * scale;
+	WWQ(COMMAND_FRAME, half | (DelayThis ? 0 : 2), clock28m);
 }
 
-void VDP2REND_EndFrame(void)
+// On: each picture is shown a frame late, so the emulation doesn't wait for its last lines (only with
+// the drawing thread, and the CPU's sprites at 1x).
+void VDP2REND_SetFrameDelay(bool on)
 {
-	if (!frame) {
-		return;
-	}
-	while (UNLIKELY(atomic_load_explicit(&DrawCounter, memory_order_acquire) != 0)) {
-	}
-	WWQ(COMMAND_SET_BUSYWAIT, false, 0);
-	while (NextOutLine < VisibleLines) {
-		uint16_t out_line = NextOutLine;
+	FrameDelay = on;
+}
+
+// The frame's lines from first on that weren't drawn, black (the thread's).
+static void EndLines(unsigned first)
+{
+	for (unsigned l = first; l < VisibleLines; l++) {
+		uint16_t out_line = l;
 		if (frame->interlaced) {
 			out_line = (out_line << 1) | frame->field;
 		}
@@ -3151,23 +3196,66 @@ void VDP2REND_EndFrame(void)
 			target[0] = target[1] = target[2] = target[3] = MakeColor(0, 0, 0);
 			frame->lineWidths[out_line * scale + r] = 4;
 		}
-		NextOutLine++;
 	}
-	frame = NULL;
+}
+
+// A frame drawn a frame late, given to the frontend: its buffers, or when interlaced its lines copied
+// into the frontend's (the other field's stay).
+static void ShowLate(struct SatFrame* from, struct SatFrame* to)
+{
+	to->x = from->x;
+	to->y = from->y;
+	to->w = from->w;
+	to->h = from->h;
+	to->interlaced = from->interlaced;
+	to->field = from->field;
+	if (!from->interlaced) {
+		to->pixels = from->pixels;
+		to->lineWidths = from->lineWidths;
+		return;
+	}
+	to->lineWidths[0] = from->lineWidths[0];
+	for (unsigned l = 0; l < VisibleLines; l++) {
+		const unsigned row = (l << 1) | from->field;
+		const int32_t lw = from->lineWidths[row];
+		to->lineWidths[row] = lw;
+		const int32_t n = MIN(from->x + lw, from->pitch);
+		if (n > 0) {
+			memcpy(to->pixels + row * to->pitch, from->pixels + row * from->pitch, n * sizeof(uint32_t));
+		}
+	}
+}
+
+void VDP2REND_EndFrame(void)
+{
+	if (!EmuFrame) {
+		return;
+	}
+	WWQ(COMMAND_END_FRAME, NextOutLine, 0);
+	WWQ(COMMAND_SET_BUSYWAIT, false, 0);
+	FramesEnded++;
+	const uint32_t need = FramesEnded - DelayThis;
+	while (UNLIKELY((int32_t) (atomic_load_explicit(&FramesDrawn, memory_order_acquire) - need) < 0)) {
+	}
+	if (DelayThis && DelayLast) {
+		ShowLate(&LateFrame[FramesEnded & 1], FrontFrame);
+	}
+	DelayLast = DelayThis;
+	EmuFrame = NULL;
 }
 
 struct VDP2Rend_LIB* VDP2REND_GetLIB(unsigned line)
 {
-	return &LIB[line & 0xFF];
+	return &LIB[(line & 0xFF) | LibHalf];
 }
 
 void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool field)
 {
 	const unsigned bwthresh = VisibleLines - 48;
-	if (LIKELY(crt_line < VisibleLines) && frame) {
+	if (LIKELY(crt_line < VisibleLines) && EmuFrame) {
 		uint16_t out_line = crt_line;
-		if (frame->interlaced) {
-			out_line = (out_line << 1) | frame->field;
+		if (EmuFrame->interlaced) {
+			out_line = (out_line << 1) | EmuFrame->field;
 		}
 		const int32_t wdcq = atomic_fetch_add_explicit(&DrawCounter, 1, memory_order_release);
 		WWQ(COMMAND_DRAW_LINE, ((uint32_t) (uint16_t) vdp2_line << 16) | out_line, field);

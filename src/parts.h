@@ -8,7 +8,8 @@
 
 #include "sat.h"
 
-// What a frame gives back: the picture (32-bit XRGB) with each line's width, and the sound.
+// What a frame gives back: the picture (32-bit XRGB) with each line's width, and the sound. (pixels
+// and lineWidths can come back pointing at the core's own, kept until the next frame.)
 struct SatFrame {
 	uint32_t* pixels;
 	int pitch;            // pixels per row of the buffer

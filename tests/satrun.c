@@ -245,8 +245,8 @@ static void savePicture(const struct SatFrame* f, const char* path)
 {
 	int w = 0;
 	for (int y = f->y; y < f->y + f->h; y++) {
-		if (lineWidths[y] > w) {
-			w = lineWidths[y];
+		if (f->lineWidths[y] > w) {
+			w = f->lineWidths[y];
 		}
 	}
 	FILE* out = fopen(path, "wb");
@@ -258,9 +258,9 @@ static void savePicture(const struct SatFrame* f, const char* path)
 	}
 	fprintf(out, "P6 %d %d 255\n", w, f->h);
 	for (int y = f->y; y < f->y + f->h; y++) {
-		const uint32_t* row = pixels + y * f->pitch + f->x;
+		const uint32_t* row = f->pixels + y * f->pitch + f->x;
 		for (int x = 0; x < w; x++) {
-			uint32_t c = x < lineWidths[y] ? row[x] : 0;
+			uint32_t c = x < f->lineWidths[y] ? row[x] : 0;
 			uint8_t rgb[3] = { (uint8_t) (c >> 16), (uint8_t) (c >> 8), (uint8_t) c };
 			fwrite(rgb, 1, 3, out);
 		}
@@ -288,8 +288,8 @@ static uint64_t hashPicture(const struct SatFrame* f)
 {
 	uint64_t h = 1469598103934665603ULL;
 	for (int y = f->y; y < f->y + f->h; y++) {
-		const uint32_t* row = pixels + y * f->pitch + f->x;
-		for (int x = 0; x < lineWidths[y]; x++) {
+		const uint32_t* row = f->pixels + y * f->pitch + f->x;
+		for (int x = 0; x < f->lineWidths[y]; x++) {
 			h = (h ^ (row[x] & 0xFFFFFF)) * 1099511628211ULL;
 		}
 	}
@@ -425,6 +425,10 @@ int main(int argc, char** argv)
 	if (getenv("SATRUN_THREAD")) {
 		VDP2REND_SetThreaded(atoi(getenv("SATRUN_THREAD")));
 	}
+	// SATRUN_DELAY=1: each picture a frame late.
+	if (getenv("SATRUN_DELAY")) {
+		VDP2REND_SetFrameDelay(atoi(getenv("SATRUN_DELAY")));
+	}
 
 	const char* shots = getenv("SATRUN_SHOTS");
 	const char* at = getenv("SATRUN_AT");
@@ -518,6 +522,8 @@ int main(int argc, char** argv)
 		}
 		satTraceBus = (i == traceAt);
 		SMPC_SetPad(0, padAt(i));
+		f.pixels = pixels;
+		f.lineWidths = lineWidths;
 		satEmulateFrame(&f);
 		{
 			const struct Vdp2Compose* const comp = vdp1GlOn() ? VDP2REND_Compose() : NULL;
@@ -549,7 +555,7 @@ int main(int argc, char** argv)
 			savePicture(&f, path);
 		}
 		if (every && i % every == 0) {
-			printf("frame %5d pc %08x slave %08x picture %016llx (%dx%d) sound %016llx\n", i, CPU[0].PC, CPU[1].PC, (unsigned long long) hashPicture(&f), lineWidths[f.y], f.h, (unsigned long long) soundHash);
+			printf("frame %5d pc %08x slave %08x picture %016llx (%dx%d) sound %016llx\n", i, CPU[0].PC, CPU[1].PC, (unsigned long long) hashPicture(&f), f.lineWidths[f.y], f.h, (unsigned long long) soundHash);
 			fflush(stdout);
 		}
 	}
@@ -571,6 +577,8 @@ int main(int argc, char** argv)
 		int same = 0;
 		for (int i = stateAt + 1; i <= frames; i++) {
 			SMPC_SetPad(0, padAt(i));
+			f.pixels = pixels;
+			f.lineWidths = lineWidths;
 			satEmulateFrame(&f);
 			same += hashPicture(&f) == hashes[i];
 		}

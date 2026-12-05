@@ -170,6 +170,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "video", CHOICES({ "Show", NULL }, { "Crop", NULL }), "Show" },
 	{ "arq_sat_h_blend", "Horizontal Blend", NULL, "Softens dithering by blending neighbouring pixels.",
 		NULL, "video", CHOICES({ "Off", NULL }, { "On", NULL }), "Off" },
+	{ "arq_sat_video_delay", "Video Delay", NULL,
+		"1 Frame shows each picture a frame later, so the CPU doesn't wait for the backgrounds to finish drawing: "
+		"faster where they're heavy, at a frame more lag. Software renderer only.",
+		NULL, "video", CHOICES({ "Off", NULL }, { "1 Frame", NULL }), "Off" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 static struct retro_core_options_v2 options = { categories, optionDefinitions };
@@ -272,6 +276,7 @@ static uint8_t* readSystemFile(const char* name, size_t* size)
 static void applyVideoOptions(void)
 {
 	VDP2REND_SetVideoParams(true, 0, pal ? 287 : 239, !optionOn("arq_sat_h_overscan", "Crop"), optionOn("arq_sat_h_blend", "On"));
+	VDP2REND_SetFrameDelay(optionOn("arq_sat_video_delay", "1 Frame"));
 }
 
 // The cartridge's backup memory to and from <saves>/<game>.bcr.
@@ -684,7 +689,7 @@ static void picture(const struct SatFrame* f, int* w, int* h, bool copy)
 {
 	int width = 0;
 	for (int y = f->y; y < f->y + f->h; y++) {
-		width = MAX(width, lineWidths[y]);
+		width = MAX(width, f->lineWidths[y]);
 	}
 	if (width <= 4) {
 		width = 330;
@@ -695,9 +700,9 @@ static void picture(const struct SatFrame* f, int* w, int* h, bool copy)
 		return;
 	}
 	for (int y = 0; y < f->h; y++) {
-		const uint32_t* src = pixels + (f->y + y) * f->pitch + f->x;
+		const uint32_t* src = f->pixels + (f->y + y) * f->pitch + f->x;
 		uint32_t* dst = out + y * width;
-		const int lw = lineWidths[f->y + y];
+		const int lw = f->lineWidths[f->y + y];
 		if (lw == width) {
 			memcpy(dst, src, width * sizeof(uint32_t));
 		} else if (lw > 4) {

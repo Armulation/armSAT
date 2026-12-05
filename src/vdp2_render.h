@@ -83,6 +83,7 @@ void VDP2REND_Init(bool IsPAL);
 // The GPU's rows of the VDP1's line taken for the line's drawing (on the emulation's thread).
 void VDP2REND_Vdp1Hi(struct VDP2Rend_LIB* lib, int line, int width);
 void VDP2REND_SetThreaded(bool on);
+void VDP2REND_SetFrameDelay(bool on);
 void VDP2REND_SetVideoParams(bool caspect, int sls, int sle, bool show_h_overscan, bool dohblend);
 void VDP2REND_StartFrame(struct SatFrame* frame, bool clock28m, int SurfInterlaceField);
 void VDP2REND_EndFrame(void);
