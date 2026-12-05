@@ -28,6 +28,7 @@ bool sh2JitOn;
 uint8_t sh2CodeMap[0x80000];
 uint8_t sh2CodeSmc[0x1000];
 void (*sh2CodeDrop)(void);
+void (*sh2CodeKill)(uint32_t A, unsigned size, bool cpu);
 
 void sh2CodeChanged(void)
 {
@@ -37,11 +38,22 @@ void sh2CodeChanged(void)
 	}
 }
 
-void sh2CodeHit(uint32_t A)
+void sh2CodeWritten(uint32_t A, unsigned size)
 {
-	uint8_t* const n = &sh2CodeSmc[(A & 0xFFFFF) >> 8];
-	*n += *n < 255;
-	sh2CodeChanged();
+	if (sh2CodeKill) {
+		sh2CodeKill(A, size, false);
+	} else {
+		sh2CodeChanged();
+	}
+}
+
+void sh2CodeHit(uint32_t A, unsigned size)
+{
+	if (sh2CodeKill) {
+		sh2CodeKill(A, size, true);
+	} else {
+		sh2CodeChanged();
+	}
 }
 
 #if defined(__aarch64__) || (defined(__x86_64__) && __has_include("../arqulators/emit/x64/emit.h"))
@@ -182,8 +194,12 @@ static void chunkAt(a64ins* base)
 }
 
 // Room for another block here, or in the next chunk (false: the buffer is full).
+static bool blocksRoom(void);
 static bool chunkRoom(bool move)
 {
+	if (!blocksRoom()) {
+		return false;
+	}
 	if (CodeNext + (64u << 10) / sizeof(a64ins) <= HotEnd && ColdNext + (128u << 10) / sizeof(a64ins) <= ColdEnd) {
 		return true;
 	}
@@ -719,8 +735,9 @@ struct Link {
 	uint32_t pc, pid, pif;
 	int32_t next;
 	uint8_t which;
+	bool patched;
 };
-enum { LINKS = 1 << 16, LINK_HEADS = 1 << 12 };
+enum { LINKS = 1 << 17, LINK_HEADS = 1 << 14 };
 static struct Link Links[LINKS];
 static int32_t LinkHeads[LINK_HEADS];
 static int32_t LinkCount = -1;
@@ -749,6 +766,36 @@ static void linkBranch(a64ins* site, const void* to)
 	StatLinks++;
 }
 
+// A link site back to what a64_link_site wrote (on into the chain's lookup).
+static void linkUndo(a64ins* site)
+{
+#if defined(__x86_64__)
+	static const uint8_t nop5[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
+	memcpy(site, nop5, sizeof(nop5));
+#else
+	*site = 0xD503201F;
+	__builtin___clear_cache((char*) site, (char*) (site + 1));
+#endif
+}
+
+// A link noted (patched: already branching to its block); false if there's no room for it.
+static bool linkAdd(a64ins* site, unsigned which, uint32_t pc, uint32_t pid, uint32_t pif, bool patched)
+{
+	if (LinkCount < 0 || LinkCount >= LINKS) {
+		return false;
+	}
+	struct Link* l = &Links[LinkCount];
+	l->site = site;
+	l->pc = pc;
+	l->pid = pid;
+	l->pif = pif;
+	l->which = which;
+	l->patched = patched;
+	l->next = LinkHeads[TABLE_INDEX(pc) & (LINK_HEADS - 1)];
+	LinkHeads[TABLE_INDEX(pc) & (LINK_HEADS - 1)] = LinkCount++;
+	return true;
+}
+
 // A block was compiled: the places waiting for it branch to it.
 // Where a link goes in a block: past the check of IBuffer of one entered at PC & 2 (Ic).
 static size_t IcEntryLen;
@@ -762,16 +809,231 @@ static void linksResolve(unsigned which, const struct Entry* en)
 	if (LinkCount < 0 || !en->fast) {
 		return;
 	}
-	int32_t* at = &LinkHeads[TABLE_INDEX(en->pc) & (LINK_HEADS - 1)];
-	while (*at >= 0) {
-		struct Link* l = &Links[*at];
-		if (l->which == which && l->pc == en->pc && l->pid == en->pipe_id && l->pif == en->pipe_if) {
+	for (int32_t i = LinkHeads[TABLE_INDEX(en->pc) & (LINK_HEADS - 1)]; i >= 0; i = Links[i].next) {
+		struct Link* l = &Links[i];
+		if (!l->patched && l->which == which && l->pc == en->pc && l->pid == en->pipe_id && l->pif == en->pipe_if) {
 			linkBranch(l->site, linkTarget(en));
-			*at = l->next;
-		} else {
-			at = &l->next;
+			l->patched = true;
 		}
 	}
+}
+
+// ---- Blocks kept (as the dynarecs of Yabause's forks and armGBA do): a write over a block's
+// instructions takes out only that block (its entry and the links into it), and a block wanted again
+// whose instructions are unchanged is taken back instead of compiled anew. Its room is reused at
+// the next flush.
+struct Blk {
+	void* code;
+	void* fast;
+	uint32_t pc, pid, pif;
+	uint32_t lo, hi;  // its first and last word (the code map's marks, with the marks after)
+	uint32_t src;     // in SrcPool: the words lo..hi, then each mark's address and word
+	uint8_t nmarks, which;
+	bool live, noFetch;
+	bool byCpu;       // taken out by an SH-2's write
+	int32_t next;     // the next block in its key's list
+};
+enum { BLKS = 1 << 17, BLK_HEADS = 1 << 14, SRC_POOL = 1 << 21, MEMBERS = 1 << 19, REGIONS = 0x1000 };
+static struct Blk Blks[BLKS];
+static int32_t BlkCount, BlkHeads[BLK_HEADS];
+static uint32_t SrcPool[SRC_POOL], SrcUsed;
+// By 256 bytes of the high work RAM (as sh2CodeSmc): the code-map blocks with a word there.
+static struct {
+	int32_t blk, next;
+} Members[MEMBERS];
+static int32_t MemberCount, RegionHeads[REGIONS];
+
+static uint16_t wordAt(uint32_t A);
+
+#define BLK_HASH(which, pc) ((TABLE_INDEX(pc) ^ ((which) << 13)) & (BLK_HEADS - 1))
+
+static void blocksReset(void)
+{
+	BlkCount = 0;
+	SrcUsed = 0;
+	MemberCount = 0;
+	for (unsigned i = 0; i < BLK_HEADS; i++) {
+		BlkHeads[i] = -1;
+	}
+	for (unsigned i = 0; i < REGIONS; i++) {
+		RegionHeads[i] = -1;
+	}
+}
+
+static bool blocksRoom(void)
+{
+	return BlkCount < BLKS && SrcUsed + 8 * BLOCK_MAX + 32 <= SRC_POOL && MemberCount + 2 * BLOCK_MAX + 16 <= MEMBERS && LinkCount + 4 * BLOCK_MAX <= LINKS;
+}
+
+static uint32_t blkMark(const struct Blk* b, unsigned i)
+{
+	return SrcPool[b->src + ((b->hi - b->lo) >> 1) + 1 + 2 * i];
+}
+
+// The code map counts the live blocks that use a word (from 255 on, for good).
+static void blkCountWord(uint32_t a, int d)
+{
+	uint8_t* const n = &sh2CodeMap[(a & 0xFFFFF) >> 1];
+	if (*n != 255 && (d > 0 || *n)) {
+		*n += d;
+	}
+}
+
+static void blkCount(const struct Blk* b, int d)
+{
+	for (uint32_t a = b->lo; a <= b->hi; a += 2) {
+		blkCountWord(a, d);
+	}
+	for (unsigned i = 0; i < b->nmarks; i++) {
+		blkCountWord(blkMark(b, i), d);
+	}
+}
+
+// Whether a word of the high work RAM (its offset) is one the block was compiled from.
+static bool blkUses(const struct Blk* b, uint32_t off)
+{
+	if (((off - b->lo) & 0xFFFFF) <= ((b->hi - b->lo) & 0xFFFFF)) {
+		return true;
+	}
+	for (unsigned i = 0; i < b->nmarks; i++) {
+		if (((blkMark(b, i) ^ off) & 0xFFFFE) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void blkJoin(int32_t id, uint32_t a)
+{
+	const uint32_t r = (a & 0xFFFFF) >> 8;
+	if (RegionHeads[r] < 0 || Members[RegionHeads[r]].blk != id) {
+		Members[MemberCount].blk = id;
+		Members[MemberCount].next = RegionHeads[r];
+		RegionHeads[r] = MemberCount++;
+	}
+}
+
+static void blockKeep(unsigned which, const struct Sh2* c, uint32_t lo, uint32_t hi, const uint32_t* marks, unsigned nmarks, bool noFetch, void* code, void* fast)
+{
+	const int32_t id = BlkCount++;
+	struct Blk* b = &Blks[id];
+	b->code = code;
+	b->fast = fast;
+	b->pc = c->PC;
+	b->pid = c->Pipe_ID;
+	b->pif = c->Pipe_IF;
+	b->lo = lo;
+	b->hi = hi;
+	b->src = SrcUsed;
+	b->nmarks = nmarks;
+	b->which = which;
+	b->live = true;
+	b->noFetch = noFetch;
+	b->byCpu = false;
+	for (uint32_t a = lo; a <= hi; a += 2) {
+		SrcPool[SrcUsed++] = wordAt(a);
+	}
+	for (unsigned i = 0; i < nmarks; i++) {
+		SrcPool[SrcUsed++] = marks[i];
+		SrcPool[SrcUsed++] = wordAt(marks[i]);
+	}
+	b->next = BlkHeads[BLK_HASH(which, b->pc)];
+	BlkHeads[BLK_HASH(which, b->pc)] = id;
+	if (noFetch) {
+		// (With the word past the last instruction, a delay slot or what the end's state carries.)
+		for (uint32_t a = lo; a <= hi; a += 2) {
+			blkJoin(id, a);
+		}
+		for (unsigned i = 0; i < nmarks; i++) {
+			blkJoin(id, marks[i]);
+		}
+		blkCount(b, 1);
+	}
+}
+
+static void blkKill(struct Blk* b, bool cpu)
+{
+	b->live = false;
+	b->byCpu = cpu;
+	struct Entry* en = &Table[b->which][TABLE_INDEX(b->pc)];
+	if (en->code == b->code) {
+		en->code = NULL;
+		en->fast = NULL;
+		en->seen = 0;
+		en->tried = false;
+	}
+	for (int32_t i = LinkHeads[TABLE_INDEX(b->pc) & (LINK_HEADS - 1)]; i >= 0; i = Links[i].next) {
+		struct Link* l = &Links[i];
+		if (l->patched && l->which == b->which && l->pc == b->pc && l->pid == b->pid && l->pif == b->pif) {
+			linkUndo(l->site);
+			l->patched = false;
+		}
+	}
+}
+
+// The code map's: a write over words blocks were compiled from (before it's made).
+static void codeKill(uint32_t A, unsigned size, bool cpu)
+{
+	const uint32_t w0 = A & 0xFFFFE, w1 = (A + size - 1) & 0xFFFFE;
+	bool any = false;
+	for (uint32_t r = w0 >> 8; r <= w1 >> 8; r++) {
+		for (int32_t m = RegionHeads[r]; m >= 0; m = Members[m].next) {
+			struct Blk* b = &Blks[Members[m].blk];
+			if (b->live && (blkUses(b, w0) || blkUses(b, w1))) {
+				blkKill(b, cpu);
+				blkCount(b, -1);
+				any = true;
+			}
+		}
+	}
+	if (any) {
+		CPU[0].jit_drop = CPU[1].jit_drop = 1;
+		StatDrops++;
+	}
+}
+
+// Whether a block from A0 is compiled without comparing its instructions with memory as it runs.
+static bool smcNear(uint32_t A, uint32_t n);
+static bool noFetchAt(uint32_t A0)
+{
+	// (Code an SH-2 keeps writing over gets the compare back.)
+	return (A0 & 0x07F00000) == 0x06000000 && !smcNear(A0, BLOCK_MAX * 2 + 8);
+}
+
+// A kept block for this CPU's state whose instructions are unchanged (NULL: none).
+static void* blockAgain(const struct Sh2* c, unsigned which, void** fast)
+{
+	for (int32_t i = BlkHeads[BLK_HASH(which, c->PC)]; i >= 0; i = Blks[i].next) {
+		struct Blk* b = &Blks[i];
+		if (b->which != which || b->pc != c->PC || b->pid != c->Pipe_ID || b->pif != c->Pipe_IF || b->noFetch != noFetchAt(b->lo)) {
+			continue;
+		}
+		const uint32_t* src = &SrcPool[b->src];
+		bool same = true;
+		for (uint32_t a = b->lo; same && a <= b->hi; a += 2) {
+			same = *src++ == wordAt(a);
+		}
+		for (unsigned k = 0; same && k < b->nmarks; k++, src += 2) {
+			same = src[1] == wordAt(src[0]);
+		}
+		if (!same) {
+			// (An SH-2 wrote other instructions over it and they run: code that changes itself, by
+			// 256 bytes as sh2CodeSmc counts it.)
+			if (b->byCpu) {
+				b->byCpu = false;
+				uint8_t* const n = &sh2CodeSmc[(b->lo & 0xFFFFF) >> 8];
+				*n += *n < 255;
+			}
+			continue;
+		}
+		if (!b->live && b->noFetch) {
+			blkCount(b, 1);
+		}
+		b->live = true;
+		*fast = b->fast;
+		return b->code;
+	}
+	return NULL;
 }
 
 // The code map's: a write over compiled code. No block is found again, and a running one leaves at
@@ -781,6 +1043,7 @@ static void dropCode(void)
 {
 	memset(Table, 0, sizeof(Table));
 	linksReset();
+	blocksReset();
 	CPU[0].jit_drop = CPU[1].jit_drop = 1;
 	StatDrops++;
 }
@@ -800,12 +1063,14 @@ void sh2JitInit(const int32_t* next_event_ts)
 	Lean = SH2_MODE == SH2_MODE_FASTEST;
 	Ic = SH2_MODE == SH2_MODE_BALANCED;
 	sh2CodeDrop = dropCode;
+	sh2CodeKill = codeKill;
 	memset(sh2CodeMap, 0, sizeof(sh2CodeMap));
 	memset(sh2CodeSmc, 0, sizeof(sh2CodeSmc));
 	makeStubs();
 	chunkAt(CodeBlocks);
 	memset(Table, 0, sizeof(Table));
 	linksReset();
+	blocksReset();
 	for (unsigned w = 0; w < 2; w++) {
 		CPU[w].jit_table = Table[w];
 		CPU[w].jit_resume = NULL;
@@ -1338,17 +1603,9 @@ static void emitChainOrExit(struct Ctx* x, uint32_t pc, unsigned what, const str
 		const struct Entry* en = &Table[x->which][TABLE_INDEX(pc)];
 		a64ins* const site = a64_link_site(e);
 		if (!e->full) {
-			if (en->fast && en->pc == pc && en->pipe_id == pid && en->pipe_if == pif) {
+			const bool now = en->fast && en->pc == pc && en->pipe_id == pid && en->pipe_if == pif;
+			if (linkAdd(site, x->which, pc, pid, pif, now) && now) {
 				linkBranch(site, linkTarget(en));
-			} else if (LinkCount >= 0 && LinkCount < LINKS) {
-				struct Link* l = &Links[LinkCount];
-				l->site = site;
-				l->pc = pc;
-				l->pid = pid;
-				l->pif = pif;
-				l->which = x->which;
-				l->next = LinkHeads[TABLE_INDEX(pc) & (LINK_HEADS - 1)];
-				LinkHeads[TABLE_INDEX(pc) & (LINK_HEADS - 1)] = LinkCount++;
 			}
 		}
 	}
@@ -2457,7 +2714,9 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		StatFlushes++;
 		chunkAt(CodeBlocks);
 		memset(Table, 0, sizeof(Table));
+		memset(sh2CodeMap, 0, sizeof(sh2CodeMap));
 		linksReset();
+		blocksReset();
 	}
 	const uint32_t A0 = c->PC - 4;
 	if (!compilableAddr(A0) || (c->Pipe_ID >> 16) != (uint32_t) Decode[(uint16_t) c->Pipe_ID] << 8 || Decode[(uint16_t) c->Pipe_ID] >= 0x80) {
@@ -2476,8 +2735,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 	x.e.end = HotEnd;
 	x.cold.p = ColdNext;
 	x.cold.end = ColdEnd;
-	// (A game that keeps writing over its code gets the compare back.)
-	x.noFetch = StatDrops < 256 && (A0 & 0x07F00000) == 0x06000000 && !smcNear(A0, BLOCK_MAX * 2 + 8);
+	x.noFetch = noFetchAt(A0);
 	x.icSeen.n = 0;
 	const int32_t link0 = LinkCount;
 	a64ins* const start = CodeNext;
@@ -2805,15 +3063,6 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 		linksRollback(link0);
 		return NULL;
 	}
-	if (x.noFetch) {
-		// (With the word past the last instruction, a delay slot or what the end's state carries.)
-		for (uint32_t a = A0; a <= A + 2; a += 2) {
-			sh2CodeMap[(a & 0xFFFFF) >> 1] = 1;
-		}
-		for (unsigned i = 0; i < x.nmarks; i++) {
-			sh2CodeMap[(x.marks[i] & 0xFFFFF) >> 1] = 1;
-		}
-	}
 	__builtin___clear_cache((char*) start, (char*) e->p);
 	__builtin___clear_cache((char*) ColdNext, (char*) x.cold.p);
 	StatBytes += (uintptr_t) e->p - (uintptr_t) start + (uintptr_t) x.cold.p - (uintptr_t) ColdNext;
@@ -2827,6 +3076,7 @@ static void* compile(struct Sh2* c, unsigned which, void** fast)
 			printf("dumped block at %08x (%u instructions, main path %u bytes)\n", A0, count, (unsigned) ((uintptr_t) x.thunkStart - (uintptr_t) start));
 		}
 	}
+	blockKeep(which, c, A0, A + 2, x.marks, x.noFetch ? x.nmarks : 0, x.noFetch, start, x.fastEntry);
 	CodeNext = e->p;
 	ColdNext = x.cold.p;
 	StatBlocks++;
@@ -2873,7 +3123,10 @@ static struct Entry* lookupOrCompile(struct Sh2* c, unsigned which, bool mayFlus
 		}
 		en->tried = true;
 		void* fast = NULL;
-		en->code = compile(c, which, &fast);
+		en->code = blockAgain(c, which, &fast);
+		if (!en->code) {
+			en->code = compile(c, which, &fast);
+		}
 		en->fast = en->code ? fast : NULL;
 		linksResolve(which, en);
 		return en->code ? en : NULL;

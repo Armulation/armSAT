@@ -269,14 +269,15 @@ void sh2StateAction(struct Sh2* c, SH2_STATE* sm, bool load);
 
 // Where the recompiler's code came from in the cached RAM (the Saturn's high work RAM) (a byte per word, nonzero where a
 // compiled block took its instructions), so a write there drops the code; and, by 256 bytes, how
-// often an SH-2 has written over its code there (code that changes itself is compiled to compare
-// its instructions with memory as it runs instead).
+// often code an SH-2 wrote over has run again changed (code that changes itself is compiled to
+// compare its instructions with memory as it runs instead).
 extern uint8_t sh2CodeMap[0x80000];
 extern uint8_t sh2CodeSmc[0x1000];
 enum { SH2_CODE_SMC = 3 };
 extern void (*sh2CodeDrop)(void);
 void sh2CodeChanged(void);
-void sh2CodeHit(uint32_t A);
+void sh2CodeWritten(uint32_t A, unsigned size);
+void sh2CodeHit(uint32_t A, unsigned size);
 // A write to RAM the SH-2s may run from (the machine calls these): the lines noted in its cache set go for both SH-2s when they may be the one
 // written (sh2.h ic_ok, ic_way; compared by the work RAM's offset).
 extern uint32_t* sh2IcOk[2];
@@ -307,14 +308,14 @@ static INLINE void sh2CodeWrite(uint32_t A, unsigned size)
 {
 	sh2IcWrite(A);
 	if (UNLIKELY(sh2CodeMap[(A & 0xFFFFF) >> 1] | sh2CodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
-		sh2CodeChanged();
+		sh2CodeWritten(A, size);
 	}
 }
 static INLINE void sh2CodeWriteCpu(uint32_t A, unsigned size)
 {
 	sh2IcWrite(A);
 	if (UNLIKELY(sh2CodeMap[(A & 0xFFFFF) >> 1] | sh2CodeMap[((A + size - 1) & 0xFFFFF) >> 1])) {
-		sh2CodeHit(A);
+		sh2CodeHit(A, size);
 	}
 }
 
