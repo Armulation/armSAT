@@ -143,14 +143,33 @@ enum {
 
 static unsigned WinPieces[5];
 
+// What a line's drawing takes from the line-by-line state, filled in order on the drawing thread
+// (Line). The thread drawing a line reads it through PL: Line, or the second thread's copy.
+struct LineIn {
+	uint32_t CurXScrollIF[2], CurYScrollIF[2];
+	uint16_t CurXCoordInc[2];
+	uint32_t MosEff_YCoordAccum[2];
+	uint16_t MosEff_NBG23_YCounter[2];
+	uint16_t CurBackColor, CurLCColor;
+	struct {
+		uint16_t CurXStart, CurXEnd;
+		bool YMet;
+	} Window[2];
+	unsigned WinPieces[5];
+	uint16_t vcscr[2][88 + 1 + 1];  // + 1 for fine x scroll != 0, + 1 for FetchVCScroll's pointer
+	uint8_t SpriteCCLUT[8];
+	uint8_t SpriteCC3Mask;
+};
+static struct LineIn Line;
+static _Thread_local const struct LineIn* PLp;
+#define PL (*PLp)
+
 static uint8_t SpriteCCCond;
 static uint8_t SpriteCCNum;
 static uint8_t SPCTL_Low;
 static uint16_t SDCTL;
 static uint8_t SpritePrioNum[8];
 static uint8_t SpriteCCRatio[8];
-static uint8_t SpriteCCLUT[8];  // Temporary optimization data
-static uint8_t SpriteCC3Mask;   // Temporary optimization data
 
 static uint8_t CRAMAddrOffs_NBG[4];
 static uint8_t CRAMAddrOffs_RBG0;
@@ -354,15 +373,13 @@ struct RotVars {
 	struct TileFetcher tf;
 };
 
-static struct {
+// A line's layers as they're drawn: the drawing thread's (or the emulation's, drawing inline) and
+// the second thread's, each reached through its own LBuf.
+struct LineBuffers {
 	uint64_t spr[704];
 	uint64_t rbg0[704];
 	union {
 		uint64_t nbg[4][8 + 704 + 8];
-		struct {
-			uint8_t dummy[sizeof(uint64_t) * 4 * (8 + 704 + 8) / 2];
-			uint16_t vcscr[2][88 + 1 + 1];  // + 1 for fine x scroll != 0, + 1 for FetchVCScroll's pointer
-		};
 		struct {
 			uint8_t rotdummy[sizeof(uint64_t) * 4 * (8 + 704 + 8) / 4];
 			uint8_t rotabsel[352];  // Also scratch in T_DrawRBG() for mosaic
@@ -371,7 +388,10 @@ static struct {
 		};
 	};
 	_Alignas(16) uint8_t lc[704];
-} LB;
+};
+static struct LineBuffers LineBuf[2];
+static _Thread_local struct LineBuffers* LBuf;
+#define LB (*LBuf)
 
 enum {
 	LAYER_NBG0 = 0,
@@ -904,8 +924,8 @@ static INLINE void GetCWV(const uint8_t ctrl, const bool* const xmet, bool* cwv)
 	for (unsigned swinput = 0; swinput < 2; swinput++) {
 		bool wval[2];
 		bool swval;
-		wval[0] = (w_enable[0] ? ((xmet[0] & Window[0].YMet) ^ w_area[0]) : logic);
-		wval[1] = (w_enable[1] ? ((xmet[1] & Window[1].YMet) ^ w_area[1]) : logic);
+		wval[0] = (w_enable[0] ? ((xmet[0] & PL.Window[0].YMet) ^ w_area[0]) : logic);
+		wval[1] = (w_enable[1] ? ((xmet[1] & PL.Window[1].YMet) ^ w_area[1]) : logic);
 		swval = sw_enable ? (swinput ^ sw_area) : logic;
 		if (logic) {
 			cwv[swinput] = wval[0] & wval[1] & swval;
@@ -920,16 +940,16 @@ static void GetWinRotAB(void)
 	unsigned x = 0;
 	for (unsigned piece = 0; piece < 5; piece++) {
 		bool xmet[2];
-		xmet[0] = ((x >= Window[0].CurXStart) & (x <= Window[0].CurXEnd));
-		xmet[1] = ((x >= Window[1].CurXStart) & (x <= Window[1].CurXEnd));
+		xmet[0] = ((x >= PL.Window[0].CurXStart) & (x <= PL.Window[0].CurXEnd));
+		xmet[1] = ((x >= PL.Window[1].CurXStart) & (x <= PL.Window[1].CurXEnd));
 		bool cwv[2];
 		GetCWV(WinControl[WINLAYER_ROTPARAM], xmet, cwv);
 		if (HRes & 0x2) {
-			for (; LIKELY(x < WinPieces[piece]); x += 2) {
+			for (; LIKELY(x < PL.WinPieces[piece]); x += 2) {
 				LB.rotabsel[x >> 1] = cwv[(LB.spr[x] >> PIX_SWBIT_SHIFT) & 1];
 			}
 		} else {
-			for (; LIKELY(x < WinPieces[piece]); x++) {
+			for (; LIKELY(x < PL.WinPieces[piece]); x++) {
 				LB.rotabsel[x] = cwv[(LB.spr[x] >> PIX_SWBIT_SHIFT) & 1];
 			}
 		}
@@ -941,8 +961,8 @@ static void ApplyWin(const unsigned wlayer, uint64_t* buf)
 	unsigned x = 0;
 	for (unsigned piece = 0; piece < 5; piece++) {
 		bool xmet[2];
-		xmet[0] = ((x >= Window[0].CurXStart) & (x <= Window[0].CurXEnd));
-		xmet[1] = ((x >= Window[1].CurXStart) & (x <= Window[1].CurXEnd));
+		xmet[0] = ((x >= PL.Window[0].CurXStart) & (x <= PL.Window[0].CurXEnd));
+		xmet[1] = ((x >= PL.Window[1].CurXStart) & (x <= PL.Window[1].CurXEnd));
 		bool cwv[2];
 		bool cc_cwv[2];
 		GetCWV(WinControl[wlayer], xmet, cwv);
@@ -950,15 +970,15 @@ static void ApplyWin(const unsigned wlayer, uint64_t* buf)
 		if (!((cwv[0] ^ cwv[1]) | (cc_cwv[0] ^ cc_cwv[1]))) {
 			// Fast path (no sprite window, or it wouldn't have an effect in this piece)
 			if (cwv[0]) {
-				for (; LIKELY(x < WinPieces[piece]); x++) {
+				for (; LIKELY(x < PL.WinPieces[piece]); x++) {
 					buf[x] &= ~(uint64_t) 0xFFFFFFFF;
 				}
 			} else if (cc_cwv[0]) {
-				for (; LIKELY(x < WinPieces[piece]); x++) {
+				for (; LIKELY(x < PL.WinPieces[piece]); x++) {
 					buf[x] &= ~(uint64_t) (1u << PIX_CCE_SHIFT);
 				}
 			}
-			x = WinPieces[piece];
+			x = PL.WinPieces[piece];
 		} else {
 			uint64_t masks[2];
 			for (unsigned i = 0; i < 2; i++) {
@@ -971,7 +991,7 @@ static void ApplyWin(const unsigned wlayer, uint64_t* buf)
 				}
 				masks[i] = m;
 			}
-			for (; LIKELY(x < WinPieces[piece]); x++) {
+			for (; LIKELY(x < PL.WinPieces[piece]); x++) {
 				buf[x] &= masks[(LB.spr[x] >> PIX_SWBIT_SHIFT) & 1];
 			}
 		}
@@ -1036,7 +1056,7 @@ static void FetchVCScroll(const unsigned w)
 			// NBG0
 			if (vcon[0]) {
 				if (cyc == 3) {
-					LB.vcscr[0][tile] = ((base[0] + tmp[0]) >> 8);
+					Line.vcscr[0][tile] = ((base[0] + tmp[0]) >> 8);
 				}
 				if (cyc == 3) {
 					tmp[0] = VCLast[0];
@@ -1051,7 +1071,7 @@ static void FetchVCScroll(const unsigned w)
 			// NBG1
 			if (vcon[1]) {
 				if (cyc == 4) {
-					LB.vcscr[1][tile] = ((base[1] + tmp[1]) >> 8);
+					Line.vcscr[1][tile] = ((base[1] + tmp[1]) >> 8);
 				}
 				if (cyc == 4) {
 					tmp[1] = VCLast[1];
@@ -1167,9 +1187,9 @@ static INLINE void T_DrawNBG(const bool TA_bmen, const unsigned TA_bpp, const bo
 	tfStart(&tf, false, n, TA_bmen, (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);
 	MakeSFCodeLUT(TA_PrioMode, TA_CCMode, n, sfcode_lut);
 
-	xc = CurXScrollIF[n];
-	iy = (CurYScrollIF[n] + MosEff_YCoordAccum[n]) >> 8;
-	xcinc = CurXCoordInc[n];
+	xc = PL.CurXScrollIF[n];
+	iy = (PL.CurYScrollIF[n] + PL.MosEff_YCoordAccum[n]) >> 8;
+	xcinc = PL.CurXCoordInc[n];
 
 	// Map: 2x2 planes; plane: 1x1, 2x1 or 2x2 pages; page: 64x64 cells; character: 1x1 or 2x2 cells;
 	// cell: 8x8 dots.
@@ -1177,7 +1197,7 @@ static INLINE void T_DrawNBG(const bool TA_bmen, const unsigned TA_bpp, const bo
 	if (((ZMCTL >> (n << 3)) & 0x3) && VCSEn) {
 		for (unsigned i = 0; LIKELY(i < w); i++) {
 			const uint32_t ix = xc >> 8;
-			iy = LB.vcscr[n][i >> 3];
+			iy = PL.vcscr[n][i >> 3];
 			tfFetch(&tf, false, TA_bpp, TA_bmen, ix, iy);
 			bgbuf[i] = MakeNBGRBGPix(&tf, TA_bmen, TA_bpp, TA_isrgb, TA_igntp, TA_PrioMode, TA_CCMode, pix_base_or, sfcode_lut, ix, iy);
 			xc += xcinc;
@@ -1188,7 +1208,7 @@ static INLINE void T_DrawNBG(const bool TA_bmen, const unsigned TA_bpp, const bo
 			if ((ix >> 3) != prev_ix) {
 				prev_ix = ix >> 3;
 				if (VCSEn) {
-					iy = LB.vcscr[n][(i + 7) >> 3];
+					iy = PL.vcscr[n][(i + 7) >> 3];
 				}
 				tfFetch(&tf, false, TA_bpp, TA_bmen, ix, iy);
 			}
@@ -1235,7 +1255,7 @@ static INLINE void T_DrawNBG23(const unsigned TA_bpp, const bool TA_igntp, const
 	int16_t sfcode_lut[8];
 	unsigned tc = 1 + (w >> 3);
 	const unsigned xscr = XScrollI[n];
-	const unsigned yscr = MosEff_NBG23_YCounter[n & 1];
+	const unsigned yscr = PL.MosEff_NBG23_YCounter[n & 1];
 	unsigned tx;
 
 	tf.CRAOffs = CRAMAddrOffs_NBG[n] << 8;
@@ -1618,9 +1638,9 @@ static bool ComposeLine(const unsigned out_line, const unsigned vdp2_line, const
 		PalDirty = false;
 	}
 	const uint64_t* const src[5] = { LB.nbg[3] + 8, LB.nbg[2] + 8, LB.nbg[1] + 8, LB.nbg[0] + 8, LB.rbg0 };
-	unsigned layersNeeded = SpriteCC3Mask != 0;
+	unsigned layersNeeded = PL.SpriteCC3Mask != 0;
 	for (unsigned i = 0; i < 8; i++) {
-		layersNeeded |= SpriteCCLUT[i] != 0;
+		layersNeeded |= PL.SpriteCCLUT[i] != 0;
 	}
 	// The line mixed without its sprites (most of the picture's pixels need no more), and what a
 	// sprite pixel has to beat at each place.
@@ -1693,7 +1713,7 @@ static bool ComposeLine(const unsigned out_line, const unsigned vdp2_line, const
 	uint32_t prio = 0, lut = 0, ratio[2] = { 0, 0 };
 	for (unsigned i = 0; i < 8; i++) {
 		prio |= (uint32_t) (SpritePrioNum[i] & 7) << (i * 3);
-		lut |= (uint32_t) (SpriteCCLUT[i] ? 1 : 0) << i;
+		lut |= (uint32_t) (PL.SpriteCCLUT[i] ? 1 : 0) << i;
 		ratio[i >> 2] |= (uint32_t) (SpriteCCRatio[i] & 0x1F) << ((i & 3) * 5);
 	}
 	float* p = Comp.params[out_line];
@@ -1702,7 +1722,7 @@ static bool ComposeLine(const unsigned out_line, const unsigned vdp2_line, const
 	p[2] = (float) (vdp2_line & 0xFF);
 	p[3] = (float) ((unsigned) rbgdualen | special << 1 | (unsigned) CCRTMD << 4 | (unsigned) CCMD << 5 | ((HRes & 0x2) >> 1) << 6 | ((SDCTL >> 8) & 1) << 7 |
 		(unsigned) spriteOn << 8 | ((SPCTL_Low >> 4) & 1) << 9 | ((SPCTL_Low >> 5) & 1) << 10 | ((type >> 3) & 1) << 11 | (unsigned) (type >= 2 && type <= 7) << 12 |
-		(unsigned) (SpriteCC3Mask != 0) << 13);
+		(unsigned) (PL.SpriteCC3Mask != 0) << 13);
 	p[4] = (float) ((unsigned) CRAMAddrOffs_Sprite << 8);
 	p[5] = (float) spix_base_or;
 	p[6] = (float) (fields[type].prShift | fields[type].prMask << 8 | fields[type].ccShift << 12 | fields[type].ccMask << 16);
@@ -1713,7 +1733,7 @@ static bool ComposeLine(const unsigned out_line, const unsigned vdp2_line, const
 	p[11] = (float) lut;
 	p[12] = (float) (back_rgb24 & 0xFFFFFF);
 	p[13] = (float) (back_low | (uint32_t) BackCCRatio << 8);
-	p[14] = (float) (ColorCache[(CurLCColor & ~0x7F) + LB.lc[0]] & 0xFFFFFF);
+	p[14] = (float) (ColorCache[(PL.CurLCColor & ~0x7F) + LB.lc[0]] & 0xFFFFFF);
 	p[15] = (float) (((CCCTL >> 5) & 1) | (uint32_t) LineColorCCRatio << 8);
 	for (unsigned ab = 0; ab < 2; ab++) {
 		for (unsigned c = 0; c < 3; c++) {
@@ -1725,11 +1745,11 @@ static bool ComposeLine(const unsigned out_line, const unsigned vdp2_line, const
 	p[24] = (float) xoff;
 	p[25] = (float) lineTop;
 	p[26] = (float) out_line;
-	p[27] = (float) Window[0].CurXStart;
-	p[28] = (float) Window[0].CurXEnd;
-	p[29] = (float) Window[1].CurXStart;
-	p[30] = (float) Window[1].CurXEnd;
-	p[31] = (float) ((unsigned) Window[0].YMet | (unsigned) Window[1].YMet << 1 | (unsigned) WinControl[WINLAYER_SPRITE] << 8 | (unsigned) WinControl[WINLAYER_CC] << 16);
+	p[27] = (float) PL.Window[0].CurXStart;
+	p[28] = (float) PL.Window[0].CurXEnd;
+	p[29] = (float) PL.Window[1].CurXStart;
+	p[30] = (float) PL.Window[1].CurXEnd;
+	p[31] = (float) ((unsigned) PL.Window[0].YMet | (unsigned) PL.Window[1].YMet << 1 | (unsigned) WinControl[WINLAYER_SPRITE] << 8 | (unsigned) WinControl[WINLAYER_CC] << 16);
 	Comp.kind[out_line] = 1;
 	return true;
 }
@@ -1772,6 +1792,7 @@ static void ReorderRGB(uint32_t* target, const unsigned w);
 static void ApplyWinSpriteHi(uint64_t* buf, const unsigned scale);
 
 static struct {
+	const struct LineIn* in;
 	bool gpuSprites;
 	const uint16_t* rows;
 	int scale, pitch, blur;
@@ -1784,6 +1805,7 @@ static struct {
 
 static void MixRow(const int r)
 {
+	PLp = RowJob.in;
 	for (unsigned k = 0; k < 6; k++) {
 		MixSrc[k] = Hi[k];
 	}
@@ -1877,8 +1899,8 @@ static void ApplyWinSpriteHi(uint64_t* buf, const unsigned scale)
 	for (unsigned piece = 0; piece < 5; piece++) {
 		bool xmet[2];
 		const unsigned nx = x / scale;
-		xmet[0] = ((nx >= Window[0].CurXStart) & (nx <= Window[0].CurXEnd));
-		xmet[1] = ((nx >= Window[1].CurXStart) & (nx <= Window[1].CurXEnd));
+		xmet[0] = ((nx >= PL.Window[0].CurXStart) & (nx <= PL.Window[0].CurXEnd));
+		xmet[1] = ((nx >= PL.Window[1].CurXStart) & (nx <= PL.Window[1].CurXEnd));
 		bool cwv[2];
 		bool cc_cwv[2];
 		GetCWV(WinControl[WINLAYER_SPRITE], xmet, cwv);
@@ -1894,7 +1916,7 @@ static void ApplyWinSpriteHi(uint64_t* buf, const unsigned scale)
 			}
 			masks[i] = m;
 		}
-		for (; x < WinPieces[piece] * scale; x++) {
+		for (; x < PL.WinPieces[piece] * scale; x++) {
 			buf[x] &= masks[(buf[x] >> PIX_SWBIT_SHIFT) & 1];
 		}
 	}
@@ -1917,11 +1939,11 @@ static INLINE void MakeSpriteCCLUT(void)
 			mask = (SpritePrioNum[pr] >= SpriteCCNum);
 			break;
 		}
-		SpriteCCLUT[pr] = (cce & mask) << PIX_CCE_SHIFT;
+		Line.SpriteCCLUT[pr] = (cce & mask) << PIX_CCE_SHIFT;
 	}
-	SpriteCC3Mask = 0;
+	Line.SpriteCC3Mask = 0;
 	if (SpriteCCCond == 3 && cce) {
-		SpriteCC3Mask = 1u << PIX_CCE_SHIFT;
+		Line.SpriteCC3Mask = 1u << PIX_CCE_SHIFT;
 	}
 }
 
@@ -1958,7 +1980,7 @@ static INLINE void T_DrawSpriteData(const bool TA_HiRes, const bool TA_TPShadSel
 		if (SpriteColorMode && (src & 0x8000)) {
 			spix = (uint64_t) rgb15_to_rgb24(src) << PIX_RGB_SHIFT;
 			spix |= 1u << PIX_ISRGB_SHIFT;
-			spix |= SpriteCC3Mask;
+			spix |= PL.SpriteCC3Mask;
 			if (SpriteType & 0x8) {
 				tp = !(src & 0xFF);
 			} else if (SpriteWinEn) {
@@ -2074,7 +2096,7 @@ static INLINE void T_DrawSpriteData(const bool TA_HiRes, const bool TA_TPShadSel
 			}
 			uint32_t rgb24 = ColorCache[(cao + dc) & 0x7FF];
 			spix = (uint64_t) rgb24 << PIX_RGB_SHIFT;
-			spix |= ((int32_t) rgb24 >> 31) & SpriteCC3Mask;
+			spix |= ((int32_t) rgb24 >> 31) & PL.SpriteCC3Mask;
 			if (SpriteWinEn) {
 				spix |= ((uint64_t) sd << PIX_SWBIT_SHIFT);
 			}
@@ -2099,7 +2121,7 @@ static INLINE void T_DrawSpriteData(const bool TA_HiRes, const bool TA_TPShadSel
 		spix |= spix_base_or;
 		spix |= (uint64_t) (tp ? 0 : SpritePrioNum[pr]) << PIX_PRIO_SHIFT;
 		spix |= (uint64_t) SpriteCCRatio[cc] << PIX_CCRATIO_SHIFT;
-		spix |= SpriteCCLUT[pr];
+		spix |= PL.SpriteCCLUT[pr];
 		out[i] = spix;
 	}
 }
@@ -2213,7 +2235,7 @@ static INLINE bool MixNeon4(const struct MixNeon* n, const bool rbgdualen, const
 static INLINE void T_MixIt(const bool TA_rbgdualen, const unsigned TA_Special, const bool TA_CCRTMD, const bool TA_CCMD, uint32_t* target, const unsigned vdp2_line, const unsigned w, const uint32_t back_rgb24, const uint64_t* blursrc)
 {
 	(void) vdp2_line;
-	const uint32_t* lclut = &ColorCache[CurLCColor & ~0x7F];
+	const uint32_t* lclut = &ColorCache[PL.CurLCColor & ~0x7F];
 	const uint64_t* const s3 = MixSrc[0];
 	const uint64_t* const s2 = MixSrc[1];
 	const uint64_t* const s1 = MixSrc[2];
@@ -2489,37 +2511,11 @@ static void sortPieces(unsigned* p, unsigned n)
 	}
 }
 
-static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line, const bool field)
+// A line's part of the line-by-line state, in order: its tables' and scroll values, window, mosaic
+// counts and vertical cell scroll, into Line for its drawing.
+static void LineBook(const uint16_t vdp2_line, const bool field)
 {
-	uint32_t* target;
-	const int32_t tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
-	const unsigned rbg_w = ((HRes & 0x1) ? 352 : 320);
 	const unsigned w = ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1);
-	const int32_t tvxo = MAX(0, (int32_t) (tvdw - w) >> 1);
-	uint32_t back_rgb24;
-	uint32_t border_ncf;
-
-	// A larger picture: scale rows for the line, each scale times as wide.
-	const int scale = frame->scale > 1 ? frame->scale : 1;
-	target = frame->pixels + out_line * scale * frame->pitch;
-	int32_t lineWidth = tvdw * scale;
-	// (For the GPU's mixing: the line's pixel at the picture's left edge.)
-	int32_t xoffCompose = 0;
-	if (!ShowHOverscan) {
-		const int32_t ntdw = tvdw * 1024 / 1056;
-		const int32_t tadj = MAX(0, frame->x / scale - ((tvdw - ntdw) >> 1));
-		target += tadj * scale;
-		lineWidth = ntdw * scale;
-		xoffCompose = frame->x / scale - tadj;
-	}
-	if (out_line < COMPOSE_LINES) {
-		Comp.kind[out_line] = 0;
-	}
-	for (int r = 0; r < scale; r++) {
-		frame->lineWidths[out_line * scale + r] = lineWidth;
-	}
-	MixNative();
-
 	// Mednafen FIXME: timing
 	if (vdp2_line == 0) {
 		CurBackTabAddr = (BKTA & 0x7FFFF) + ((BKTA & 0x80000000) && InterlaceMode == IM_DOUBLE && field);
@@ -2555,8 +2551,162 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 			CurLCTabAddr += 1 << (InterlaceMode == IM_DOUBLE);
 		}
 	}
+	Line.CurBackColor = CurBackColor;
+	if (vdp2_line == 0xFFFF) {
+		return;
+	}
 
-	back_rgb24 = rgb15_to_rgb24(CurBackColor);
+	// Line scroll
+	const unsigned ls_comp_line = vdp2_line << (InterlaceMode == IM_DOUBLE);
+	for (unsigned n = 0; n < 2; n++) {
+		const uint8_t sc = (SCRCTL >> (n << 3));
+		const uint8_t lss = ((sc >> 4) & 0x3);
+		if ((ls_comp_line & ((1 << lss) - 1)) == 0) {
+			if (sc & 0x2) {
+				// X
+				CurXScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
+				CurLSA[n]++;
+				CurXScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+				CurLSA[n]++;
+				CurXScrollIF[n] += (XScrollI[n] << 8) + XScrollF[n];
+			}
+			if (sc & 0x4) {
+				// Y
+				YCoordAccum[n] = 0;  // Not (InterlaceMode == IM_DOUBLE && field)
+				CurYScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
+				CurLSA[n]++;
+				CurYScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+				CurLSA[n]++;
+				CurYScrollIF[n] += (YScrollI[n] << 8) + YScrollF[n];
+			}
+			if (sc & 0x8) {
+				// X zoom
+				CurXCoordInc[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7) << 8;
+				CurLSA[n]++;
+				CurXCoordInc[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+				CurLSA[n]++;
+			}
+			if (InterlaceMode == IM_DOUBLE && !lss) {
+				CurLSA[n] += ((bool) (sc & 0x2) + (bool) (sc & 0x4) + (bool) (sc & 0x8)) << 1;
+			}
+		}
+		if (!(sc & 0x2)) {
+			CurXScrollIF[n] = (XScrollI[n] << 8) + XScrollF[n];
+		}
+		if (!(sc & 0x4)) {
+			CurYScrollIF[n] = (YScrollI[n] << 8) + YScrollF[n];
+		}
+		if (!(sc & 0x8)) {
+			CurXCoordInc[n] = XCoordInc[n];
+		}
+	}
+
+	// Line window
+	for (unsigned d = 0; d < 2; d++) {
+		if (Window[d].LineWinEn) {
+			const uint16_t* vrt = &VRAM[Window[d].CurLineWinAddr & 0x3FFFE];
+			Window[d].XStart = vrt[0] & 0x3FF;
+			Window[d].XEnd = vrt[1] & 0x3FF;
+		}
+		int32_t xs = Window[d].XStart, xe = Window[d].XEnd;
+		// Mednafen FIXME: kludges until it's known what's going on.
+		if (xs >= 0x380) {
+			xs = 0;
+		}
+		if (xe >= 0x380) {
+			xs = 2;
+			xe = 0;
+		}
+		if (!(HRes & 0x2)) {
+			xs >>= 1;
+			xe >>= 1;
+		}
+		Window[d].CurXStart = xs;
+		Window[d].CurXEnd = xe;
+		Window[d].CurLineWinAddr += 2 << (InterlaceMode == IM_DOUBLE);
+		Window[d].YMet = RLib[vdp2_line].win_ymet[d];
+	}
+	WinPieces[0] = Window[0].CurXStart;
+	WinPieces[1] = Window[0].CurXEnd + 1;
+	WinPieces[2] = Window[1].CurXStart;
+	WinPieces[3] = Window[1].CurXEnd + 1;
+	WinPieces[4] = w;
+	for (unsigned piece = 0; piece < 5; piece++) {
+		WinPieces[piece] = MIN(w, WinPieces[piece]);
+	}
+	sortPieces(WinPieces, 5);
+
+	for (unsigned n = 0; n < 4; n++) {
+		if (!MosaicVCount || !(MZCTL & (1u << n))) {
+			if (n < 2) {
+				MosEff_YCoordAccum[n] = YCoordAccum[n];  // Not + (InterlaceMode == IM_DOUBLE && field)
+			} else {
+				MosEff_NBG23_YCounter[n & 1] = NBG23_YCounter[n & 1] + (InterlaceMode == IM_DOUBLE && field);
+			}
+		}
+	}
+	if (SCRCTL & 0x0101) {
+		FetchVCScroll(w);  // After line scroll, before the NBGs
+	}
+
+	// Mednafen FIXME: timing
+	for (unsigned n = 0; n < 2; n++) {
+		YCoordAccum[n] += YCoordInc[n] << (InterlaceMode == IM_DOUBLE);
+		NBG23_YCounter[n & 1] += 1 << (InterlaceMode == IM_DOUBLE);
+	}
+	if (MosaicVCount >= ((MZCTL >> 12) & 0xF)) {
+		MosaicVCount = 0;
+	} else {
+		MosaicVCount++;
+	}
+
+	for (unsigned n = 0; n < 2; n++) {
+		Line.CurXScrollIF[n] = CurXScrollIF[n];
+		Line.CurYScrollIF[n] = CurYScrollIF[n];
+		Line.CurXCoordInc[n] = CurXCoordInc[n];
+		Line.MosEff_YCoordAccum[n] = MosEff_YCoordAccum[n];
+		Line.MosEff_NBG23_YCounter[n] = MosEff_NBG23_YCounter[n];
+		Line.Window[n].CurXStart = Window[n].CurXStart;
+		Line.Window[n].CurXEnd = Window[n].CurXEnd;
+		Line.Window[n].YMet = Window[n].YMet;
+	}
+	Line.CurLCColor = CurLCColor;
+	memcpy(Line.WinPieces, WinPieces, sizeof(WinPieces));
+	MakeSpriteCCLUT();
+}
+
+static NO_INLINE void LinePaint(const uint16_t out_line, const uint16_t vdp2_line, const bool field)
+{
+	uint32_t* target;
+	const int32_t tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
+	const unsigned rbg_w = ((HRes & 0x1) ? 352 : 320);
+	const unsigned w = ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1);
+	const int32_t tvxo = MAX(0, (int32_t) (tvdw - w) >> 1);
+	uint32_t back_rgb24;
+	uint32_t border_ncf;
+
+	// A larger picture: scale rows for the line, each scale times as wide.
+	const int scale = frame->scale > 1 ? frame->scale : 1;
+	target = frame->pixels + out_line * scale * frame->pitch;
+	int32_t lineWidth = tvdw * scale;
+	// (For the GPU's mixing: the line's pixel at the picture's left edge.)
+	int32_t xoffCompose = 0;
+	if (!ShowHOverscan) {
+		const int32_t ntdw = tvdw * 1024 / 1056;
+		const int32_t tadj = MAX(0, frame->x / scale - ((tvdw - ntdw) >> 1));
+		target += tadj * scale;
+		lineWidth = ntdw * scale;
+		xoffCompose = frame->x / scale - tadj;
+	}
+	if (out_line < COMPOSE_LINES) {
+		Comp.kind[out_line] = 0;
+	}
+	for (int r = 0; r < scale; r++) {
+		frame->lineWidths[out_line * scale + r] = lineWidth;
+	}
+	MixNative();
+
+	back_rgb24 = rgb15_to_rgb24(PL.CurBackColor);
 	if (BorderMode) {
 		border_ncf = MakeColor((uint8_t) (back_rgb24 >> 0), (uint8_t) (back_rgb24 >> 8), (uint8_t) (back_rgb24 >> 16));
 	} else {
@@ -2577,90 +2727,9 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 			}
 		}
 	} else {
-		// Line scroll
-		const unsigned ls_comp_line = vdp2_line << (InterlaceMode == IM_DOUBLE);
-		for (unsigned n = 0; n < 2; n++) {
-			const uint8_t sc = (SCRCTL >> (n << 3));
-			const uint8_t lss = ((sc >> 4) & 0x3);
-			if ((ls_comp_line & ((1 << lss) - 1)) == 0) {
-				if (sc & 0x2) {
-					// X
-					CurXScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
-					CurLSA[n]++;
-					CurXScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-					CurLSA[n]++;
-					CurXScrollIF[n] += (XScrollI[n] << 8) + XScrollF[n];
-				}
-				if (sc & 0x4) {
-					// Y
-					YCoordAccum[n] = 0;  // Not (InterlaceMode == IM_DOUBLE && field)
-					CurYScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
-					CurLSA[n]++;
-					CurYScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-					CurLSA[n]++;
-					CurYScrollIF[n] += (YScrollI[n] << 8) + YScrollF[n];
-				}
-				if (sc & 0x8) {
-					// X zoom
-					CurXCoordInc[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7) << 8;
-					CurLSA[n]++;
-					CurXCoordInc[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-					CurLSA[n]++;
-				}
-				if (InterlaceMode == IM_DOUBLE && !lss) {
-					CurLSA[n] += ((bool) (sc & 0x2) + (bool) (sc & 0x4) + (bool) (sc & 0x8)) << 1;
-				}
-			}
-			if (!(sc & 0x2)) {
-				CurXScrollIF[n] = (XScrollI[n] << 8) + XScrollF[n];
-			}
-			if (!(sc & 0x4)) {
-				CurYScrollIF[n] = (YScrollI[n] << 8) + YScrollF[n];
-			}
-			if (!(sc & 0x8)) {
-				CurXCoordInc[n] = XCoordInc[n];
-			}
-		}
-
-		// Line window
-		for (unsigned d = 0; d < 2; d++) {
-			if (Window[d].LineWinEn) {
-				const uint16_t* vrt = &VRAM[Window[d].CurLineWinAddr & 0x3FFFE];
-				Window[d].XStart = vrt[0] & 0x3FF;
-				Window[d].XEnd = vrt[1] & 0x3FF;
-			}
-			int32_t xs = Window[d].XStart, xe = Window[d].XEnd;
-			// Mednafen FIXME: kludges until it's known what's going on.
-			if (xs >= 0x380) {
-				xs = 0;
-			}
-			if (xe >= 0x380) {
-				xs = 2;
-				xe = 0;
-			}
-			if (!(HRes & 0x2)) {
-				xs >>= 1;
-				xe >>= 1;
-			}
-			Window[d].CurXStart = xs;
-			Window[d].CurXEnd = xe;
-			Window[d].CurLineWinAddr += 2 << (InterlaceMode == IM_DOUBLE);
-			Window[d].YMet = RLib[vdp2_line].win_ymet[d];
-		}
-		WinPieces[0] = Window[0].CurXStart;
-		WinPieces[1] = Window[0].CurXEnd + 1;
-		WinPieces[2] = Window[1].CurXStart;
-		WinPieces[3] = Window[1].CurXEnd + 1;
-		WinPieces[4] = w;
-		for (unsigned piece = 0; piece < 5; piece++) {
-			WinPieces[piece] = MIN(w, WinPieces[piece]);
-		}
-		sortPieces(WinPieces, 5);
-
 		// Sprite data before NBG0-3 and RBG0-1, its window after them (so the sprite window bit in the
 		// sprite line buffer isn't trashed early).
 		if (LIKELY(UserLayerEnableMask & (1u << 6))) {
-			MakeSpriteCCLUT();
 			// (At scale 1 the GPU's row, when it has the line, is the sprite line.)
 			const bool gpuLine = RLib[vdp2_line].vdp1_hi && RLib[vdp2_line].vdp1_scale == 1;
 			DrawSpriteDataDispatch((HRes & 0x2) >> 0x1, (SDCTL >> 8) & 0x1, SPCTL_Low, gpuLine ? RLib[vdp2_line].vdp1_hi : RLib[vdp2_line].vdp1_line, gpuLine ? false : RLib[vdp2_line].vdp1_hires8, w);
@@ -2669,7 +2738,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 		}
 
 		if (BGON & 0x30) {
-			memset(LB.lc, CurLCColor & 0x7F, rbg_w);
+			memset(LB.lc, PL.CurLCColor & 0x7F, rbg_w);
 			SetupRotVars(&RLib[vdp2_line], rbg_w);
 			if (HRes & 0x2) {
 				for (int i = rbg_w - 1; i >= 0; i--) {
@@ -2737,21 +2806,8 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 				memset(LB.nbg[0] + 8, 0, sizeof(uint64_t) * w);
 			}
 		} else {
-			memset(LB.lc, CurLCColor & 0x7F, w);
+			memset(LB.lc, PL.CurLCColor & 0x7F, w);
 			memset(LB.rbg0, 0, sizeof(uint64_t) * w);
-		}
-
-		for (unsigned n = 0; n < 4; n++) {
-			if (!MosaicVCount || !(MZCTL & (1u << n))) {
-				if (n < 2) {
-					MosEff_YCoordAccum[n] = YCoordAccum[n];  // Not + (InterlaceMode == IM_DOUBLE && field)
-				} else {
-					MosEff_NBG23_YCounter[n & 1] = NBG23_YCounter[n & 1] + (InterlaceMode == IM_DOUBLE && field);
-				}
-			}
-		}
-		if (SCRCTL & 0x0101) {
-			FetchVCScroll(w);  // After line scroll, before the NBGs
 		}
 
 		if ((BGON & 0x30) != 0x30) {
@@ -2889,6 +2945,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 						break;
 					}
 				}
+				RowJob.in = PLp;
 				RowJob.gpuSprites = gpuSprites;
 				RowJob.rows = gpuSprites ? lib->vdp1_hi : NULL;
 				RowJob.scale = scale;
@@ -2914,16 +2971,6 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 			}
 		}
 
-		// Mednafen FIXME: timing
-		for (unsigned n = 0; n < 2; n++) {
-			YCoordAccum[n] += YCoordInc[n] << (InterlaceMode == IM_DOUBLE);
-			NBG23_YCounter[n & 1] += 1 << (InterlaceMode == IM_DOUBLE);
-		}
-		if (MosaicVCount >= ((MZCTL >> 12) & 0xF)) {
-			MosaicVCount = 0;
-		} else {
-			MosaicVCount++;
-		}
 	}
 
 	if (DoHBlend && scale == 1) {
@@ -2932,6 +2979,111 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 }
 
 #include "vdp2_tables.inc"
+
+// ---- A second thread drawing lines: the drawing thread gives it a line when it's free (Job), and
+// before a command that changes what lines are drawn from waits for it or takes back a line it
+// hasn't started (JobsDone). Not for a larger picture or the GPU's mixing.
+
+enum { JOB_EMPTY, JOB_POSTED, JOB_TAKEN };
+static struct {
+	struct LineIn in;
+	uint16_t out_line, vdp2_line;
+	bool field;
+} Job;
+static atomic_int JobState;
+static atomic_bool HelperAsleep;
+static sem_t HelperSem;
+static pthread_t HelperThread;
+static int HelperStarted;  // 1 running, -1 couldn't be
+static bool HelperWanted, HelperThisFrame;
+
+static void JobRun(struct LineBuffers* lb)
+{
+	LBuf = lb;
+	PLp = &Job.in;
+	LinePaint(Job.out_line, Job.vdp2_line, Job.field);
+}
+
+static void* HelperEntry(void* arg)
+{
+	(void) arg;
+	unsigned idle = 0;
+	for (;;) {
+		int posted = JOB_POSTED;
+		if (atomic_load_explicit(&JobState, memory_order_relaxed) == JOB_POSTED &&
+			atomic_compare_exchange_strong_explicit(&JobState, &posted, JOB_TAKEN, memory_order_acquire, memory_order_relaxed)) {
+			JobRun(&LineBuf[1]);
+			atomic_store_explicit(&JobState, JOB_EMPTY, memory_order_release);
+			idle = 0;
+		} else if (++idle > 2000) {
+			atomic_store(&HelperAsleep, true);
+			if (atomic_load(&JobState) != JOB_POSTED) {
+				struct timespec t;
+				clock_gettime(CLOCK_REALTIME, &t);
+				t.tv_nsec += 1000000;
+				if (t.tv_nsec >= 1000000000) {
+					t.tv_sec++;
+					t.tv_nsec -= 1000000000;
+				}
+				sem_timedwait(&HelperSem, &t);
+			}
+			atomic_store(&HelperAsleep, false);
+			idle = 0;
+		}
+	}
+	return NULL;
+}
+
+static void JobsDone(void)
+{
+	int posted = JOB_POSTED;
+	if (atomic_load_explicit(&JobState, memory_order_acquire) == JOB_EMPTY) {
+		return;
+	}
+	if (atomic_compare_exchange_strong_explicit(&JobState, &posted, JOB_EMPTY, memory_order_acquire, memory_order_relaxed)) {
+		JobRun(&LineBuf[0]);
+		return;
+	}
+	while (atomic_load_explicit(&JobState, memory_order_acquire) != JOB_EMPTY) {
+	}
+}
+
+static atomic_int_least32_t DrawCounter;
+
+// A line's state in order, then its drawing here, or on the second thread while more lines wait.
+static void DrawLine(const uint16_t out_line, const uint16_t vdp2_line, const bool field)
+{
+	LineBook(vdp2_line, field);
+	if (HelperThisFrame && vdp2_line != 0xFFFF && atomic_load_explicit(&DrawCounter, memory_order_relaxed) > 1 &&
+		atomic_load_explicit(&JobState, memory_order_acquire) == JOB_EMPTY) {
+		Job.in = Line;
+		Job.out_line = out_line;
+		Job.vdp2_line = vdp2_line;
+		Job.field = field;
+		atomic_store_explicit(&JobState, JOB_POSTED, memory_order_release);
+		if (atomic_load(&HelperAsleep)) {
+			sem_post(&HelperSem);
+		}
+		return;
+	}
+	LBuf = &LineBuf[0];
+	PLp = &Line;
+	LinePaint(out_line, vdp2_line, field);
+}
+
+// For the frame starting: whether the second thread draws some of its lines.
+static void HelperForFrame(void)
+{
+	HelperThisFrame = false;
+	if (!HelperWanted || frame->scale > 1 || ComposeOn) {
+		return;
+	}
+	if (!HelperStarted) {
+		sem_init(&HelperSem, 0, 0);
+		HelperStarted = pthread_create(&HelperThread, NULL, HelperEntry, NULL) == 0 ? 1 : -1;
+	}
+	HelperThisFrame = HelperStarted > 0;
+}
 
 // ---- The render thread and its command queue (Mednafen's RThreadEntry, WWQ)
 
@@ -2963,7 +3115,6 @@ static uint32_t WQ_ReadPos;
 static _Alignas(64) atomic_uint_least32_t WQ_Tail;
 static _Alignas(64) atomic_uint_least32_t WQ_Head;
 _Static_assert(!(WQ_SIZE & (WQ_SIZE - 1)), "WQ_SIZE a power of two");
-static atomic_int_least32_t DrawCounter;
 static bool DoBusyWait;
 static sem_t WakeupSem;
 static bool DoWakeupIfNecessary;
@@ -3049,6 +3200,9 @@ static void* RThreadEntry(void* data)
 
 static void RunCommand(const struct WQ_Entry* wqe)
 {
+		if (wqe->Command != COMMAND_DRAW_LINE && wqe->Command != COMMAND_SET_BUSYWAIT) {
+			JobsDone();
+		}
 		switch (wqe->Command) {
 		case COMMAND_WRITE8:
 			MemW(wqe->Arg32, wqe->Arg16, 1);
@@ -3073,6 +3227,7 @@ static void RunCommand(const struct WQ_Entry* wqe)
 			frame = (wqe->Arg32 & 2) ? FrontFrame : &LateFrame[wqe->Arg32 & 1];
 			RLib = LIB + ((wqe->Arg32 & 1) << 8);
 			Clock28M = wqe->Arg16;
+			HelperForFrame();
 			break;
 		case COMMAND_END_FRAME:
 			EndLines(wqe->Arg32);
@@ -3085,10 +3240,14 @@ static void RunCommand(const struct WQ_Entry* wqe)
 static void WaitIdle(void)
 {
 	if (!Threaded) {
+		JobsDone();
 		return;
 	}
 	atomic_store_explicit(&WQ_Tail, WQ_WritePos, memory_order_release);
 	while (UNLIKELY(atomic_load_explicit(&WQ_Head, memory_order_acquire) != WQ_WritePos)) {
+		SleepMS(1);
+	}
+	while (UNLIKELY(atomic_load_explicit(&JobState, memory_order_acquire) != JOB_EMPTY)) {
 		SleepMS(1);
 	}
 }
@@ -3119,6 +3278,7 @@ void VDP2REND_Init(bool IsPAL)
 	LineVisFirst = 0;
 	LineVisLast = PAL ? 287 : 239;
 	atomic_store_explicit(&DrawCounter, 0, memory_order_release);
+	HelperWanted = sysconf(_SC_NPROCESSORS_ONLN) >= 4;
 	if (!RThreadStarted) {
 		sem_init(&WakeupSem, 0, 0);
 		RThreadStarted = pthread_create(&RThread, NULL, RThreadEntry, NULL) == 0;
@@ -3180,6 +3340,12 @@ void VDP2REND_StartFrame(struct SatFrame* f, bool clock28m, int SurfInterlaceFie
 void VDP2REND_SetFrameDelay(bool on)
 {
 	FrameDelay = on;
+}
+
+// On (the default with four or more cores), a second thread draws some of each frame's lines.
+void VDP2REND_SetLineThread(bool on)
+{
+	HelperWanted = on;
 }
 
 // The frame's lines from first on that weren't drawn, black (the thread's).

@@ -425,6 +425,10 @@ int main(int argc, char** argv)
 	if (getenv("SATRUN_THREAD")) {
 		VDP2REND_SetThreaded(atoi(getenv("SATRUN_THREAD")));
 	}
+	// SATRUN_LINES=0: no second thread drawing lines.
+	if (getenv("SATRUN_LINES")) {
+		VDP2REND_SetLineThread(atoi(getenv("SATRUN_LINES")));
+	}
 	// SATRUN_DELAY=1: each picture a frame late.
 	if (getenv("SATRUN_DELAY")) {
 		VDP2REND_SetFrameDelay(atoi(getenv("SATRUN_DELAY")));
